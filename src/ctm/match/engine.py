@@ -33,6 +33,26 @@ Death
 A ``death`` event re-evaluates every tracked criterion of the patient (results
 freeze at the time of death, see :func:`ctm.match.evaluation.evaluate`) and makes
 every tracked trial ``ineligible``.
+
+With ``ignore_after_death=True`` (default False, the old behaviour), an event
+whose time is strictly after the patient's recorded death is not applied and
+re-evaluates nothing; it is counted in ``counters.events_after_death``.
+(Results are frozen at death either way; this only avoids pointless work.)
+
+Bursts and replay hooks (additive, opt-in)
+------------------------------------------
+* :meth:`process_burst` processes one *burst* (all events of one patient with
+  the same timestamp): apply them all, then evaluate the union of affected
+  criteria once. :meth:`process_batch` already groups equal-time events this
+  way; ``process_burst`` only checks that the input really is one burst.
+* :meth:`recheck` re-evaluates chosen (default: all tracked) criteria of a
+  patient now (used to execute the nightly-batch baseline).
+* ``on_evaluate(pid, cid, t, trigger, old_result, new_result)`` is called after
+  every criterion evaluation when given (accounting, tracing).
+* :meth:`export_patient` / :meth:`import_patient` / :meth:`drop_patient` move one
+  patient's bookkeeping (state, tracked pairs, results, statuses, timers) in
+  and out of an engine as a JSON-able dict, so a per-patient step can be a pure
+  function of (patient blob, burst) -> (new blob, changes).
 """
 
 from __future__ import annotations
@@ -53,6 +73,8 @@ from .index import DependencyIndex
 from .trial import TrialStatus, trial_status
 
 Gate = Callable[[PatientState, str], bool]
+EvalHook = Callable[[str, str, int, str, "Result | None", Result], None]
+"""``on_evaluate(patient_id, criterion_id, t, trigger, old_result, new_result)``."""
 
 
 def all_pairs(state: PatientState, nct_id: str) -> bool:
@@ -80,6 +102,7 @@ class Counters:
     timers_fired: int = 0
     trial_status_updates: int = 0
     status_changes: int = 0
+    events_after_death: int = 0
 
     @property
     def llm_calls_needed(self) -> int:
@@ -143,12 +166,16 @@ class _Engine:
         judge: Judge | None = None,
         gate: Gate | None = None,
         use_timers: bool = True,
+        ignore_after_death: bool = False,
+        on_evaluate: EvalHook | None = None,
     ):
         self.index = criteria if isinstance(criteria, DependencyIndex) else DependencyIndex(criteria)
         self.policy = policy
         self.judge = judge
         self.gate = gate or all_pairs
         self.use_timers = use_timers
+        self.ignore_after_death = ignore_after_death
+        self.on_evaluate = on_evaluate
         self.clock: int | None = None
         self.counters = Counters()
         self.states: dict[str, PatientState] = {}
@@ -249,6 +276,11 @@ class _Engine:
                 if pid not in self.states:
                     self.counters.unknown_patient_events += 1
                     changes += self.add_patient({"patient_id": pid}, as_of=t)
+                if self.ignore_after_death:
+                    d = self.states[pid].death_ts
+                    if d is not None and ts > d:
+                        self.counters.events_after_death += 1
+                        continue
                 if not self.states[pid].apply(e):
                     self.counters.duplicate_events += 1
                     continue
@@ -267,6 +299,40 @@ class _Engine:
                     ncts = set(self.tracked[pid])
                 changes += self._update_trials(pid, sorted(ncts), t, "event")
         return changes
+
+    def process_burst(self, events: Iterable[Mapping[str, Any]]) -> list[StatusChange]:
+        """Process one burst: all events of one patient with one timestamp.
+
+        All events are applied first, then the union of the criteria they
+        affect is evaluated once (each criterion at most once). Raises
+        ``ValueError`` if the events are not one patient / one timestamp.
+        """
+        evs = list(events)
+        if not evs:
+            return []
+        pids = {str(e["patient_id"]) for e in evs}
+        tss = {to_epoch(e["ts"]) for e in evs}
+        if len(pids) != 1 or len(tss) != 1:
+            raise ValueError(f"not one burst: {len(pids)} patients, {len(tss)} timestamps")
+        return self.process_batch(evs)
+
+    def recheck(self, patient_id: str, as_of=None, criteria: Iterable[str] | None = None,
+                trigger: str = "event") -> list[StatusChange]:
+        """Re-evaluate criteria of one patient now (default: all tracked ones).
+
+        Moves the clock to ``as_of`` first (firing due timers). Used to execute
+        baselines such as a nightly batch that re-checks everything.
+        """
+        if as_of is not None:
+            self._advance_to(to_epoch(as_of))
+        t = self._now()
+        cids = self._tracked_cids[patient_id] if criteria is None else (
+            set(criteria) & self._tracked_cids[patient_id])
+        ncts = set()
+        for cid in sorted(cids):
+            if self._evaluate(patient_id, cid, t, trigger):
+                ncts.add(self.index.criteria[cid].nct_id)
+        return self._update_trials(patient_id, sorted(ncts), t, trigger)
 
     def advance_time(self, to) -> list[StatusChange]:
         """Move the clock forward to ``to``, firing every timer due at or before it."""
@@ -295,16 +361,19 @@ class _Engine:
             self.clock = to
         return changes
 
-    def full_recompute(self, as_of=None) -> Snapshot:
+    def full_recompute(self, as_of=None, patients: Iterable[str] | None = None) -> Snapshot:
         """Evaluate every tracked pair from scratch at ``as_of`` (default: the clock).
 
+        ``patients`` restricts the recomputation to some patients (default all).
         Does not change the engine or its counters (the judge is still called
         for text criteria).
         """
         t = self._time(as_of)
         crit_out: dict[tuple[str, str], str] = {}
         trial_out: dict[tuple[str, str], tuple[str, int]] = {}
-        for pid, st in self.states.items():
+        pids = self.states if patients is None else [p for p in patients if p in self.states]
+        for pid in pids:
+            st = self.states[pid]
             deceased = st.death_ts is not None and st.death_ts <= t
             for nct in self.tracked[pid]:
                 pairs = []
@@ -317,12 +386,59 @@ class _Engine:
                 trial_out[(pid, nct)] = (ts.status, ts.blocking)
         return Snapshot(crit_out, trial_out)
 
-    def snapshot(self) -> Snapshot:
+    def snapshot(self, patients: Iterable[str] | None = None) -> Snapshot:
         """The statuses the engine currently holds (same shape as :meth:`full_recompute`)."""
-        crit_out = {(pid, cid): r.status for pid, rs in self.results.items() for cid, r in rs.items()}
+        keep = None if patients is None else set(patients)
+        crit_out = {(pid, cid): r.status for pid, rs in self.results.items()
+                    if keep is None or pid in keep for cid, r in rs.items()}
         trial_out = {(pid, nct): (ts.status, ts.blocking)
-                     for pid, d in self.trial_statuses.items() for nct, ts in d.items()}
+                     for pid, d in self.trial_statuses.items() if keep is None or pid in keep
+                     for nct, ts in d.items()}
         return Snapshot(crit_out, trial_out)
+
+    # ------------------------------------------------ per-patient bookkeeping
+
+    def export_patient(self, patient_id: str) -> dict[str, Any]:
+        """One patient's state and bookkeeping as a JSON-able dict.
+
+        Contains the patient state, tracked trials, criterion results, trial
+        statuses and pending timers. Engine-wide things (rules, policy, judge,
+        gate, counters, clock) are not included.
+        """
+        pid = patient_id
+        return {
+            "patient_id": pid,
+            "state": self.states[pid].to_dict(),
+            "tracked": sorted(self.tracked[pid]),
+            "results": {cid: r.to_dict() for cid, r in sorted(self.results[pid].items())},
+            "trials": {nct: ts.to_dict() for nct, ts in sorted(self.trial_statuses[pid].items())},
+            "timers": {cid: t for (p, cid), t in sorted(self._timer_at.items()) if p == pid},
+        }
+
+    def import_patient(self, blob: Mapping[str, Any]) -> None:
+        """Load a patient exported by :meth:`export_patient` (no evaluation, no counters)."""
+        pid = str(blob["patient_id"])
+        if pid in self.states:
+            raise ValueError(f"patient {pid!r} already added")
+        self.states[pid] = PatientState.from_dict(blob["state"])
+        self.tracked[pid] = set(blob["tracked"])
+        self._tracked_cids[pid] = {cid for nct in self.tracked[pid] for cid in self._criteria_of(nct)}
+        self.results[pid] = {cid: Result.from_dict(r) for cid, r in blob["results"].items()}
+        self.trial_statuses[pid] = {
+            nct: TrialStatus(d["status"], d["failed"], d["pending"], d["deceased"])
+            for nct, d in blob["trials"].items()}
+        for cid, t in blob["timers"].items():
+            t = int(t)
+            self._timer_at[(pid, cid)] = t
+            heapq.heappush(self._heap, (t, pid, cid))
+
+    def drop_patient(self, patient_id: str) -> None:
+        """Forget a patient entirely (state, results, timers); counters are kept."""
+        pid = patient_id
+        for d in (self.states, self.tracked, self._tracked_cids, self.results, self.trial_statuses):
+            d.pop(pid, None)
+        for key in [k for k in self._timer_at if k[0] == pid]:
+            del self._timer_at[key]  # heap entries become stale and are skipped
 
     def trial_status(self, patient_id: str, nct_id: str) -> TrialStatus | None:
         return self.trial_statuses.get(patient_id, {}).get(nct_id)
@@ -399,6 +515,8 @@ class _Engine:
         changed = old is None or old.status != res.status
         if changed and old is not None:
             c.evaluations_changed += 1
+        if self.on_evaluate is not None:
+            self.on_evaluate(pid, cid, t, trigger, old, res)
         return changed
 
     def _update_trials(self, pid: str, ncts: Iterable[str], t: int, trigger: str) -> list[StatusChange]:
