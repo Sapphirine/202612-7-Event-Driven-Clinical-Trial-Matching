@@ -1,0 +1,41 @@
+# Local data and generated artifacts
+data/
+output/
+checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+*.parquet
+*.jsonl.gz
+*.zip
+*.jar
+
+# Old brainstorming notes and drafts, kept locally only
+_archive/
+
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+*.egg-info/
+build/
+dist/
+
+# Logs
+*.log
+logs/
+
+# Editors and OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+~$*
