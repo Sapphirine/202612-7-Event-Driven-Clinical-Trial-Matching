@@ -25,17 +25,24 @@ from .partition import (
     B_STRATS,
     DELAY_LABELS,
     EVAL_STATUSES,
+    ITEM_KINDS,
     ROW_COLUMNS,
     STRATEGIES,
     Partition,
     ReplayConfig,
     month_label,
     month_starts,
+    pattern_class,
 )
 from .rulesets import RuleSet, load_ruleset
 from .sysinfo import peak_memory_mb
 
 COHORT_SCOPES = ("all", "base", "enriched")
+COHORTS = ("base", "enriched", "unknown")
+USD_PER_CALL = 0.0011        # docs/setup/04_models.md: ordinary call with prompt caching, measured
+LOCAL_SECONDS_PER_CALL = 0.8  # docs/setup/04_models.md: local Qwen3 8B, measured mean per criterion
+COUNTER_KEYS = ("acc", "cid_acc", "dly", "sdelta", "expo", "years", "final", "cause", "cause_key", "cflow",
+                "patients", "tracked_patients", "ever_tracked_patients")
 
 
 # ------------------------------------------------------------------ running
@@ -86,13 +93,12 @@ def _sum_nested(a: dict, b: dict) -> dict:
 
 
 def merge(results: list[dict]) -> dict:
-    m: dict[str, Any] = {k: Counter() for k in ("acc", "cid_acc", "dly", "sdelta", "expo", "final",
-                                                 "patients", "tracked_patients")}
+    m: dict[str, Any] = {k: Counter() for k in COUNTER_KEYS}
     m.update(dly_max={}, kstats={}, kind_stats={}, consistency=[], engine_e={}, engine_b={},
              timing=[], status_changes_paths=[], history_events=0, history_after_death=0,
              pending_timers=0, status_changes_rows=0)
     for r in results:
-        for k in ("acc", "cid_acc", "dly", "sdelta", "expo", "final", "patients", "tracked_patients"):
+        for k in COUNTER_KEYS:
             m[k].update(r[k])
         for k, v in r["dly_max"].items():
             m["dly_max"][k] = max(m["dly_max"].get(k, -1), v)
@@ -103,11 +109,12 @@ def merge(results: list[dict]) -> dict:
         for i, c in enumerate(r["consistency"]):
             if i == len(m["consistency"]):
                 m["consistency"].append({"t": c["t"], "patients": 0, "compared": Counter(), "mismatches": Counter(),
-                                         "trials_compared": 0, "trial_mismatches": 0,
+                                         "trials_compared": 0, "trial_mismatches": 0, "stale_skipped": 0,
                                          "event_vs_burst_mismatches": 0})
             mc = m["consistency"][i]
             assert mc["t"] == c["t"]
-            for k in ("patients", "trials_compared", "trial_mismatches", "event_vs_burst_mismatches"):
+            for k in ("patients", "trials_compared", "trial_mismatches", "stale_skipped",
+                      "event_vs_burst_mismatches"):
                 mc[k] += c[k]
             mc["compared"].update(c["compared"])
             mc["mismatches"].update(c["mismatches"])
@@ -118,10 +125,16 @@ def merge(results: list[dict]) -> dict:
         m["timing"].append({"part_id": r["part_id"], **r["timing"]})
         if r["status_changes_path"]:
             m["status_changes_paths"].append(r["status_changes_path"])
+    # the years counter holds floats; round for stable output
+    m["years"] = Counter({k: round(v, 6) for k, v in m["years"].items()})
     return m
 
 
 # ------------------------------------------------------------------ report
+
+
+def _cohs(scope: str) -> tuple[str, ...]:
+    return COHORTS if scope == "all" else (scope,)
 
 
 def _scope_tot(acc: Counter) -> Counter:
@@ -136,34 +149,93 @@ def _ratio(a: float, b: float) -> float | None:
     return round(a / b, 6) if b else None
 
 
-def strategy_table(tot: Counter, scope: str) -> dict:
-    rows = {}
+def llm_variants(tot: Counter, scope: str, S: str) -> dict:
+    """Replay-phase LLM calls of one baseline under the 3 cache x 2 cascade variants."""
+    none = tot[(scope, S, "evals_text")]
+    casc = tot[(scope, S, "llm_cascade")]
+    return {
+        "no_cascade": {"no_cache": none, "record_cache": none - tot[(scope, S, "llm_record_hit")],
+                       "dep_cache": tot[(scope, S, "llm_dep")]},
+        "cascade": {"no_cache": casc, "record_cache": casc - tot[(scope, S, "llm_record_hit_cascade")],
+                    "dep_cache": tot[(scope, S, "llm_dep_cascade")]},
+    }
+
+
+def strategy_table(tot: Counter, scope: str, m: dict, cfg: ReplayConfig) -> dict:
+    rows: dict[str, dict] = {}
     for S in STRATEGIES:
         ev = {s: tot[(scope, S, "evals_" + s)] for s in EVAL_STATUSES}
-        rows[S] = {
+        r = {
             "evaluations": sum(ev.values()),
             "evaluations_by_status": ev,
-            "llm_calls_no_cache": ev["text"],
-            "llm_calls_exact_cache": tot[(scope, S, "llm_cached")],
             "results_changed": tot[(scope, S, "changed")],
             "changes_reverted_before_seen": tot[(scope, S, "masked_changes")],
             "changes_never_seen": tot[(scope, S, "never_visible")],
-            "timer_firings": tot[(scope, S, "timer_evals")] if S.startswith("ours") else None,
-            "trial_status_changes": tot[(scope, S, "status_changes")] if S.startswith("ours") else None,
         }
+        if S in B_STRATS:
+            r["llm_calls"] = llm_variants(tot, scope, S)
+        else:
+            r["llm_calls"] = ev["text"]  # judge calls in replay; a dependency-keyed cache saves none of them
+            r["timer_firings"] = tot[(scope, S, "timer_evals")]
+            r["trial_status_changes"] = tot[(scope, S, "status_changes")]
+        rows[S] = r
     ob = rows["ours_burst"]
-    for S in B_STRATS + ("ours_event",):
+    for S in B_STRATS:
         r = rows[S]
         r["ours_burst_share_of_evaluations"] = _ratio(ob["evaluations"], r["evaluations"])
-        r["ours_burst_share_of_llm_no_cache"] = _ratio(ob["llm_calls_no_cache"], r["llm_calls_no_cache"])
-        r["ours_burst_share_of_llm_exact_cache"] = _ratio(ob["llm_calls_exact_cache"], r["llm_calls_exact_cache"])
+        r["ours_burst_share_of_rule_evaluations"] = _ratio(ob["evaluations_by_status"]["rule"],
+                                                           r["evaluations_by_status"]["rule"])
+    rows["initial_and_admission"] = {
+        "evaluations_by_status": {s: tot[(scope, "common", "init_" + s)] + tot[(scope, "common", "admit_" + s)]
+                                  for s in EVAL_STATUSES},
+        "llm_calls_no_cascade": tot[(scope, "common", "init_text")] + tot[(scope, "common", "admit_text")],
+        "llm_calls_cascade": tot[(scope, "common", "init_text_cascade")] + tot[(scope, "common", "admit_text_cascade")],
+        "ours_judge_calls": tot[(scope, "ours", "init_judge_calls")] + tot[(scope, "ours", "admit_judge_calls")],
+    }
     return rows
+
+
+def engine_text_counters(m: dict) -> dict:
+    out = {}
+    for name, key in (("ours_event", "engine_e"), ("ours_burst", "engine_b")):
+        c = m[key]
+        out[name] = {k: c.get(k, 0) for k in ("text_touches", "judge_calls", "judge_calls_avoided", "stale_marks",
+                                              "deferred_judge_calls", "pairs_dropped_at_death", "timers_fired",
+                                              "events_after_death")}
+        out[name]["note"] = "engine totals, including the initial load and admissions"
+    return out
+
+
+def affordability(strat: dict, years: dict) -> dict:
+    """LLM calls (replay + initial load + admissions) in human units."""
+    ini = strat["initial_and_admission"]
+    py, pairy = years["patient_years"], years["pair_years"]
+    rows = {}
+
+    def row(calls):
+        return {"calls": calls,
+                "per_tracked_patient_year": round(calls / py, 2) if py else None,
+                "per_pair_year": round(calls / pairy, 2) if pairy else None,
+                "usd_cloud": round(calls * USD_PER_CALL),
+                "local_gpu_days": round(calls * LOCAL_SECONDS_PER_CALL / 86400, 1)}
+
+    for S in B_STRATS:
+        for casc in ("no_cascade", "cascade"):
+            init = ini["llm_calls_cascade"] if casc == "cascade" else ini["llm_calls_no_cascade"]
+            for cache in ("no_cache", "dep_cache"):
+                rows[f"{S} {casc} {cache}"] = row(strat[S]["llm_calls"][casc][cache] + init)
+    for S in ("ours_event", "ours_burst"):
+        rows[S] = row(strat[S]["llm_calls"] + ini["ours_judge_calls"])
+    return {"assumptions": {"usd_per_call": USD_PER_CALL, "local_seconds_per_call": LOCAL_SECONDS_PER_CALL,
+                            "tracked_patient_years": round(py, 1), "pair_years": round(pairy, 1),
+                            "simulated_years": 10},
+            "rows": rows}
 
 
 def staleness(m: dict, scope: str) -> dict:
     out = {}
+    cohs = _cohs(scope)
     for series in ("B1", "B2", "B3", "B3_event"):
-        cohs = ("base", "enriched", "unknown") if scope == "all" else (scope,)
         n = sum(m["dly"][(series, c, "n")] for c in cohs)
         s = sum(m["dly"][(series, c, "sum")] for c in cohs)
         mx = max((m["dly_max"].get((series, c), -1) for c in cohs), default=-1)
@@ -173,10 +245,32 @@ def staleness(m: dict, scope: str) -> dict:
     return out
 
 
+def llm_causes(m: dict, rs: RuleSet, scope: str, top: int = 30) -> dict:
+    """Why ours (per burst) asked the LLM: cause x dependency-pattern class, and the top keys."""
+    cohs = _cohs(scope)
+    by_cause: Counter = Counter()
+    by_class: Counter = Counter()
+    grid: dict[str, Counter] = defaultdict(Counter)
+    for (coh, cause, cls), n in m["cause"].items():
+        if coh in cohs:
+            by_cause[cause] += n
+            by_class[cls] += n
+            grid[cause][cls] += n
+    fam: Counter = Counter()
+    for k, n in m["cause_key"].items():
+        fam[k.split(":")[0]] += n
+    n_text = Counter(pattern_class(c) for c in rs.criteria if c.status == "text")
+    return {"by_cause": dict(by_cause), "by_pattern_class": dict(by_class),
+            "cause_x_class": {k: dict(v) for k, v in grid.items()},
+            "text_criteria_by_pattern_class": dict(n_text),
+            "touched_by_key_family_all_cohorts": dict(sorted(fam.items(), key=lambda x: (-x[1], x[0]))),
+            "top_keys_all_cohorts": sorted(m["cause_key"].items(), key=lambda x: (-x[1], x[0]))[:top]}
+
+
 def triggered_view(m: dict, rs: RuleSet, scope: str) -> dict:
     """Strategy evaluations restricted to criteria that an event or timer touched at least once."""
     crit = {c.criterion_id: c for c in rs.criteria}
-    cohs = ("base", "enriched", "unknown") if scope == "all" else (scope,)
+    cohs = _cohs(scope)
     triggered = {cid for (coh, cid, S, metric), n in m["cid_acc"].items()
                  if S == "ours_event" and metric == "triggered" and n > 0}
     by_trial: dict[str, Counter] = defaultdict(Counter)
@@ -190,8 +284,7 @@ def triggered_view(m: dict, rs: RuleSet, scope: str) -> dict:
     out: dict[str, Any] = {}
     check = {}
     for S in B_STRATS:
-        ev = Counter()
-        ev_all = Counter()
+        ev, ev_all = Counter(), Counter()
         for (coh, nct, s2), n in m["expo"].items():
             if s2 != S or coh not in cohs:
                 continue
@@ -199,11 +292,8 @@ def triggered_view(m: dict, rs: RuleSet, scope: str) -> dict:
                 ev[st] += n * k
             for st, k in by_trial_all[nct].items():
                 ev_all[st] += n * k
-        cached = sum(n for (coh, cid, s2, metric), n in m["cid_acc"].items()
-                     if s2 == S and metric == "llm_cached" and coh in cohs and cid in triggered)
         out[S] = {"evaluations": sum(ev[s] for s in EVAL_STATUSES),
-                  "evaluations_by_status": {s: ev[s] for s in EVAL_STATUSES},
-                  "llm_calls_no_cache": ev["text"], "llm_calls_exact_cache": cached}
+                  "evaluations_by_status": {s: ev[s] for s in EVAL_STATUSES}}
         check[S] = {s: ev_all[s] for s in EVAL_STATUSES}
     for S in ("ours_event", "ours_burst"):
         ev = Counter()
@@ -211,43 +301,73 @@ def triggered_view(m: dict, rs: RuleSet, scope: str) -> dict:
             if s2 == S and metric == "evals" and coh in cohs and cid in triggered:
                 ev[crit[cid].status] += n
         out[S] = {"evaluations": sum(ev[s] for s in EVAL_STATUSES),
-                  "evaluations_by_status": {s: ev[s] for s in EVAL_STATUSES},
-                  "llm_calls_no_cache": ev["text"]}
+                  "evaluations_by_status": {s: ev[s] for s in EVAL_STATUSES}}
     for S in B_STRATS:
-        r = out[S]
-        r["ours_burst_share_of_evaluations"] = _ratio(out["ours_burst"]["evaluations"], r["evaluations"])
-        r["ours_burst_share_of_llm_no_cache"] = _ratio(out["ours_burst"]["llm_calls_no_cache"],
-                                                       r["llm_calls_no_cache"])
-    tracked_ncts = {nct for (coh, nct, s2), n in m["expo"].items()}
-    n_tracked_crit = Counter(crit[c].status for nct in tracked_ncts for c in
-                             [x.criterion_id for x in rs.criteria if x.nct_id == nct] if crit[c].status != "not_patient")
+        out[S]["ours_burst_share_of_evaluations"] = _ratio(out["ours_burst"]["evaluations"], out[S]["evaluations"])
     return {
         "triggered_criteria": len(triggered),
         "triggered_by_status": dict(Counter(crit[c].status for c in triggered)),
         "criteria_by_status": dict(Counter(c.status for c in rs.criteria if c.status != "not_patient")),
-        "criteria_in_tracked_trials_by_status": dict(n_tracked_crit),
-        "triggered_rules_time_sensitive": sum(1 for c in triggered if crit[c].time_sensitive),
         "strategies": out,
         "_selfcheck_baseline_evaluations_from_exposure": check,
     }
 
 
 def eligibility_picture(m: dict, scope: str) -> dict:
-    cohs = ("base", "enriched", "unknown") if scope == "all" else (scope,)
+    cohs = _cohs(scope)
     f = m["final"]
 
     def g(kind, key):
         return sum(f[(c, kind, key)] for c in cohs)
 
+    cand = g("status", "possible") + g("status", "eligible")
     return {
         "final_status": {s: g("status", s) for s in ("eligible", "possible", "ineligible")},
         "final_ineligible_deceased": g("deceased", "ineligible"),
         "ever_eligible_pairs": g("ever_eligible", "pairs"),
         "one_away_by_status": {s: g("one_away", s) for s in ("possible", "ineligible")},
-        "possible_kind": {k: g("possible_kind", k) for k in ("only_text_unobs", "has_rule_unknown")},
-        "possible_pending_has": {k: g("possible_pending_has", k)
-                                 for k in ("rule_unknown", "text", "unobservable", "unk_polarity")},
+        "candidates": cand,
+        "ruled_out": g("status", "ineligible"),
+        "candidates_by_items_left": {("3+" if k == 3 else str(k)): g("candidate_items", k) for k in range(4)},
+        "candidate_items_by_kind": {k: g("candidate_items_by_kind", k) for k in ITEM_KINDS},
+        "candidates_having_kind": {k: g("candidates_having_kind", k) for k in ITEM_KINDS},
+        "candidates_with_one_item_by_kind": {k: g("one_item_kind", k) for k in ITEM_KINDS},
+        "candidates_waiting_only_for_people_or_data": g("candidate_only_human_or_data", "pairs"),
+        "to_confirm_sum_candidates": g("to_confirm_sum", "possible") + g("to_confirm_sum", "eligible"),
     }
+
+
+def candidate_flow(m: dict, cfg: ReplayConfig) -> tuple[list[dict], dict]:
+    """Per trial and month: candidates gained and lost; plus the 'typical' (median) trial."""
+    w0, w1 = to_epoch(cfg.window_start), to_epoch(cfg.window_end)
+    labels = [month_label(t) for t in month_starts(w0, w1) if t < w1] or [month_label(w0)]
+    ncts = sorted({k[0] for k in m["cflow"]})
+    rows = []
+    end: dict[str, int] = {}
+    for nct in ncts:
+        cur = 0
+        for i, lab in enumerate(labels):
+            g, lo, ini = (m["cflow"][(nct, i, k)] for k in ("gain", "loss", "initial"))
+            cur += g + ini - lo
+            rows.append({"nct_id": nct, "month": lab, "initial": ini, "gained": g, "lost": lo, "candidates": cur})
+        end[nct] = cur
+    typical = {}
+    if end:
+        order = sorted(end, key=lambda n: (end[n], n))
+        nct = order[len(order) // 2]
+        rs = [r for r in rows if r["nct_id"] == nct]
+        months = rs[1:]  # month 0 is dominated by the initial load
+        gains = sorted(r["gained"] for r in months)
+        losses = sorted(r["lost"] for r in months)
+        typical = {"nct_id": nct, "candidates_start": rs[0]["candidates"], "candidates_end": end[nct],
+                   "median_gained_per_month": gains[len(gains) // 2] if gains else 0,
+                   "median_lost_per_month": losses[len(losses) // 2] if losses else 0,
+                   "max_gained_in_a_month": max(gains, default=0), "max_lost_in_a_month": max(losses, default=0),
+                   "months_with_any_change": sum(1 for r in months if r["gained"] or r["lost"]),
+                   "months": len(months),
+                   "candidates_end_all_trials_quartiles": [end[order[int(q * (len(order) - 1))]]
+                                                           for q in (0, .25, .5, .75, 1)]}
+    return rows, typical
 
 
 def trigger_summary(m: dict) -> dict:
@@ -271,19 +391,21 @@ def trigger_summary(m: dict) -> dict:
 
 def consistency_summary(m: dict) -> dict:
     comp, mis = Counter(), Counter()
-    trials_c = trials_m = evb = 0
+    trials_c = trials_m = evb = stale = 0
     for c in m["consistency"]:
         comp.update(c["compared"])
         mis.update(c["mismatches"])
         trials_c += c["trials_compared"]
         trials_m += c["trial_mismatches"]
         evb += c["event_vs_burst_mismatches"]
+        stale += c["stale_skipped"]
     return {
         "checkpoints": len(m["consistency"]),
         "patients_per_checkpoint": m["consistency"][0]["patients"] if m["consistency"] else 0,
         "criterion_results_compared": dict(comp), "criterion_mismatches": dict(mis),
+        "stale_text_results_not_compared": stale,
         "trial_statuses_compared": trials_c, "trial_mismatches": trials_m,
-        "ours_event_vs_ours_burst_mismatches": evb,
+        "ours_event_vs_ours_burst_trial_mismatches": evb,
         "per_checkpoint": [{"t": month_label(c["t"]) if c["t"] % 86400 == 0 else c["t"],
                             "compared": sum(c["compared"].values()),
                             "criterion_mismatches": dict(c["mismatches"]),
@@ -296,21 +418,24 @@ def build_metrics(m: dict, rs: RuleSet, cfg: ReplayConfig, *, run_name: str, n_p
     tot = _scope_tot(m["acc"])
     common = {}
     for scope in COHORT_SCOPES:
+        cohs = _cohs(scope)
         common[scope] = {k: tot[(scope, "common", k)] for k in (
-            "events", "events_after_death", "bursts", "initial_pairs", "admitted_pairs")}
-        common[scope]["initial_load_evaluations"] = {s: tot[(scope, "common", "init_" + s)] for s in EVAL_STATUSES}
-        common[scope]["admission_evaluations"] = {s: tot[(scope, "common", "admit_" + s)] for s in EVAL_STATUSES}
-        common[scope]["patients"] = (sum(m["patients"].values()) if scope == "all" else m["patients"][scope])
-        common[scope]["patients_with_tracked_pairs"] = (sum(m["tracked_patients"].values()) if scope == "all"
-                                                        else m["tracked_patients"][scope])
-        common[scope]["tracked_pairs_end"] = common[scope]["initial_pairs"] + common[scope]["admitted_pairs"]
+            "events", "events_after_death", "bursts", "initial_pairs", "admitted_pairs", "dropped_pairs")}
+        common[scope]["patients"] = sum(m["patients"][c] for c in cohs)
+        common[scope]["patients_ever_tracked"] = sum(m["ever_tracked_patients"][c] for c in cohs)
+        common[scope]["patients_tracked_at_end"] = sum(m["tracked_patients"][c] for c in cohs)
+        common[scope]["tracked_pairs_end"] = (common[scope]["initial_pairs"] + common[scope]["admitted_pairs"]
+                                              - common[scope]["dropped_pairs"])
+        common[scope]["tracked_patient_years"] = round(sum(m["years"][(c, "patient_years")] for c in cohs), 1)
+        common[scope]["tracked_pair_years"] = round(sum(m["years"][(c, "pair_years")] for c in cohs), 1)
     events = common["all"]["events"] + common["all"]["events_after_death"]
     replay_s = max((t.get("replay_s", 0) for t in m["timing"]), default=0)
     mem = [t.get("peak_memory_mb") for t in m["timing"] if t.get("peak_memory_mb")]
+    strategies = {scope: strategy_table(tot, scope, m, cfg) for scope in COHORT_SCOPES}
     metrics = {
         "run_name": run_name,
-        "config": {**cfg.to_dict(), "patients": n_patients, "workers": workers,
-                   "partitions": len(m["timing"])},
+        "accounting_version": 2,
+        "config": {**cfg.to_dict(), "patients": n_patients, "workers": workers, "partitions": len(m["timing"])},
         "rules": rs.info,
         "wall_time_s": round(wall_s, 1),
         "throughput": {
@@ -320,16 +445,21 @@ def build_metrics(m: dict, rs: RuleSet, cfg: ReplayConfig, *, run_name: str, n_p
             "events_per_cpu_second": round(events / max(1e-9, sum(t.get("replay_s", 0) for t in m["timing"])), 1),
             "slowest_partition_replay_s": round(replay_s, 1),
             "peak_memory_mb_max_process": round(max(mem), 1) if mem else None,
-            "peak_memory_mb_concurrent_estimate": (round(max(mem) * min(workers, len(mem)), 1)
-                                                   if mem else None),
+            "peak_memory_mb_concurrent_estimate": (round(max(mem) * min(workers, len(mem)), 1) if mem else None),
             "peak_memory_mb_main_process": peak_memory_mb(),
         },
         "history": {"events_applied": m["history_events"], "events_after_death_ignored": m["history_after_death"]},
-        "gate": {"mode": cfg.gate, **{scope: {k: common[scope][k] for k in (
-            "patients", "patients_with_tracked_pairs", "initial_pairs", "admitted_pairs", "tracked_pairs_end")}
-            for scope in COHORT_SCOPES}},
+        "gate": {"mode": cfg.gate, "untrack_at_death": cfg.untrack_at_death,
+                 **{scope: {k: common[scope][k] for k in (
+                     "patients", "patients_ever_tracked", "patients_tracked_at_end", "initial_pairs",
+                     "admitted_pairs", "dropped_pairs", "tracked_pairs_end")} for scope in COHORT_SCOPES}},
         "common": common,
-        "strategies": {scope: strategy_table(tot, scope) for scope in COHORT_SCOPES},
+        "strategies": strategies,
+        "ours_text_counters": engine_text_counters(m),
+        "affordability": {scope: affordability(strategies[scope], {
+            "patient_years": common[scope]["tracked_patient_years"],
+            "pair_years": common[scope]["tracked_pair_years"]}) for scope in COHORT_SCOPES},
+        "llm_causes_ours_burst": {scope: llm_causes(m, rs, scope) for scope in COHORT_SCOPES},
         "triggered_only": {scope: triggered_view(m, rs, scope) for scope in COHORT_SCOPES},
         "staleness": {scope: staleness(m, scope) for scope in COHORT_SCOPES},
         "trigger_stats": trigger_summary(m),
@@ -339,6 +469,7 @@ def build_metrics(m: dict, rs: RuleSet, cfg: ReplayConfig, *, run_name: str, n_p
                     "pending_timers_at_end": m["pending_timers"]},
         "partitions": m["timing"],
     }
+    metrics["candidate_flow_typical_trial"] = candidate_flow(m, cfg)[1]
     if extra:
         metrics.update(extra)
     return metrics
@@ -351,47 +482,48 @@ def timeseries_frames(m: dict, cfg: ReplayConfig):
     import pandas as pd
 
     w0, w1 = to_epoch(cfg.window_start), to_epoch(cfg.window_end)
-    starts = month_starts(w0, w1)
-    labels = [month_label(t) for t in starts if t < w1] or [month_label(w0)]
+    labels = [month_label(t) for t in month_starts(w0, w1) if t < w1] or [month_label(w0)]
     nm = len(labels)
     rows: dict[tuple[int, str], Counter] = defaultdict(Counter)
     for (mi, coh, S, metric), n in m["acc"].items():
         for c in (coh, "all"):
             r = rows[(mi, c)]
-            if S == "common":
+            if S in ("common", "ours"):
                 r[metric] += n
-            else:
-                if metric.startswith("evals_"):
-                    r[f"evals_{S}"] += n
-                    if metric == "evals_text":
-                        r[f"llm_no_cache_{S}"] += n
-                elif metric == "llm_cached":
-                    r[f"llm_exact_cache_{S}"] += n
-                elif metric in ("changed", "timer_evals", "status_changes"):
-                    r[f"{metric}_{S}"] += n
-    cols = ["events", "events_after_death", "bursts", "initial_pairs", "admitted_pairs"]
-    for S in STRATEGIES:
-        cols += [f"evals_{S}", f"llm_no_cache_{S}", f"llm_exact_cache_{S}", f"changed_{S}"]
-    cols += ["timer_evals_ours_event", "timer_evals_ours_burst", "status_changes_ours_event",
-             "status_changes_ours_burst"]
+            elif metric.startswith("evals_"):
+                r[f"evals_{S}"] += n
+                if metric == "evals_text":
+                    r[f"llm_{S}" if S.startswith("ours") else f"llm_nocache_{S}"] += n
+            elif metric in ("llm_dep", "llm_cascade", "llm_dep_cascade", "changed", "timer_evals",
+                            "status_changes"):
+                r[f"{metric}_{S}"] += n
+    cols = ["events", "events_after_death", "bursts", "initial_pairs", "admitted_pairs", "dropped_pairs"]
+    for S in B_STRATS:
+        cols += [f"evals_{S}", f"llm_nocache_{S}", f"llm_dep_{S}", f"llm_cascade_{S}", f"llm_dep_cascade_{S}",
+                 f"changed_{S}"]
+    for S in ("ours_event", "ours_burst"):
+        cols += [f"evals_{S}", f"llm_{S}", f"changed_{S}", f"timer_evals_{S}", f"status_changes_{S}"]
     cohorts = ["all"] + sorted({c for (_, c) in rows if c != "all"})
     out = []
     for c in cohorts:
         tracked = 0
         for i in range(nm):
             r = rows.get((i, c), Counter())
-            tracked += r["initial_pairs"] + r["admitted_pairs"]
+            tracked += r["initial_pairs"] + r["admitted_pairs"] - r["dropped_pairs"]
             out.append({"month": labels[i], "cohort": c, **{k: r[k] for k in cols}, "tracked_pairs": tracked})
     ts = pd.DataFrame(out)
-    # trial statuses at the end of each month
+    sd: dict[tuple[int, str, str], int] = Counter()
+    for (mi, coh, s), n in m["sdelta"].items():
+        sd[(mi, coh, s)] += n
+        sd[(mi, "all", s)] += n
     srows = []
     for c in cohorts:
         cur = Counter()
         for i in range(nm):
             for st in ("eligible", "possible", "ineligible"):
-                cur[st] += sum(n for (mi, coh, s), n in m["sdelta"].items()
-                               if mi == i and s == st and (c == "all" or coh == c))
-            srows.append({"month": labels[i], "cohort": c, **{s: cur[s] for s in ("eligible", "possible", "ineligible")}})
+                cur[st] += sd.get((i, c, st), 0)
+            srows.append({"month": labels[i], "cohort": c, **{s: cur[s] for s in ("eligible", "possible", "ineligible")},
+                          "candidates": cur["eligible"] + cur["possible"]})
     return ts, pd.DataFrame(srows)
 
 
@@ -408,31 +540,47 @@ def write_outputs(out_dir: str | Path, m: dict, metrics: dict, rs: RuleSet, cfg:
     sc.to_csv(out / "trial_status_counts_monthly.csv", index=False)
     files.update(timeseries="timeseries_monthly.csv", status_counts="trial_status_counts_monthly.csv")
 
+    flow, _ = candidate_flow(m, cfg)
+    pd.DataFrame(flow, columns=["nct_id", "month", "initial", "gained", "lost", "candidates"]).to_csv(
+        out / "candidate_flow_monthly.csv", index=False)
+    files["candidate_flow"] = "candidate_flow_monthly.csv"
+
     index = DependencyIndex(rs.criteria)
     krows = [{"key": k, "events": v[0], "mean_criteria_touched": v[1] / v[0] if v[0] else 0,
               "share_touching_nothing": v[2] / v[0] if v[0] else 0,
-              "criteria_in_index_for_key": len(index.lookup(k))}
+              "criteria_in_index_for_key": len(index.lookup(k)),
+              "llm_calls_ours_burst": m["cause_key"].get(k, 0)}
              for k, v in m["kstats"].items()]
     kdf = pd.DataFrame(krows, columns=["key", "events", "mean_criteria_touched", "share_touching_nothing",
-                                       "criteria_in_index_for_key"])
+                                       "criteria_in_index_for_key", "llm_calls_ours_burst"])
     kdf.sort_values(["events", "key"], ascending=[False, True]).to_csv(out / "trigger_by_key.csv", index=False)
+    pd.DataFrame([{"key": k, "llm_calls_ours_burst": n} for k, n in
+                  sorted(m["cause_key"].items(), key=lambda x: (-x[1], x[0]))],
+                 columns=["key", "llm_calls_ours_burst"]).to_csv(out / "llm_calls_by_key.csv", index=False)
     kinds = []
     for (coh, kind), v in sorted(m["kind_stats"].items()):
         kinds.append({"cohort": coh, "kind": kind, "events": v[0], "criteria_touched": v[1],
                       "events_touching_nothing": v[2], "events_from_untracked_patients": v[3]})
     pd.DataFrame(kinds).to_csv(out / "trigger_by_kind.csv", index=False)
-    files.update(trigger_by_key="trigger_by_key.csv", trigger_by_kind="trigger_by_kind.csv")
+    files.update(trigger_by_key="trigger_by_key.csv", trigger_by_kind="trigger_by_kind.csv",
+                 llm_calls_by_key="llm_calls_by_key.csv")
 
+    per_cid: dict[tuple[str, str, str], int] = Counter()
+    for (coh, cid, s2, met), n in m["cid_acc"].items():
+        per_cid[(cid, s2, met)] += n
+    per_nct: dict[tuple[str, str], int] = Counter()
+    for (coh, nct, s2), n in m["expo"].items():
+        per_nct[(nct, s2)] += n
     crows = []
     for c in rs.criteria:
         r = {"criterion_id": c.criterion_id, "status": c.status, "polarity": c.polarity,
-             "time_sensitive": c.time_sensitive, "depends_on": " ".join(c.depends_on)}
+             "time_sensitive": c.time_sensitive, "pattern_class": pattern_class(c),
+             "depends_on": " ".join(c.depends_on)}
         for S in ("ours_event", "ours_burst"):
-            r[f"evals_{S}"] = sum(n for (coh, cid, s2, met), n in m["cid_acc"].items()
-                                  if cid == c.criterion_id and s2 == S and met == "evals")
+            r[f"evals_{S}"] = per_cid[(c.criterion_id, S, "evals")]
         for S in B_STRATS:
-            r[f"evals_{S}"] = sum(n for (coh, nct, s2), n in m["expo"].items()
-                                  if nct == c.nct_id and s2 == S) if c.status != "not_patient" else 0
+            r[f"evals_{S}"] = per_nct[(c.nct_id, S)] if c.status != "not_patient" else 0
+            r[f"llm_dep_{S}"] = per_cid[(c.criterion_id, S, "llm_dep")]
         crows.append(r)
     pd.DataFrame(crows).to_csv(out / "criteria_activity.csv", index=False)
     files["criteria_activity"] = "criteria_activity.csv"

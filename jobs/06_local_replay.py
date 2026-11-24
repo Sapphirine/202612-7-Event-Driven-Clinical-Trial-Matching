@@ -32,12 +32,13 @@ from ctm.replay.runner import build_metrics, merge, run_partitions, write_output
 from ctm.replay.source import load_patients, sample_patients  # noqa: E402
 
 PILOT_RULES = REPO / "data/processed/rules/pilot/criteria_rules.jsonl"
+PILOT_V2_RULES = REPO / "data/processed/rules/pilot_v2/criteria_rules.jsonl"
 HANDWRITTEN_RULES = REPO / "tests/replay/fixtures/handwritten_rules.jsonl"
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--rules", default=None, help="criteria JSONL (default: pilot rules if present, "
+    ap.add_argument("--rules", default=None, help="criteria JSONL (default: pilot_v2, else pilot, "
                     "else the hand-written fixture)")
     ap.add_argument("--trials", default=None, help="trials JSON (default: sibling trials.json / *_trials.json)")
     ap.add_argument("--events", default=str(REPO / "data/processed/events"))
@@ -45,7 +46,11 @@ def main(argv=None) -> int:
     ap.add_argument("--manifest", default=None, help="events _MANIFEST.json with focus_code_sets")
     ap.add_argument("--sample", type=int, default=1000, help="patients, stratified by cohort; 0 = everyone")
     ap.add_argument("--seed", type=int, default=6893)
-    ap.add_argument("--gate", choices=("window", "now", "none"), default="window")
+    ap.add_argument("--gate", choices=("window", "now", "none"), default="now")
+    ap.add_argument("--cascade", action="store_true",
+                    help="engine lazy_text: do not judge text criteria of pairs already ruled out")
+    ap.add_argument("--keep-dead", action="store_true",
+                    help="keep tracking the pairs of patients who died (default: drop them at death)")
     ap.add_argument("--no-timers", action="store_true", help="disable engine timers (experiment 2 control)")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--parts", type=int, default=None, help="partitions (default 3 x workers)")
@@ -60,23 +65,27 @@ def main(argv=None) -> int:
     ap.add_argument("--out-root", default=str(REPO / "data/processed/replay"))
     a = ap.parse_args(argv)
 
-    rules = Path(a.rules) if a.rules else (PILOT_RULES if PILOT_RULES.is_file() else HANDWRITTEN_RULES)
+    rules = Path(a.rules) if a.rules else next(
+        (p for p in (PILOT_V2_RULES, PILOT_RULES) if p.is_file()), HANDWRITTEN_RULES)
     trials = Path(a.trials) if a.trials else default_trials_path(rules)
     manifest = Path(a.manifest) if a.manifest else Path(a.events) / "_MANIFEST.json"
     months = tuple(a.months.split(":")) if a.months else (None, None)
     rs = load_ruleset(rules, trials, manifest)
-    tag = "pilot" if rules.resolve() == PILOT_RULES.resolve() else rules.stem.replace("_rules", "")
+    tag = rules.parent.name if rules.name == "criteria_rules.jsonl" else rules.stem.replace("_rules", "")
     n = a.sample if a.sample > 0 else None
-    name = a.run_name or (f"{tag}_{'all' if n is None else n}p_gate-{a.gate}" + ("_notimers" if a.no_timers else ""))
+    name = a.run_name or (f"{tag}_{'all' if n is None else n}p_gate-{a.gate}" + ("_keepdead" if a.keep_dead else "")
+                          + ("_cascade" if a.cascade else "") + ("_notimers" if a.no_timers else ""))
     out = Path(a.out_root) / name
 
     cfg = ReplayConfig(events_dir=str(a.events), rules=str(rules), trials=str(trials) if trials else None,
                        manifest=str(manifest), gate=a.gate, use_timers=not a.no_timers,
+                       lazy_text=a.cascade, untrack_at_death=not a.keep_dead,
                        checkpoint_months=a.checkpoint_months, consistency_fraction=a.consistency_fraction,
                        replay_months=months, out_dir=str(out), record_status_changes=not a.no_status_changes)
     patients = sample_patients(load_patients(a.patients), n, a.seed)
     print(f"[06] run {name}: {len(patients)} patients, rules {rules} ({rs.info['criteria']} criteria, "
           f"{rs.info['trials_with_criteria']} trials), gate={a.gate}, timers={not a.no_timers}, "
+          f"cascade={a.cascade}, untrack_at_death={not a.keep_dead}, "
           f"workers={a.workers}", flush=True)
     t0 = time.perf_counter()
     results = run_partitions(cfg, patients, workers=a.workers, parts=a.parts)
@@ -98,9 +107,15 @@ def main(argv=None) -> int:
     s = metrics["strategies"]["all"]
     print(f"[06] done in {wall:.1f}s ({metrics['throughput']['events_per_second_wall']} events/s); "
           f"pairs tracked {metrics['gate']['all']['tracked_pairs_end']}")
-    for S, r in s.items():
-        print(f"     {S:11s} evals {r['evaluations']:>13,}  llm {r['llm_calls_no_cache']:>12,}  "
-              f"llm+cache {r['llm_calls_exact_cache']:>10,}  changed {r['results_changed']:>9,}")
+    for S in ("B1", "B2", "B3", "ours_event", "ours_burst"):
+        r = s[S]
+        llm = r["llm_calls"]
+        if isinstance(llm, dict):
+            llm = (f"llm none {llm['no_cascade']['no_cache']:,} / dep {llm['no_cascade']['dep_cache']:,} / "
+                   f"casc {llm['cascade']['no_cache']:,} / casc+dep {llm['cascade']['dep_cache']:,}")
+        else:
+            llm = f"llm {llm:,}"
+        print(f"     {S:11s} evals {r['evaluations']:>14,}  {llm}  changed {r['results_changed']:,}")
     c = metrics["consistency"]
     print(f"[06] consistency: {json.dumps(c['criterion_mismatches'])} criterion mismatches over "
           f"{sum(c['criterion_results_compared'].values()):,} compared; trial mismatches {c['trial_mismatches']}")

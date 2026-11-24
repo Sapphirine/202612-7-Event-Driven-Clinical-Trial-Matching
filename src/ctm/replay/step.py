@@ -24,7 +24,16 @@ Mapping onto Spark Structured Streaming (next stage):
   :func:`patient_step` for each burst in time order, and registers an
   event-time timer at :func:`next_wakeup` (the earliest criterion or gate
   timer); when the timer expires it calls ``patient_step(ctx, blob, None, until=t)``;
-* ``ctx`` is built once per executor from the broadcast rules file;
+* ``ctx`` is built once per executor from the broadcast rules file, with the
+  production flags ``lazy_text=True`` (the cascade: text criteria of ruled-out
+  pairs are not sent to the LLM; their ids stay in the blob's ``stale`` list and
+  are judged in the step in which the pair reopens) and ``untrack_at_death=True``
+  (a death reports every pair ``ineligible`` once, then the blob keeps no pairs,
+  results or timers, so the key's state shrinks to the patient facts);
+* the judge (local model, cloud fallback, answer cache) is called inside the
+  step, so one micro-batch makes the LLM calls of its bursts; with the cascade a
+  call can also come from a timer step (a deferred criterion released when a
+  time window closes);
 * the returned status changes go to PostgreSQL from ``foreachBatch``.
 """
 
@@ -49,13 +58,18 @@ class StepContext:
     index: DependencyIndex
     gate: CandidateGate
     use_timers: bool = True
+    lazy_text: bool = False          # engine cascade: do not judge text criteria of ruled-out pairs
+    untrack_at_death: bool = False   # engine: drop a patient's pairs when they die
 
     @classmethod
-    def from_ruleset(cls, rs: RuleSet, gate_mode: str, window: tuple[int, int], use_timers: bool = True):
-        return cls(DependencyIndex(rs.criteria), CandidateGate(rs.trials, gate_mode, window), use_timers)
+    def from_ruleset(cls, rs: RuleSet, gate_mode: str, window: tuple[int, int], use_timers: bool = True,
+                     lazy_text: bool = False, untrack_at_death: bool = False):
+        return cls(DependencyIndex(rs.criteria), CandidateGate(rs.trials, gate_mode, window), use_timers,
+                   lazy_text, untrack_at_death)
 
     def engine(self) -> IncrementalEngine:
-        return IncrementalEngine(self.index, gate=_never, use_timers=self.use_timers, ignore_after_death=True)
+        return IncrementalEngine(self.index, gate=_never, use_timers=self.use_timers, ignore_after_death=True,
+                                 lazy_text=self.lazy_text, untrack_at_death=self.untrack_at_death)
 
 
 def _load(ctx: StepContext, blob: Mapping[str, Any]) -> IncrementalEngine:

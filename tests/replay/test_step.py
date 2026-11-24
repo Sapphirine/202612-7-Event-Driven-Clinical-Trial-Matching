@@ -14,17 +14,20 @@ from ctm.replay.step import StepContext, new_patient, next_wakeup, patient_step
 from ctm.state import to_epoch
 
 
-@pytest.mark.parametrize("gate", ["window", "now"])
-def test_blob_by_blob_equals_partition(make_cfg, dataset, gate):
-    cfg = make_cfg(gate=gate, record_status_changes=True, consistency_fraction=0.0)
+@pytest.mark.parametrize("gate,lazy,untrack", [("window", False, False), ("now", False, True), ("now", True, True)])
+def test_blob_by_blob_equals_partition(make_cfg, dataset, gate, lazy, untrack):
+    cfg = make_cfg(gate=gate, record_status_changes=True, consistency_fraction=0.0, lazy_text=lazy,
+                   untrack_at_death=untrack)
     rs = load_ruleset(cfg.rules, cfg.trials, cfg.manifest)
     patients = load_patients(dataset / "patients")
     part = Partition(cfg, rs, patients)
     part.run()
     expected = Counter((r[0], r[2], r[3], r[4], r[5], r[6], r[7]) for r in part.rows)
+    if lazy:
+        assert part.eng_b.counters.judge_calls_avoided > 0
 
     w0, w1 = to_epoch(cfg.window_start), to_epoch(cfg.window_end)
-    ctx = StepContext.from_ruleset(rs, gate, (w0, w1))
+    ctx = StepContext.from_ruleset(rs, gate, (w0, w1), lazy_text=lazy, untrack_at_death=untrack)
     history: dict[str, list] = {p["patient_id"]: [] for p in patients}
     for _, rows in iter_events(cfg.events_dir, "history"):
         for r in rows:
@@ -54,5 +57,6 @@ def test_blob_by_blob_equals_partition(make_cfg, dataset, gate):
             {k: v["status"] for k, v in mine["results"].items()}, pid
         assert blob["engine"]["trials"] == mine["trials"], pid
         assert blob["engine"]["timers"] == mine["timers"], pid
+        assert blob["engine"].get("stale") == mine.get("stale"), pid
     assert got == expected
     assert sum(expected.values()) > 50
