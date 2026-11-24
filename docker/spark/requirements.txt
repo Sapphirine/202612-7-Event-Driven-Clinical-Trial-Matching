@@ -1,0 +1,19 @@
+# Python packages inside the spark container (Python 3.13). Fully pinned.
+# pandas stays on 2.x here: PySpark 4.2.1 warns that pandas >= 3 is not fully supported.
+# (The host .venv uses pandas 3.x; it does not run Spark.)
+pyspark==4.2.1
+py4j==0.10.9.9
+pandas==2.3.3
+pyarrow==26.0.1
+numpy==2.3.5
+psycopg[binary]==3.3.9
+psycopg-binary==3.3.9
+confluent-kafka==2.16.2
+pytest==9.2.0
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
+python-dateutil==4.0.0
+pytz==2026.6
+tzdata==2026.6

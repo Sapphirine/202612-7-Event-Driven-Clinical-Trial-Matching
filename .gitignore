@@ -1,5 +1,6 @@
 # Local data and generated artifacts
 data/
+tools/
 output/
 checkpoints/
 spark-warehouse/
@@ -14,6 +15,8 @@ derby.log
 _archive/
 
 # Secrets and local settings
+key.txt
+*.key
 .env
 .env.*
 !.env.example
