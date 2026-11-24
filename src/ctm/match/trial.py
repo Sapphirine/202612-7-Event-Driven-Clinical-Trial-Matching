@@ -11,8 +11,11 @@ unknown         pending      pending      pending
 ==============  ===========  ===========  ==========
 
 * ``not_patient`` criteria are ignored.
-* ``text`` and ``unobservable`` criteria take the status their evaluation gave
-  (``unknown`` until a judge decides), so an unjudged one is pending.
+* ``text`` criteria take the status their judge gave (``unknown`` until a
+  judge decides), so an unjudged one is pending.
+* ``unobservable`` and ``human`` (v1.1) criteria are always ``unknown``: they
+  never fail a pair and are pending. They are also counted in ``to_confirm``
+  (criteria only a person or another data source can settle).
 * Criteria whose polarity is ``unknown`` (the splitter could not tell inclusion
   from exclusion) can never fail a trial, but a human must look at them, so
   they are always pending: such a trial is at best ``possible``.
@@ -30,13 +33,14 @@ from typing import Iterable
 
 from ctm.rules.model import Criterion
 
-from .evaluation import MET, NOT_MET
+from .evaluation import MET, NOT_MET, is_opaque_unknown
 
 ELIGIBLE = "eligible"
 INELIGIBLE = "ineligible"
 POSSIBLE = "possible"
 
 PASS, FAIL, PENDING = "pass", "fail", "pending"
+TO_CONFIRM_STATUSES = ("unobservable", "human")
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +49,10 @@ class TrialStatus:
     failed: int = 0
     pending: int = 0
     deceased: bool = False
+    to_confirm: int = 0
+    opaque_pending: int = 0
+    """Pending rule criteria whose ``unknown`` comes (at least partly) from an ``opaque``
+    part (a partial rule), as opposed to missing data such as an absent lab result."""
 
     @property
     def blocking(self) -> int:
@@ -52,7 +60,8 @@ class TrialStatus:
 
     def to_dict(self) -> dict:
         return {"status": self.status, "failed": self.failed, "pending": self.pending,
-                "blocking": self.blocking, "deceased": self.deceased}
+                "blocking": self.blocking, "deceased": self.deceased, "to_confirm": self.to_confirm,
+                "opaque_pending": self.opaque_pending}
 
 
 def criterion_outcome(criterion: Criterion, status: str) -> str | None:
@@ -66,19 +75,27 @@ def criterion_outcome(criterion: Criterion, status: str) -> str | None:
     return PENDING
 
 
-def trial_status(results: Iterable[tuple[Criterion, str]], deceased: bool = False) -> TrialStatus:
-    """Combine ``(criterion, criterion_status)`` pairs of one trial."""
-    failed = pending = 0
-    for crit, status in results:
+def trial_status(results: Iterable[tuple], deceased: bool = False) -> TrialStatus:
+    """Combine ``(criterion, criterion_status)`` pairs of one trial.
+
+    Items may also be ``(criterion, status, result)``; then ``opaque_pending`` is counted.
+    """
+    failed = pending = to_confirm = opaque = 0
+    for item in results:
+        crit, status = item[0], item[1]
         o = criterion_outcome(crit, status)
         if o == FAIL:
             failed += 1
         elif o == PENDING:
             pending += 1
+            if crit.status in TO_CONFIRM_STATUSES:
+                to_confirm += 1
+            elif len(item) > 2 and item[2] is not None and is_opaque_unknown(item[2]):
+                opaque += 1
     if deceased or failed:
         s = INELIGIBLE
     elif pending:
         s = POSSIBLE
     else:
         s = ELIGIBLE
-    return TrialStatus(s, failed, pending, deceased)
+    return TrialStatus(s, failed, pending, deceased, to_confirm, opaque)

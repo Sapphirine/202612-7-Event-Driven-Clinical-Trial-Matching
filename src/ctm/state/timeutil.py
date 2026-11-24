@@ -85,6 +85,32 @@ def anniversary(birth: date, years: int) -> int:
     return to_epoch(d)
 
 
+@lru_cache(maxsize=65_536)
+def month_anniversary(birth: date, months: int) -> int:
+    """Epoch seconds at which someone born on ``birth`` turns ``months`` months old.
+
+    Same rule as birthdays: a day that does not exist in the target month
+    (31st, 30th, 29 Feb) moves to the 1st of the following month.
+    """
+    y, m = divmod(birth.month - 1 + months, 12)
+    y += birth.year
+    m += 1
+    try:
+        d = date(y, m, birth.day)
+    except ValueError:
+        d = date(y + (m == 12), m % 12 + 1, 1)
+    return to_epoch(d)
+
+
+def age_months(birth: date, t: int) -> int:
+    """Completed months of age at epoch time ``t``."""
+    d = (_EPOCH + timedelta(seconds=t)).date()
+    months = (d.year - birth.year) * 12 + d.month - birth.month
+    if t < month_anniversary(birth, months):
+        months -= 1
+    return months
+
+
 def age_years(birth: date, t: int) -> int:
     """Completed years of age at epoch time ``t`` (may be negative before birth)."""
     d = (_EPOCH + timedelta(seconds=t)).date()

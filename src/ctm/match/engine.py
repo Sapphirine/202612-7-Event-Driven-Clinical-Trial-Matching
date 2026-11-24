@@ -39,6 +39,37 @@ whose time is strictly after the patient's recorded death is not applied and
 re-evaluates nothing; it is counted in ``counters.events_after_death``.
 (Results are frozen at death either way; this only avoids pointless work.)
 
+With ``untrack_at_death=True`` (default False), a ``death`` event first
+reports every tracked pair as ``ineligible`` (deceased) as usual, then stops
+tracking the patient's pairs silently (no further status change is reported;
+results and timers are dropped; ``counters.pairs_dropped_at_death``), and
+:meth:`track` refuses pairs of a dead patient. It composes with
+``ignore_after_death``: that option decides whether later events are applied to
+the patient state at all, this one whether any pair is left to evaluate.
+
+Text cascade (``lazy_text=True``, default False)
+------------------------------------------------
+A text criterion is not judged while its pair is *ruled out*: the patient is
+dead, or some other criterion of the pair fails with a fresh result (an
+inclusion not met or an exclusion met, from a rule or from an earlier judge
+answer that is not stale). A text criterion touched in that state (dependency
+key, timer, init, recheck, death) is only marked *stale*; for trial status a
+stale criterion counts as ``unknown``. In every evaluation round the rule-like
+criteria are evaluated first; then, for each touched pair, stale text criteria
+are judged one by one (criterion order of the trial) while the pair is not
+ruled out, so the first failing judge answer stops the rest. A pair that stops
+being ruled out (a rule result or the clock changed) gets its stale criteria
+judged in that same round, before its new status is reported.
+
+Guarantee (tested): if the judge is a deterministic function of the patient
+facts its criterion depends on, every pair's trial *status* equals the status
+of the non-lazy engine (and of :meth:`full_recompute`) at all times. Criterion
+results differ only for stale text criteria, which exist only in ruled-out
+pairs; the ``blocking`` count of a ruled-out pair counts them as pending.
+Counters: ``text_touches`` (would-be judge calls), ``judge_calls`` (made),
+``judge_calls_avoided`` (= touches - calls), ``stale_marks``,
+``deferred_judge_calls``. ``export_patient`` adds a ``stale`` list (lazy only).
+
 Bursts and replay hooks (additive, opt-in)
 ------------------------------------------
 * :meth:`process_burst` processes one *burst* (all events of one patient with
@@ -68,9 +99,13 @@ from ctm.rules.model import Criterion
 from ctm.state.patient_state import PatientState
 from ctm.state.timeutil import to_epoch, to_iso
 
-from .evaluation import DEFAULT_POLICY, Judge, Policy, Result, evaluate_criterion
+from .evaluation import DEFAULT_POLICY, UNKNOWN, Judge, Policy, Result, evaluate_criterion
 from .index import DependencyIndex
-from .trial import TrialStatus, trial_status
+from .trial import FAIL, TrialStatus, criterion_outcome, trial_status
+
+DEFERRED = Result(UNKNOWN, ({"atom": "text", "status": UNKNOWN,
+                             "reason": "not judged yet: the pair is ruled out by another criterion"},))
+"""lazy_text: placeholder result of a text criterion that has never been judged."""
 
 Gate = Callable[[PatientState, str], bool]
 EvalHook = Callable[[str, str, int, str, "Result | None", Result], None]
@@ -103,15 +138,29 @@ class Counters:
     trial_status_updates: int = 0
     status_changes: int = 0
     events_after_death: int = 0
+    text_touches: int = 0
+    """Times a text criterion was due for judging (dependency touched, timer, init, recheck).
+    Without ``lazy_text`` every touch is a judge call."""
+    stale_marks: int = 0
+    """lazy_text: touches left un-judged at the end of their round (pair ruled out)."""
+    deferred_judge_calls: int = 0
+    """lazy_text: judge calls for a criterion that had been left stale in an earlier round."""
+    pairs_dropped_at_death: int = 0
 
     @property
     def llm_calls_needed(self) -> int:
         """Evaluations of ``text`` criteria = LLM calls the method would make (no cache)."""
         return self.evaluations_by_status["text"]
 
+    @property
+    def judge_calls_avoided(self) -> int:
+        """Touches of text criteria that did not lead to a judge call (0 without ``lazy_text``)."""
+        return self.text_touches - self.judge_calls
+
     def to_dict(self) -> dict[str, Any]:
         d = {k: (dict(v) if isinstance(v, dict) else v) for k, v in self.__dict__.items()}
         d["llm_calls_needed"] = self.llm_calls_needed
+        d["judge_calls_avoided"] = self.judge_calls_avoided
         return d
 
 
@@ -168,6 +217,8 @@ class _Engine:
         use_timers: bool = True,
         ignore_after_death: bool = False,
         on_evaluate: EvalHook | None = None,
+        lazy_text: bool = False,
+        untrack_at_death: bool = False,
     ):
         self.index = criteria if isinstance(criteria, DependencyIndex) else DependencyIndex(criteria)
         self.policy = policy
@@ -176,6 +227,10 @@ class _Engine:
         self.use_timers = use_timers
         self.ignore_after_death = ignore_after_death
         self.on_evaluate = on_evaluate
+        self.lazy_text = lazy_text
+        self.untrack_at_death = untrack_at_death
+        self._stale: dict[str, dict[str, int]] = {}  # lazy_text: pid -> {cid: round it went stale}
+        self._round_no = 0
         self.clock: int | None = None
         self.counters = Counters()
         self.states: dict[str, PatientState] = {}
@@ -213,23 +268,22 @@ class _Engine:
         """Start tracking one pair and evaluate all its criteria now."""
         if nct_id in self.tracked[patient_id]:
             return []
-        self.tracked[patient_id].add(nct_id)
         t = self._now()
-        for cid in self._criteria_of(nct_id):
-            self._tracked_cids[patient_id].add(cid)
-            self._evaluate(patient_id, cid, t, "init")
+        if self.untrack_at_death:
+            d = self.states[patient_id].death_ts
+            if d is not None and d <= t:
+                return []  # dead patients' pairs are not tracked
+        self.tracked[patient_id].add(nct_id)
+        cids = self._criteria_of(nct_id)
+        self._tracked_cids[patient_id].update(cids)
+        self._round(patient_id, cids, t, "init")
         return self._update_trials(patient_id, [nct_id], t, "init")
 
     def untrack(self, patient_id: str, nct_id: str) -> list[StatusChange]:
         """Stop tracking one pair (drops its results and timers)."""
         if nct_id not in self.tracked.get(patient_id, ()):
             return []
-        self.tracked[patient_id].discard(nct_id)
-        for cid in self.index.criteria_of(nct_id):
-            self._tracked_cids[patient_id].discard(cid)
-            self.results[patient_id].pop(cid, None)
-            self._timer_at.pop((patient_id, cid), None)
-        old = self.trial_statuses[patient_id].pop(nct_id, None)
+        old = self._forget_pair(patient_id, nct_id)
         if old is None:
             return []
         self.counters.status_changes += 1
@@ -287,17 +341,21 @@ class _Engine:
                 self.counters.events_applied += 1
                 touched[pid].add(event_key(e))
             for pid, keys in touched.items():
-                if "demo:death" in keys:
+                death = "demo:death" in keys
+                if death:
                     cids = set(self._tracked_cids[pid])
                 else:
                     cids = self._affected(pid, keys)
-                ncts = set()
-                for cid in sorted(cids):
-                    if self._evaluate(pid, cid, t, "event"):
-                        ncts.add(self.index.criteria[cid].nct_id)
-                if "demo:death" in keys:
+                ncts = self._round(pid, sorted(cids), t, "event")
+                if death:
                     ncts = set(self.tracked[pid])
                 changes += self._update_trials(pid, sorted(ncts), t, "event")
+                if death and self.untrack_at_death:
+                    d = self.states[pid].death_ts
+                    if d is not None and d <= t:
+                        for nct in sorted(self.tracked[pid]):
+                            self._forget_pair(pid, nct)
+                            self.counters.pairs_dropped_at_death += 1
         return changes
 
     def process_burst(self, events: Iterable[Mapping[str, Any]]) -> list[StatusChange]:
@@ -328,10 +386,7 @@ class _Engine:
         t = self._now()
         cids = self._tracked_cids[patient_id] if criteria is None else (
             set(criteria) & self._tracked_cids[patient_id])
-        ncts = set()
-        for cid in sorted(cids):
-            if self._evaluate(patient_id, cid, t, trigger):
-                ncts.add(self.index.criteria[cid].nct_id)
+        ncts = self._round(patient_id, sorted(cids), t, trigger)
         return self._update_trials(patient_id, sorted(ncts), t, trigger)
 
     def advance_time(self, to) -> list[StatusChange]:
@@ -349,13 +404,11 @@ class _Engine:
                     del self._timer_at[(pid, cid)]
                     due[pid].append(cid)
             for pid, cids in due.items():
-                ncts = set()
-                for cid in sorted(set(cids)):
-                    if cid not in self._tracked_cids[pid]:
-                        continue
-                    self.counters.timers_fired += 1
-                    if self._evaluate(pid, cid, t, "timer"):
-                        ncts.add(self.index.criteria[cid].nct_id)
+                live = [cid for cid in sorted(set(cids)) if cid in self._tracked_cids.get(pid, ())]
+                if not live:
+                    continue
+                self.counters.timers_fired += len(live)
+                ncts = self._round(pid, live, t, "timer")
                 changes += self._update_trials(pid, sorted(ncts), t, "timer")
         if self.clock is None or to > self.clock:
             self.clock = to
@@ -379,9 +432,9 @@ class _Engine:
                 pairs = []
                 for cid in self._criteria_of(nct):
                     crit = self.index.criteria[cid]
-                    s = evaluate_criterion(crit, st, t, self.policy, self.judge).status
-                    crit_out[(pid, cid)] = s
-                    pairs.append((crit, s))
+                    r = evaluate_criterion(crit, st, t, self.policy, self.judge)
+                    crit_out[(pid, cid)] = r.status
+                    pairs.append((crit, r.status, r))
                 ts = trial_status(pairs, deceased)
                 trial_out[(pid, nct)] = (ts.status, ts.blocking)
         return Snapshot(crit_out, trial_out)
@@ -406,7 +459,7 @@ class _Engine:
         gate, counters, clock) are not included.
         """
         pid = patient_id
-        return {
+        blob = {
             "patient_id": pid,
             "state": self.states[pid].to_dict(),
             "tracked": sorted(self.tracked[pid]),
@@ -414,6 +467,9 @@ class _Engine:
             "trials": {nct: ts.to_dict() for nct, ts in sorted(self.trial_statuses[pid].items())},
             "timers": {cid: t for (p, cid), t in sorted(self._timer_at.items()) if p == pid},
         }
+        if self.lazy_text:  # only then, so blobs of non-lazy engines are unchanged
+            blob["stale"] = sorted(self._stale.get(pid, ()))
+        return blob
 
     def import_patient(self, blob: Mapping[str, Any]) -> None:
         """Load a patient exported by :meth:`export_patient` (no evaluation, no counters)."""
@@ -425,17 +481,22 @@ class _Engine:
         self._tracked_cids[pid] = {cid for nct in self.tracked[pid] for cid in self._criteria_of(nct)}
         self.results[pid] = {cid: Result.from_dict(r) for cid, r in blob["results"].items()}
         self.trial_statuses[pid] = {
-            nct: TrialStatus(d["status"], d["failed"], d["pending"], d["deceased"])
+            nct: TrialStatus(d["status"], d["failed"], d["pending"], d["deceased"], d.get("to_confirm", 0),
+                            d.get("opaque_pending", 0))
             for nct, d in blob["trials"].items()}
         for cid, t in blob["timers"].items():
             t = int(t)
             self._timer_at[(pid, cid)] = t
             heapq.heappush(self._heap, (t, pid, cid))
+        stale = blob.get("stale") or ()
+        if stale:
+            self._stale[pid] = {cid: -1 for cid in stale}  # -1: stale since an earlier step
 
     def drop_patient(self, patient_id: str) -> None:
         """Forget a patient entirely (state, results, timers); counters are kept."""
         pid = patient_id
-        for d in (self.states, self.tracked, self._tracked_cids, self.results, self.trial_statuses):
+        for d in (self.states, self.tracked, self._tracked_cids, self.results, self.trial_statuses,
+                  self._stale):
             d.pop(pid, None)
         for key in [k for k in self._timer_at if k[0] == pid]:
             del self._timer_at[key]  # heap entries become stale and are skipped
@@ -445,6 +506,10 @@ class _Engine:
 
     def criterion_result(self, patient_id: str, criterion_id: str) -> Result | None:
         return self.results.get(patient_id, {}).get(criterion_id)
+
+    def stale_text(self, patient_id: str) -> set[str]:
+        """lazy_text: text criteria of this patient left un-judged (their pairs are ruled out)."""
+        return set(self._stale.get(patient_id, ()))
 
     @property
     def pending_timers(self) -> int:
@@ -464,9 +529,17 @@ class _Engine:
         raise NotImplementedError
 
     def _criteria_of(self, nct_id: str) -> list[str]:
-        """Criteria of a trial that are evaluated (``not_patient`` ones are skipped)."""
-        return [cid for cid in self.index.criteria_of(nct_id)
-                if self.index.criteria[cid].status != "not_patient"]
+        """Criteria of a trial that are evaluated (``not_patient`` ones are skipped). Cached."""
+        cache = self.__dict__.get("_crit_cache")
+        if cache is None or cache[0] != self.index.version:
+            cache = (self.index.version, {})
+            self._crit_cache = cache
+        out = cache[1].get(nct_id)
+        if out is None:
+            out = [cid for cid in self.index.criteria_of(nct_id)
+                   if self.index.criteria[cid].status != "not_patient"]
+            cache[1][nct_id] = out
+        return out
 
     def _time(self, as_of) -> int:
         if as_of is not None:
@@ -487,6 +560,98 @@ class _Engine:
             return self.advance_time(t)
         return []
 
+    def _round(self, pid: str, cids: Iterable[str], t: int, trigger: str) -> set[str]:
+        """Evaluate ``cids`` of one patient at ``t``; return the trials whose inputs changed.
+
+        Without ``lazy_text`` every criterion is evaluated in the given order.
+        With ``lazy_text`` rule-like criteria are evaluated first; text criteria
+        are only marked stale, then :meth:`_resolve` judges the stale text
+        criteria of each touched pair that is not ruled out.
+        """
+        c = self.counters
+        crits = self.index.criteria
+        ncts: set[str] = set()
+        if not self.lazy_text:
+            for cid in cids:
+                if crits[cid].status == "text":
+                    c.text_touches += 1
+                if self._evaluate(pid, cid, t, trigger):
+                    ncts.add(crits[cid].nct_id)
+            return ncts
+        # Invariant after every round: a pair with stale criteria is ruled out.
+        self._round_no += 1
+        stale = self._stale.setdefault(pid, {})
+        results = self.results[pid]
+        fresh_text = []
+        for cid in cids:  # 1. rule-like criteria first
+            crit = crits[cid]
+            if crit.status == "text":
+                c.text_touches += 1
+                if cid in stale:  # already stale, so its pair is ruled out: nothing to do
+                    c.stale_marks += 1
+                else:
+                    fresh_text.append(cid)
+                continue
+            if self._evaluate(pid, cid, t, trigger):
+                ncts.add(crit.nct_id)
+        for cid in fresh_text:  # 2. touched text criteria: judge, or mark stale if ruled out
+            nct = crits[cid].nct_id
+            if self._ruled_out(pid, nct, t):
+                stale[cid] = self._round_no
+                c.stale_marks += 1
+                old = results.get(cid)
+                if old is None:
+                    results[cid] = DEFERRED
+                if old is None or old.status != UNKNOWN:
+                    ncts.add(nct)  # its effective status became unknown
+            elif self._evaluate(pid, cid, t, trigger):
+                ncts.add(nct)
+        for nct in sorted(ncts):  # 3. pairs that may have stopped being ruled out
+            self._resolve(pid, nct, t, trigger)
+        return ncts
+
+    def _resolve(self, pid: str, nct: str, t: int, trigger: str) -> None:
+        """lazy_text: judge the pair's stale text criteria one by one while it is not ruled out."""
+        stale = self._stale.get(pid)
+        if not stale:
+            return
+        todo = [cid for cid in self._criteria_of(nct) if cid in stale]
+        if not todo or self._ruled_out(pid, nct, t):
+            return
+        for i, cid in enumerate(todo):
+            if i and self._ruled_out(pid, nct, t):  # an earlier answer may have ruled it out
+                return
+            since = stale.pop(cid)
+            if since != self._round_no:
+                self.counters.deferred_judge_calls += 1
+            self._evaluate(pid, cid, t, trigger)
+
+    def _ruled_out(self, pid: str, nct: str, t: int) -> bool:
+        """The pair is ineligible whatever the stale text criteria say (dead, or a fresh failure)."""
+        d = self.states[pid].death_ts
+        if d is not None and d <= t:
+            return True
+        stale = self._stale.get(pid, ())
+        results = self.results[pid]
+        for cid in self._criteria_of(nct):
+            if cid in stale:
+                continue
+            r = results.get(cid)
+            if r is not None and criterion_outcome(self.index.criteria[cid], r.status) == FAIL:
+                return True
+        return False
+
+    def _forget_pair(self, pid: str, nct: str) -> TrialStatus | None:
+        """Stop tracking one pair without reporting; returns its last status."""
+        self.tracked[pid].discard(nct)
+        stale = self._stale.get(pid, {})
+        for cid in self.index.criteria_of(nct):
+            self._tracked_cids[pid].discard(cid)
+            self.results[pid].pop(cid, None)
+            self._timer_at.pop((pid, cid), None)
+            stale.pop(cid, None)
+        return self.trial_statuses[pid].pop(nct, None)
+
     def _evaluate(self, pid: str, cid: str, t: int, trigger: str) -> bool:
         """Evaluate one criterion, store the result, (re)schedule its timer.
 
@@ -502,6 +667,8 @@ class _Engine:
         c.evaluations_by_trigger[trigger] = c.evaluations_by_trigger.get(trigger, 0) + 1
         store = self.results[pid]
         old = store.get(cid)
+        if old is not None and old == DEFERRED:
+            old = None  # a lazy placeholder is not a result
         store[cid] = res
         key = (pid, cid)
         nxt = res.next_change_at
@@ -528,7 +695,10 @@ class _Engine:
         for nct in ncts:
             if nct not in self.tracked[pid]:
                 continue
-            pairs = [(self.index.criteria[cid], results[cid].status) for cid in self._criteria_of(nct)]
+            stale = self._stale.get(pid, ())
+            pairs = [(self.index.criteria[cid], UNKNOWN if cid in stale else results[cid].status,
+                      None if cid in stale else results[cid])
+                     for cid in self._criteria_of(nct)]
             new = trial_status(pairs, deceased)
             self.counters.trial_status_updates += 1
             old = current.get(nct)

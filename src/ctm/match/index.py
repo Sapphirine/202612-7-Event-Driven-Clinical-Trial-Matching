@@ -24,6 +24,8 @@ class DependencyIndex:
         self._exact: dict[str, set[str]] = defaultdict(set)
         self._prefix: dict[str, set[str]] = defaultdict(set)
         self._wildcard: set[str] = set()
+        self.version = 0
+        """Incremented on every change (lets callers cache derived lookups)."""
         for c in criteria:
             self.add(c)
 
@@ -34,6 +36,7 @@ class DependencyIndex:
         if c.criterion_id in self.criteria:
             self.remove(c.criterion_id)
         self.criteria[c.criterion_id] = c
+        self.version += 1
         self.by_trial[c.nct_id].append(c.criterion_id)
         for k in c.depends_on:
             if k == "*":
@@ -45,6 +48,7 @@ class DependencyIndex:
 
     def remove(self, criterion_id: str) -> None:
         c = self.criteria.pop(criterion_id)
+        self.version += 1
         self.by_trial[c.nct_id].remove(criterion_id)
         if not self.by_trial[c.nct_id]:
             del self.by_trial[c.nct_id]

@@ -62,17 +62,21 @@ from ctm.rules.model import (
     And,
     Condition,
     Criterion,
+    Encounter,
+    Ethnicity,
     Lab,
     Medication,
     Node,
     Not,
+    Opaque,
     Or,
     Procedure,
+    Race,
     Sex,
     atom_keys,
 )
 from ctm.state.patient_state import OPEN_END, UNKNOWN_START, PatientState, merge_periods
-from ctm.state.timeutil import DAY, age_years, anniversary, to_epoch, to_iso
+from ctm.state.timeutil import DAY, age_months, age_years, anniversary, month_anniversary, to_epoch, to_iso
 
 MET = "met"
 NOT_MET = "not_met"
@@ -206,25 +210,37 @@ def _days(seconds: int) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _missing(atom, default: str) -> str:
+    """Status for "no record": the atom's ``if_missing`` (v1.1) or the policy default."""
+    return atom.if_missing or default
+
+
 def _age(atom: Age, st: PatientState, t: int, pol: Policy):
     b = st.birth_date
     if b is None:
         return UNKNOWN, [_ev(atom, UNKNOWN, reason="birth date unknown")], None
+    months = atom.unit == "months"
+    ann = month_anniversary if months else anniversary
     ok = True
     nxt = None
     if atom.min is not None:
-        a = anniversary(b, atom.min)
+        a = ann(b, atom.min)
         if t < a:
             ok = False
             nxt = a
     if atom.max is not None:
-        a = anniversary(b, atom.max + 1)
+        a = ann(b, atom.max + 1)
         if t >= a:
             ok = False
         else:
             nxt = _mn(nxt, a)
     status = MET if ok else NOT_MET
-    return status, [_ev(atom, status, value=age_years(b, t), unit="years")], nxt
+    value = age_months(b, t) if months else age_years(b, t)
+    return status, [_ev(atom, status, value=value, unit=atom.unit)], nxt
+
+
+def _opaque(atom: Opaque, st: PatientState, t: int, pol: Policy):
+    return UNKNOWN, [_ev(atom, UNKNOWN, why=atom.why, reason=f"cannot be checked ({atom.why})")], None
 
 
 def _sex(atom: Sex, st: PatientState, t: int, pol: Policy):
@@ -232,6 +248,17 @@ def _sex(atom: Sex, st: PatientState, t: int, pol: Policy):
         return UNKNOWN, [_ev(atom, UNKNOWN, reason="sex unknown")], None
     status = MET if st.sex == atom.value else NOT_MET
     return status, [_ev(atom, status, value=st.sex)], None
+
+
+def _demographic(field: str):
+    def fn(atom, st: PatientState, t: int, pol: Policy):
+        v = st.record.get(field)
+        if not v:
+            return UNKNOWN, [_ev(atom, UNKNOWN, reason=f"{field} unknown")], None
+        v = str(v).strip().lower()
+        status = MET if v in atom.values else NOT_MET
+        return status, [_ev(atom, status, value=v)], None
+    return fn
 
 
 _ACTIVE_STATES = ("active", "current")
@@ -251,10 +278,13 @@ def _period_atom(atom: Condition | Medication, st: PatientState, t: int, pol: Po
         ps = merge_periods(ps)
     W = atom.lookback_days * DAY if atom.lookback_days is not None else None
     D = atom.min_duration_days * DAY if atom.min_duration_days is not None else None
+    F = atom.first_before_days * DAY if atom.first_before_days is not None else None
+    need = atom.min_count or 1
     mode = "active" if atom.state in _ACTIVE_STATES else "onset" if atom.state in _ONSET_STATES else "ever"
 
     nxt = None
     hit = None
+    n_hits = 0
     any_record = None
     for p in ps:
         s, e = p[0], p[1]
@@ -280,7 +310,23 @@ def _period_atom(atom: Condition | Medication, st: PatientState, t: int, pol: Po
         else:  # onset / started
             if s != UNKNOWN_START and t < s + W:
                 hit = p
+                n_hits += 1
                 nxt = _mn(nxt, s + W)
+
+    # first_before_days: the earliest record is old enough (known, unknown, or not yet)
+    first_ok = True
+    if F is not None and ps and ps[0][0] <= t:
+        s0, e0 = ps[0][0], ps[0][1]
+        if s0 == UNKNOWN_START:
+            if e0 == OPEN_END:
+                first_ok = None  # start unknown and still running: never known
+            else:
+                first_ok = True if e0 + F <= t else None  # started before e0, maybe long enough
+                if e0 + F > t:
+                    nxt = _mn(nxt, e0 + F)
+        elif s0 + F > t:
+            first_ok = False
+            nxt = _mn(nxt, s0 + F)
 
     if hit is not None:
         s, e, se, ee = hit
@@ -293,6 +339,13 @@ def _period_atom(atom: Condition | Medication, st: PatientState, t: int, pol: Po
                 return UNKNOWN, [_ev(atom, UNKNOWN, reason="start date not recorded", **ev_kw)], nxt
             if s + D > t:
                 return NOT_MET, [_ev(atom, NOT_MET, reason=f"active for {_days(t - s)} days, needs {atom.min_duration_days}", **ev_kw)], nxt
+        if mode == "onset" and n_hits < need:
+            return NOT_MET, [_ev(atom, NOT_MET, reason=f"{n_hits} in the window, needs {need}", **ev_kw)], nxt
+        if first_ok is False:
+            return NOT_MET, [_ev(atom, NOT_MET, reason=f"first record less than {atom.first_before_days} days ago",
+                                 **ev_kw)], nxt
+        if first_ok is None:
+            return UNKNOWN, [_ev(atom, UNKNOWN, reason="date of the first record not known", **ev_kw)], nxt
         return MET, [_ev(atom, MET, **ev_kw)], nxt
 
     if mode == "active" and any_record is not None:
@@ -300,26 +353,40 @@ def _period_atom(atom: Condition | Medication, st: PatientState, t: int, pol: Po
         code = _code_of(st.bounds, keys, ee or se)
         return NOT_MET, [_ev(atom, NOT_MET, reason="ended", event_id=ee, ts=e, code=code)], nxt
     reason = "no record" if W is None else f"no record in the last {atom.lookback_days} days"
-    return pol.absent_record, [_ev(atom, pol.absent_record, reason=reason)], nxt
+    status = _missing(atom, pol.absent_record)
+    return status, [_ev(atom, status, reason=reason)], nxt
 
 
-def _procedure(atom: Procedure, st: PatientState, t: int, pol: Policy):
+def _point_atom(atom: Procedure | Encounter, st: PatientState, t: int, pol: Policy):
+    """Procedures and encounters: records (points in time) in a window, counted."""
     keys = _keys(atom)
     pts = _gather(st.points, keys)
     hi = bisect_right(pts, t, key=_TS)
     nxt = pts[hi][0] if hi < len(pts) else None
-    if hi > 0:
-        last = pts[hi - 1]
-        if atom.lookback_days is None or t < last[0] + atom.lookback_days * DAY:
-            if atom.lookback_days is not None:
-                W = atom.lookback_days * DAY
-                lo = bisect_right(pts, t - W, key=_TS)
-                nxt = _mn(nxt, pts[lo][0] + W)
-            code = _code_of(st.points, keys, last[1])
-            return MET, [_ev(atom, MET, event_id=last[1], ts=last[0], code=code,
-                             display=st.labels.get(code) if code else None)], nxt
-    reason = "no record" if atom.lookback_days is None else f"no record in the last {atom.lookback_days} days"
-    return pol.absent_record, [_ev(atom, pol.absent_record, reason=reason)], nxt
+    if atom.lookback_days is not None:
+        W = atom.lookback_days * DAY
+        lo = bisect_right(pts, t - W, key=_TS, hi=hi)
+        if lo < hi:
+            nxt = _mn(nxt, pts[lo][0] + W)  # the oldest record in the window leaves first
+    else:
+        lo = 0
+    n = hi - lo
+    if n == 0:
+        reason = "no record" if atom.lookback_days is None else f"no record in the last {atom.lookback_days} days"
+        status = _missing(atom, pol.absent_record)
+        return status, [_ev(atom, status, reason=reason)], nxt
+    last = pts[hi - 1]
+    code = _code_of(st.points, keys, last[1])
+    ev_kw = dict(event_id=last[1], ts=last[0], code=code, display=st.labels.get(code) if code else None)
+    need = atom.min_count or 1
+    if n < need:
+        return NOT_MET, [_ev(atom, NOT_MET, reason=f"{n} in the window, needs {need}", **ev_kw)], nxt
+    if atom.first_before_days is not None:
+        first = pts[0][0] + atom.first_before_days * DAY
+        if first > t:
+            return NOT_MET, [_ev(atom, NOT_MET, reason=f"first record less than {atom.first_before_days} days ago",
+                                 **ev_kw)], _mn(nxt, first)
+    return MET, [_ev(atom, MET, count=n if need > 1 else None, **ev_kw)], nxt
 
 
 def _unit_ok(atom: Lab, unit: str | None) -> bool:
@@ -337,9 +404,10 @@ def _lab_test(atom: Lab, o) -> tuple[str, str | None]:
         return UNKNOWN, "result is not numeric"
     if not _unit_ok(atom, o[4]):
         return UNKNOWN, f"unit mismatch: result in {o[4]!r}, rule expects {list(atom.unit)}"
-    if atom.min is not None and v < atom.min:
+    lo, hi = atom.min, atom.max
+    if lo is not None and (v < lo or (atom.min_exclusive and v == lo)):
         return NOT_MET, None
-    if atom.max is not None and v > atom.max:
+    if hi is not None and (v > hi or (atom.max_exclusive and v == hi)):
         return NOT_MET, None
     return MET, None
 
@@ -363,10 +431,14 @@ def _lab(atom: Lab, st: PatientState, t: int, pol: Policy):
     else:
         lo = 0
     if lo >= hi:
-        status = pol.absent_lab if atom.has_value_test else pol.absent_record
+        status = _missing(atom, pol.absent_lab if atom.has_value_test else pol.absent_record)
         reason = "no result" if atom.lookback_days is None else f"no result in the last {atom.lookback_days} days"
         return status, [_ev(atom, status, reason=reason)], nxt
+    need = atom.min_count or 1
     if not atom.has_value_test:
+        if hi - lo < need:
+            return NOT_MET, [_lab_ev(atom, st, keys, obs[hi - 1], NOT_MET,
+                                     f"{hi - lo} results in the window, needs {need}")], nxt
         return MET, [_lab_ev(atom, st, keys, obs[hi - 1], MET)], nxt
 
     sel = atom.select
@@ -376,17 +448,25 @@ def _lab(atom: Lab, st: PatientState, t: int, pol: Policy):
         return status, [_lab_ev(atom, st, keys, o, status, reason)], nxt
     if sel == "any":
         first_unknown = None
+        passed = unknown = 0
+        first_pass = None
         for i in range(hi - 1, lo - 1, -1):
             o = obs[i]
             status, reason = _lab_test(atom, o)
             if status == MET:
-                return MET, [_lab_ev(atom, st, keys, o, MET)], nxt
-            if status == UNKNOWN and first_unknown is None:
-                first_unknown = (o, reason)
-        if first_unknown is not None:
+                passed += 1
+                first_pass = first_pass or o
+                if passed >= need:
+                    return MET, [_lab_ev(atom, st, keys, first_pass, MET)], nxt
+            elif status == UNKNOWN:
+                unknown += 1
+                if first_unknown is None:
+                    first_unknown = (o, reason)
+        if first_unknown is not None and passed + unknown >= need:
             o, reason = first_unknown
             return UNKNOWN, [_lab_ev(atom, st, keys, o, UNKNOWN, reason)], nxt
-        return NOT_MET, [_lab_ev(atom, st, keys, obs[hi - 1], NOT_MET)], nxt
+        reason = f"{passed} passing results, needs {need}" if need > 1 else None
+        return NOT_MET, [_lab_ev(atom, st, keys, first_pass or obs[hi - 1], NOT_MET, reason)], nxt
     # min / max: every result must be usable, then test the extreme value
     best = None
     for i in range(lo, hi):
@@ -444,9 +524,23 @@ _DISPATCH: dict[type, Callable] = {
     Sex: _sex,
     Condition: _period_atom,
     Medication: _period_atom,
-    Procedure: _procedure,
+    Procedure: _point_atom,
+    Encounter: _point_atom,
+    Race: _demographic("race"),
+    Ethnicity: _demographic("ethnicity"),
     Lab: _lab,
+    Opaque: _opaque,
 }
+
+
+def _opaque_first(ev: list) -> list:
+    """Keep opaque evidence when the list is trimmed (it explains a partial rule)."""
+    return [e for e in ev if e.get("atom") == "opaque"] + [e for e in ev if e.get("atom") != "opaque"]
+
+
+def is_opaque_unknown(result: "Result") -> bool:
+    """True if an ``unknown`` result is (at least partly) due to an ``opaque`` part."""
+    return result.status == UNKNOWN and any(e.get("atom") == "opaque" for e in result.evidence)
 
 
 def evaluate(expr: Node, state: PatientState, as_of, policy: Policy = DEFAULT_POLICY) -> Result:
@@ -464,6 +558,8 @@ def evaluate(expr: Node, state: PatientState, as_of, policy: Policy = DEFAULT_PO
         return Result(status, (note, *ev[: MAX_EVIDENCE - 1]), None)
 
     status, ev, nxt = _eval(expr, state, t0, policy)
+    if status == UNKNOWN and len(ev) > MAX_EVIDENCE:
+        ev = _opaque_first(ev)
     steps = 0
     while nxt is not None:
         if death is not None and nxt > death:
@@ -491,6 +587,7 @@ Judge = Callable[[Criterion, PatientState, int], "Result | str"]
 
 NOT_JUDGED = Result(UNKNOWN, ({"atom": "text", "status": UNKNOWN, "reason": "free-text criterion, not judged"},))
 UNOBSERVABLE = Result(UNKNOWN, ({"atom": "unobservable", "status": UNKNOWN, "reason": "data not available in patient records"},))
+HUMAN = Result(UNKNOWN, ({"atom": "human", "status": UNKNOWN, "reason": "to be confirmed by a person"},))
 NOT_PATIENT = Result(UNKNOWN, ({"atom": "not_patient", "status": UNKNOWN, "reason": "not about the patient"},))
 
 
@@ -518,4 +615,6 @@ def evaluate_criterion(
         return r
     if criterion.status == "unobservable":
         return UNOBSERVABLE
+    if criterion.status == "human":
+        return HUMAN
     return NOT_PATIENT

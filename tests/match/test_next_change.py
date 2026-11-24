@@ -216,7 +216,10 @@ def _random_expr(rnd, depth=0):
         op = rnd.choice(["and", "or", "not"])
         if op == "not":
             return {"type": "not", "item": _random_expr(rnd, depth + 1)}
-        return {"type": op, "items": [_random_expr(rnd, depth + 1) for _ in range(rnd.randint(2, 3))]}
+        items = [_random_expr(rnd, depth + 1) for _ in range(rnd.randint(2, 3))]
+        # v1.1: opaque parts (never first, so every expression keeps a checkable atom)
+        items = [items[0]] + [{"type": "opaque", "concept": "unchecked part", "why": rnd.choice(["data", "human", "text"])} if rnd.random() < 0.2 else x for x in items[1:]]
+        return {"type": op, "items": items}
     return rnd.choice(atoms)()
 
 

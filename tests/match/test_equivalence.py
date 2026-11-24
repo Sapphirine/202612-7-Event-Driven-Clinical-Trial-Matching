@@ -33,7 +33,7 @@ ENC = ["SNOMED:501"]
 # ---------------------------------------------------------------- random rules
 
 def rand_atom(rnd: random.Random, time_sensitive: bool) -> dict:
-    kinds = ["sex", "condition", "medication", "procedure", "lab"] + (["age"] * 2 if time_sensitive else [])
+    kinds = ["sex", "condition", "medication", "procedure", "encounter", "lab"] + (["age"] * 2 if time_sensitive else [])
     k = rnd.choice(kinds)
     codes = lambda pool: rnd.sample(pool, rnd.randint(1, min(2, len(pool))))
     lb = lambda: rnd.choice([7, 30, 90, 180]) if time_sensitive and rnd.random() < 0.6 else None
@@ -48,10 +48,16 @@ def rand_atom(rnd: random.Random, time_sensitive: bool) -> dict:
         w = lb()
         if w:
             a.update(state=rnd.choice(["ever", "onset"]), lookback_days=w)
+            if a["state"] == "onset" and rnd.random() < 0.3:
+                a["min_count"] = 2  # v1.1
         elif time_sensitive and rnd.random() < 0.3:
             a["min_duration_days"] = rnd.choice([10, 60])
         else:
             a["state"] = rnd.choice(["active", "ever"])
+            if time_sensitive and rnd.random() < 0.2:
+                a["first_before_days"] = rnd.choice([10, 60])  # v1.1
+        if rnd.random() < 0.1:
+            a["if_missing"] = "unknown"  # v1.1
         return a
     if k == "medication":
         a = {"type": "medication", "concept": "m", "codes": codes(MED)}
@@ -63,11 +69,17 @@ def rand_atom(rnd: random.Random, time_sensitive: bool) -> dict:
         else:
             a["state"] = rnd.choice(["current", "ever"])
         return a
-    if k == "procedure":
-        a = {"type": "procedure", "concept": "p", "codes": codes(PROC)}
+    if k in ("procedure", "encounter"):
+        a = {"type": k, "concept": "p", "codes": codes(PROC if k == "procedure" else ENC)}
         w = lb()
         if w:
             a["lookback_days"] = w
+        if rnd.random() < 0.3:
+            a["min_count"] = rnd.choice([2, 3])  # v1.1
+        if time_sensitive and rnd.random() < 0.2:
+            a["first_before_days"] = rnd.choice([10, 60])  # v1.1
+        if rnd.random() < 0.1:
+            a["if_missing"] = "unknown"
         return a
     a = {"type": "lab", "concept": "l", "codes": codes(LAB)}
     w = lb()
@@ -85,9 +97,17 @@ def rand_atom(rnd: random.Random, time_sensitive: bool) -> dict:
     hi = rnd.choice([None, 6.0, 8.0]) if lo is not None else rnd.choice([6.0, 8.0])
     if lo is not None:
         a["min"] = lo
+        if rnd.random() < 0.3:
+            a["min_exclusive"] = True  # v1.1
     if hi is not None:
         a["max"] = hi
+        if rnd.random() < 0.3:
+            a["max_exclusive"] = True
     a["unit"] = "u"
+    if a["select"] == "any" and rnd.random() < 0.3:
+        a["min_count"] = 2
+    if rnd.random() < 0.15:
+        a["if_missing"] = rnd.choice(["not_met", "unknown"])
     return a
 
 
@@ -96,7 +116,10 @@ def rand_expr(rnd, ts, depth=0):
         op = rnd.choice(["and", "or", "not"])
         if op == "not":
             return {"type": "not", "item": rand_expr(rnd, ts, depth + 1)}
-        return {"type": op, "items": [rand_expr(rnd, ts, depth + 1) for _ in range(rnd.randint(2, 3))]}
+        items = [rand_expr(rnd, ts, depth + 1) for _ in range(rnd.randint(2, 3))]
+        # v1.1: opaque parts (never first, so every expression keeps a checkable atom)
+        items = [items[0]] + [{"type": "opaque", "concept": "unchecked part", "why": rnd.choice(["data", "human", "text"])} if rnd.random() < 0.15 else x for x in items[1:]]
+        return {"type": op, "items": items}
     return rand_atom(rnd, ts)
 
 
@@ -115,8 +138,10 @@ def rand_rules(rnd, n_trials=12, time_sensitive=True):
                              "text_depends_on": ["cond:*"]})
             elif r < 0.12:
                 recs.append({"criterion_id": cid, "text": "free text", "status": "text"})  # "*"
-            elif r < 0.15:
+            elif r < 0.14:
                 recs.append({"criterion_id": cid, "text": "ECOG", "status": "unobservable"})
+            elif r < 0.15:
+                recs.append({"criterion_id": cid, "text": "willing", "status": "human"})
             elif r < 0.17:
                 recs.append({"criterion_id": cid, "text": "site", "status": "not_patient"})
             else:
@@ -266,7 +291,7 @@ def test_recheck_all_matches_incremental(seed):
     assert m1 == [] and m2 == []
     assert inc.snapshot() == rca.snapshot()
     assert inc.counters.criterion_evaluations * 2 < rca.counters.criterion_evaluations
-    assert inc.counters.judge_calls < rca.counters.judge_calls
+    assert inc.counters.judge_calls <= rca.counters.judge_calls  # equal when every text criterion depends on "*"
 
 
 @pytest.mark.parametrize("seed", [1, 2])
@@ -289,3 +314,140 @@ def test_without_timers_still_exact_when_nothing_is_time_sensitive():
     eng = IncrementalEngine(crits, judge=judge, use_timers=False)
     mismatches, _ = run_and_compare(eng, patients, stream, random.Random(9))
     assert mismatches == []
+
+
+# ---------------------------------------------------------------- text cascade (lazy_text)
+
+def hash_judge(criterion, state, as_of):
+    """Deterministic fake LLM: met / not_met / unknown from a hash of the facts the criterion
+    declares it depends on (so the answer changes only when a dependency changes)."""
+    from hashlib import sha1
+
+    from ctm.rules import key_matches
+
+    pats = criterion.depends_on
+    facts = []
+    for store in (state.bounds, state.obs, state.points):
+        for k in sorted(store):
+            if any(key_matches(p, k) for p in pats):
+                facts.append((k, tuple(store[k])))
+    h = sha1(repr((criterion.criterion_id, facts)).encode()).digest()[0] % 3
+    return (MET, NOT_MET, UNKNOWN)[h]
+
+
+TEXT_DEPS = [["cond:*"], ["*"], ["lab:LOINC:*"], ["med:*", "proc:*"],
+             ["lab:LOINC:301-1", "med:RXNORM:201"], ["cond:SNOMED:101", "enc:SNOMED:501"]]
+
+
+def text_heavy_rules(rnd):
+    """Random rules plus 1-3 extra text criteria per trial (so the cascade has work to do)."""
+    from ctm.rules import criterion_to_dict
+
+    crits = rand_rules(rnd)
+    recs = [criterion_to_dict(c, include_derived=False) for c in crits]
+    for nct in sorted({c.nct_id for c in crits}):
+        for i in range(rnd.randint(1, 3)):
+            tag = rnd.choice(["inc", "exc"])
+            recs.append({"criterion_id": f"{nct}:{tag}:{50 + i}", "text": "free text", "status": "text",
+                         "text_depends_on": rnd.choice(TEXT_DEPS)})
+    return parse_criteria(recs)
+
+
+def _statuses(snap):
+    return {k: v[0] for k, v in snap.trials.items()}
+
+
+@pytest.mark.parametrize("seed", [11, 12, 13])
+def test_lazy_text_gives_the_same_trial_statuses(seed):
+    """Cascade correctness: trial statuses equal the non-lazy engine's after every batch and
+    full_recompute's at checkpoints; criterion results differ only for stale text criteria,
+    and stale criteria exist only in pairs that are ineligible. Timers and bursts on."""
+    rnd = random.Random(seed)
+    crits = text_heavy_rules(rnd)
+    patients = rand_patients(rnd, 25)
+    stream = rand_stream(rnd, patients, 3000)
+    lazy = IncrementalEngine(crits, judge=hash_judge, lazy_text=True)
+    eager = IncrementalEngine(crits, judge=hash_judge)
+    for p in patients:
+        lazy.add_patient(p, as_of=START)
+        eager.add_patient(p, as_of=START)
+    batches = random.Random(seed)
+    i = checks = 0
+
+    def check(full_too: bool):
+        nonlocal checks
+        ls, es = lazy.snapshot(), eager.snapshot()
+        assert _statuses(ls) == _statuses(es)
+        for (pid, cid), s in ls.criteria.items():
+            if cid in lazy._stale.get(pid, ()):
+                nct = cid.split(":")[0]
+                assert lazy.trial_status(pid, nct).status == "ineligible", (pid, cid)
+            else:
+                assert s == es.criteria[(pid, cid)], (pid, cid)
+        if full_too:
+            checks += 1
+            assert _statuses(lazy.full_recompute()) == _statuses(ls)
+
+    while i < len(stream):
+        n = batches.choice([1, 1, 2, 5, 8])
+        batch = stream[i:i + n]
+        ch_l = lazy.process_batch(batch)
+        ch_e = eager.process_batch(batch)
+        # the same status transitions are reported (blocking counts may differ for ruled-out pairs)
+        assert [(c.patient_id, c.nct_id, c.ts, c.new_status) for c in ch_l if c.old_status != c.new_status] == \
+               [(c.patient_id, c.nct_id, c.ts, c.new_status) for c in ch_e if c.old_status != c.new_status]
+        before, i = i, i + n
+        check(full_too=i // 100 != before // 100)
+    for _ in range(30):  # timer by timer
+        nt = eager.next_timer_at
+        if nt is None:
+            break
+        lazy.advance_time(nt)
+        eager.advance_time(nt)
+        check(full_too=True)
+    assert checks >= 30
+    cl, ce = lazy.counters, eager.counters
+    assert cl.text_touches == ce.text_touches == ce.judge_calls
+    assert cl.judge_calls < ce.judge_calls and cl.judge_calls_avoided > 0
+    assert cl.judge_calls_avoided == cl.text_touches - cl.judge_calls
+    assert cl.stale_marks > 0 and cl.deferred_judge_calls > 0
+    # rule evaluations are identical; only text judging is saved
+    assert cl.evaluations_by_status["rule"] == ce.evaluations_by_status["rule"]
+
+
+def test_lazy_text_recheck_all_engine_too():
+    rnd = random.Random(21)
+    crits = text_heavy_rules(rnd)
+    patients = rand_patients(rnd, 15)
+    stream = rand_stream(rnd, patients, 1200)
+    lazy = RecheckAllEngine(crits, judge=hash_judge, lazy_text=True, untrack_at_death=False)
+    eager = RecheckAllEngine(crits, judge=hash_judge)
+    for e in (lazy, eager):
+        for p in patients:
+            e.add_patient(p, as_of=START)
+        for k in range(0, len(stream), 7):
+            e.process_batch(stream[k:k + 7])
+    assert _statuses(lazy.snapshot()) == _statuses(eager.snapshot()) == _statuses(eager.full_recompute())
+    assert lazy.counters.judge_calls < eager.counters.judge_calls
+
+
+def test_untrack_at_death_equivalence_on_living_pairs():
+    """Dropping dead patients' pairs changes nothing for the living, with either death option."""
+    rnd = random.Random(31)
+    crits = text_heavy_rules(rnd)
+    patients = rand_patients(rnd, 20)
+    stream = rand_stream(rnd, patients, 2500)
+    ref = IncrementalEngine(crits, judge=hash_judge)
+    drop = IncrementalEngine(crits, judge=hash_judge, lazy_text=True, untrack_at_death=True,
+                             ignore_after_death=True)
+    for e in (ref, drop):
+        for p in patients:
+            e.add_patient(p, as_of=START)
+        for k in range(0, len(stream), 5):
+            e.process_batch(stream[k:k + 5])
+    dead = {pid for pid, st in ref.states.items() if st.death_ts is not None}
+    assert dead and drop.counters.pairs_dropped_at_death > 0
+    living = lambda snap: {k: v for k, v in _statuses(snap).items() if k[0] not in dead}
+    assert living(drop.snapshot()) == living(ref.snapshot())
+    assert all(not drop.tracked[pid] for pid in dead)
+    assert _statuses(drop.full_recompute()) == _statuses(drop.snapshot())
