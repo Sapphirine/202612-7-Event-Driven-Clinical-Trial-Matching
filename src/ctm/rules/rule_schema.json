@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://e6893.local/ctm/rule_schema_v1.json",
+  "title": "Clinical trial criterion, rule format v1",
+  "description": "One eligibility criterion. If status is 'rule', 'expr' states what the criterion text says about the patient (do not negate exclusion criteria: polarity is applied later). Codes must be 'SYSTEM:code' strings taken from the patient-data vocabulary. Time windows are in days counted back from the evaluation time; ages are completed years; numeric bounds are inclusive. 'depends_on' and 'time_sensitive' are derived by code and should be omitted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["criterion_id", "text", "status"],
+  "properties": {
+    "criterion_id": {"type": "string", "pattern": "^NCT[0-9]{8}:(inc|exc|unk):[0-9]+$", "description": "NCT id, then inc / exc / unk, then the criterion number."},
+    "nct_id": {"type": "string", "pattern": "^NCT[0-9]{8}$"},
+    "polarity": {"enum": ["inclusion", "exclusion", "unknown"], "description": "Must agree with the inc / exc / unk part of criterion_id."},
+    "text": {"type": "string", "description": "The original criterion sentence."},
+    "status": {"enum": ["rule", "text", "unobservable", "not_patient"], "description": "rule: expressible with expr; text: about the patient but not expressible, judged by an LLM; unobservable: expressible but the patient data never contains it; not_patient: not about the patient (site, investigator, consent logistics)."},
+    "expr": {"$ref": "#/$defs/node"},
+    "text_depends_on": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^(\\*|demo:(age|sex|death|\\*)|(cond|lab|med|proc|enc):(\\*|[A-Z][A-Z0-9_-]*:(\\*|[^\\s*:][^\\s*]*)))$"}, "description": "Only for status 'text': which patient data could change the answer, e.g. ['cond:*', 'med:*']; use ['*'] when unsure (the default)."},
+    "meta": {"type": "object", "description": "Free-form provenance (model, prompt version, ...). Not interpreted."},
+    "depends_on": {"description": "Ignored on input; derived from expr."},
+    "time_sensitive": {"description": "Ignored on input; derived from expr."}
+  },
+  "allOf": [
+    {"if": {"properties": {"status": {"const": "rule"}}, "required": ["status"]}, "then": {"required": ["expr"]}, "else": {"not": {"required": ["expr"]}}},
+    {"if": {"properties": {"status": {"const": "text"}}, "required": ["status"]}, "else": {"not": {"required": ["text_depends_on"]}}}
+  ],
+  "$defs": {
+    "node": {
+      "oneOf": [
+        {"$ref": "#/$defs/and"}, {"$ref": "#/$defs/or"}, {"$ref": "#/$defs/not"},
+        {"$ref": "#/$defs/age"}, {"$ref": "#/$defs/sex"}, {"$ref": "#/$defs/condition"},
+        {"$ref": "#/$defs/medication"}, {"$ref": "#/$defs/procedure"}, {"$ref": "#/$defs/lab"}
+      ]
+    },
+    "codes": {"type": "array", "minItems": 1, "maxItems": 300, "items": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9 _-]*:\\S+$"}, "description": "All codes that count for this concept, e.g. ['SNOMED:44054006', 'SNOMED:90781000119102']. Drug codes are product-level: list every product containing the ingredient."},
+    "concept": {"type": "string", "minLength": 1, "description": "Short human-readable name, e.g. 'Type 2 diabetes'."},
+    "days": {"type": "integer", "minimum": 1, "maximum": 36500},
+    "and": {"type": "object", "additionalProperties": false, "required": ["type", "items"], "description": "All items hold.",
+      "properties": {"type": {"const": "and"}, "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/node"}}}},
+    "or": {"type": "object", "additionalProperties": false, "required": ["type", "items"], "description": "At least one item holds.",
+      "properties": {"type": {"const": "or"}, "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/node"}}}},
+    "not": {"type": "object", "additionalProperties": false, "required": ["type", "item"], "description": "The item does not hold.",
+      "properties": {"type": {"const": "not"}, "item": {"$ref": "#/$defs/node"}}},
+    "age": {"type": "object", "additionalProperties": false, "required": ["type"], "anyOf": [{"required": ["min"]}, {"required": ["max"]}],
+      "description": "Age in completed years at evaluation time; min and max inclusive ('18 to 65 years' = min 18, max 65).",
+      "properties": {"type": {"const": "age"}, "min": {"type": "integer", "minimum": 0, "maximum": 150}, "max": {"type": "integer", "minimum": 0, "maximum": 150}}},
+    "sex": {"type": "object", "additionalProperties": false, "required": ["type", "value"],
+      "properties": {"type": {"const": "sex"}, "value": {"enum": ["M", "F"]}}},
+    "condition": {"type": "object", "additionalProperties": false, "required": ["type", "concept", "codes"],
+      "description": "A diagnosis. state 'active' (default): has it now; with min_duration_days: has had it at least that long. 'ever': has had it at any time, or with lookback_days at any time in the window. 'onset': first diagnosed within lookback_days (required).",
+      "properties": {"type": {"const": "condition"}, "concept": {"$ref": "#/$defs/concept"}, "codes": {"$ref": "#/$defs/codes"},
+        "state": {"enum": ["active", "ever", "onset"]}, "lookback_days": {"$ref": "#/$defs/days"}, "min_duration_days": {"$ref": "#/$defs/days"}}},
+    "medication": {"type": "object", "additionalProperties": false, "required": ["type", "concept", "codes"],
+      "description": "A drug. state 'current' (default): taking it now; with min_duration_days: for at least that long. 'ever': has taken it, or with lookback_days at any time in the window. 'started': started within lookback_days (required).",
+      "properties": {"type": {"const": "medication"}, "concept": {"$ref": "#/$defs/concept"}, "codes": {"$ref": "#/$defs/codes"},
+        "state": {"enum": ["current", "ever", "started"]}, "lookback_days": {"$ref": "#/$defs/days"}, "min_duration_days": {"$ref": "#/$defs/days"}}},
+    "procedure": {"type": "object", "additionalProperties": false, "required": ["type", "concept", "codes"],
+      "description": "A procedure was done, ever or within lookback_days.",
+      "properties": {"type": {"const": "procedure"}, "concept": {"$ref": "#/$defs/concept"}, "codes": {"$ref": "#/$defs/codes"}, "lookback_days": {"$ref": "#/$defs/days"}}},
+    "lab": {"type": "object", "additionalProperties": false, "required": ["type", "concept", "codes"],
+      "description": "A lab or other observation. Results within lookback_days (all results if omitted) are reduced by select: 'latest' (default), 'any' (at least one result passes), 'min' or 'max' (smallest / largest value). Test: numeric min/max (inclusive, unit required), or text_in (case-insensitive exact match), or neither (has a result at all). A result in another unit gives 'unknown'.",
+      "properties": {"type": {"const": "lab"}, "concept": {"$ref": "#/$defs/concept"}, "codes": {"$ref": "#/$defs/codes"},
+        "select": {"enum": ["latest", "any", "min", "max"]}, "lookback_days": {"$ref": "#/$defs/days"},
+        "min": {"type": "number"}, "max": {"type": "number"},
+        "unit": {"oneOf": [{"type": "string", "minLength": 1}, {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}], "description": "Unit of min/max as written in the data, e.g. '%', 'mg/dL'; a list for equivalent spellings."},
+        "text_in": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}},
+      "dependentRequired": {"min": ["unit"], "max": ["unit"], "unit": []},
+      "not": {"anyOf": [{"required": ["min", "text_in"]}, {"required": ["max", "text_in"]}]}}
+  }
+}

@@ -1,0 +1,542 @@
+"""Validate, parse and canonically serialise rule format v1.
+
+Entry points:
+
+* :func:`validate_criterion` -> list of error strings (empty when valid)
+* :func:`parse_criterion` -> :class:`Criterion`, raises :class:`RuleError`
+* :func:`parse_expr` -> expression tree, raises :class:`RuleError`
+* :func:`criterion_to_dict` / :func:`canonical_json` -> canonical form
+
+The validator is written for LLM output: every problem is reported (not only
+the first), each with a JSON path such as ``expr.items[1].codes[0]`` and a
+hint on how to fix it. Unknown fields are errors, so typos like
+``lookback_day`` do not silently change meaning. ``depends_on`` and
+``time_sensitive`` in the input are ignored and re-derived.
+
+Harmless variants are normalised rather than rejected: code systems are
+upper-cased with aliases folded (``SNOMED-CT`` -> ``SNOMED``), sex accepts
+``male``/``female``, a single unit string becomes a one-item list, integral
+floats such as ``180.0`` are accepted for day counts.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from typing import Any, Mapping
+
+from .keys import FAMILIES, is_valid_system, normalize_system
+from .model import (
+    CONDITION_STATES,
+    CRITERION_STATUSES,
+    LAB_SELECTS,
+    MEDICATION_STATES,
+    POLARITIES,
+    TYPE_NAMES,
+    Age,
+    And,
+    Condition,
+    Criterion,
+    Lab,
+    Medication,
+    Node,
+    Not,
+    Or,
+    Procedure,
+    Sex,
+)
+
+MAX_DEPTH = 8
+MAX_NODES = 64
+MAX_CODES = 300
+MAX_LOOKBACK_DAYS = 36_500  # 100 years
+MAX_AGE = 150
+
+_CRITERION_ID_RE = re.compile(r"^(NCT\d{8}):(inc|exc|unk):(\d+)$")
+_POLARITY_BY_TAG = {"inc": "inclusion", "exc": "exclusion", "unk": "unknown"}
+
+CRITERION_FIELDS = frozenset(
+    {"criterion_id", "nct_id", "polarity", "text", "status", "expr", "text_depends_on", "meta"}
+)
+DERIVED_FIELDS = frozenset({"depends_on", "time_sensitive"})
+
+# Allowed fields per node type ("type" itself is always allowed).
+NODE_FIELDS: dict[str, frozenset[str]] = {
+    "and": frozenset({"items"}),
+    "or": frozenset({"items"}),
+    "not": frozenset({"item"}),
+    "age": frozenset({"min", "max"}),
+    "sex": frozenset({"value"}),
+    "condition": frozenset({"concept", "codes", "state", "lookback_days", "min_duration_days"}),
+    "medication": frozenset({"concept", "codes", "state", "lookback_days", "min_duration_days"}),
+    "procedure": frozenset({"concept", "codes", "lookback_days"}),
+    "lab": frozenset({"concept", "codes", "select", "lookback_days", "min", "max", "unit", "text_in"}),
+}
+
+_SEX_VALUES = {"m": "M", "male": "M", "man": "M", "f": "F", "female": "F", "woman": "F"}
+
+_KEY_PATTERN_RES = (
+    re.compile(r"^\*$"),
+    re.compile(r"^demo:(age|sex|death|\*)$"),
+    re.compile(r"^(cond|lab|med|proc|enc):\*$"),
+    re.compile(r"^(cond|lab|med|proc|enc):[A-Z][A-Z0-9_-]*:\*$"),
+    re.compile(r"^(cond|lab|med|proc|enc):[A-Z][A-Z0-9_-]*:[^\s*:][^\s*]*$"),
+)
+
+
+class RuleError(ValueError):
+    """A rule failed validation; ``errors`` lists every problem found."""
+
+    def __init__(self, errors: list[str]):
+        self.errors = list(errors)
+        super().__init__("invalid rule: " + "; ".join(self.errors))
+
+
+# ---------------------------------------------------------------------------
+# Expression parsing
+# ---------------------------------------------------------------------------
+
+
+class _Parser:
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+        self.nodes = 0
+
+    def err(self, path: str, msg: str) -> None:
+        self.errors.append(f"{path}: {msg}")
+
+    # -- small field readers; each returns None after recording an error --
+
+    def _int_field(self, obj: Mapping, name: str, path: str, lo: int, hi: int) -> int | None:
+        if name not in obj or obj[name] is None:
+            return None
+        v = obj[name]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            self.err(f"{path}.{name}", f"must be a whole number, got {v!r}")
+            return None
+        if isinstance(v, float):
+            if not math.isfinite(v) or v != int(v):
+                self.err(f"{path}.{name}", f"must be a whole number, got {v!r}")
+                return None
+            v = int(v)
+        if not lo <= v <= hi:
+            self.err(f"{path}.{name}", f"must be between {lo} and {hi}, got {v}")
+            return None
+        return v
+
+    def _num_field(self, obj: Mapping, name: str, path: str) -> float | None:
+        if name not in obj or obj[name] is None:
+            return None
+        v = obj[name]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            self.err(f"{path}.{name}", f"must be a number, got {v!r}")
+            return None
+        return float(v)
+
+    def _concept(self, obj: Mapping, path: str) -> str:
+        v = obj.get("concept")
+        if not isinstance(v, str) or not v.strip():
+            self.err(f"{path}.concept", "required: a short human-readable name such as 'Hemoglobin A1c'")
+            return ""
+        return v.strip()
+
+    def _codes(self, obj: Mapping, path: str) -> tuple[str, ...]:
+        v = obj.get("codes")
+        if isinstance(v, str):
+            v = [v]
+        if not isinstance(v, list) or not v:
+            self.err(f"{path}.codes", "required: a non-empty list of 'SYSTEM:code' strings, e.g. ['LOINC:4548-4']")
+            return ()
+        if len(v) > MAX_CODES:
+            self.err(f"{path}.codes", f"at most {MAX_CODES} codes")
+        out: set[str] = set()
+        for i, c in enumerate(v):
+            p = f"{path}.codes[{i}]"
+            if not isinstance(c, str) or ":" not in c:
+                self.err(p, f"must be a 'SYSTEM:code' string such as 'SNOMED:44054006', got {c!r}")
+                continue
+            system, _, code = c.strip().partition(":")
+            system = normalize_system(system)
+            code = code.strip()
+            if not is_valid_system(system):
+                self.err(p, f"bad code system {system!r}")
+                continue
+            if not code or any(ch.isspace() for ch in code):
+                self.err(p, f"bad code {code!r} (empty or contains spaces)")
+                continue
+            out.add(f"{system}:{code}")
+        return tuple(sorted(out))
+
+    def _enum(self, obj: Mapping, name: str, path: str, allowed: tuple[str, ...], default: str) -> str:
+        v = obj.get(name, default)
+        if v is None:
+            v = default
+        if v not in allowed:
+            self.err(f"{path}.{name}", f"must be one of {list(allowed)}, got {v!r}")
+            return default
+        return v
+
+    # -- nodes --
+
+    def node(self, obj: Any, path: str, depth: int) -> Node | None:
+        self.nodes += 1
+        if self.nodes == MAX_NODES + 1:
+            self.err(path, f"expression too large (more than {MAX_NODES} nodes); use status 'text' instead")
+        if depth > MAX_DEPTH:
+            self.err(path, f"expression nested too deeply (more than {MAX_DEPTH} levels)")
+            return None
+        if not isinstance(obj, Mapping):
+            self.err(path, f"must be an object with a 'type' field, got {type(obj).__name__}")
+            return None
+        t = obj.get("type")
+        if t not in NODE_FIELDS:
+            self.err(f"{path}.type", f"must be one of {sorted(NODE_FIELDS)}, got {t!r}")
+            return None
+        extra = set(obj) - NODE_FIELDS[t] - {"type"}
+        if extra:
+            self.err(path, f"unknown field(s) {sorted(extra)} for type '{t}' (allowed: {sorted(NODE_FIELDS[t])})")
+        return getattr(self, f"_node_{t}")(obj, path, depth)
+
+    def _items(self, obj: Mapping, path: str, depth: int) -> tuple[Node, ...]:
+        items = obj.get("items")
+        if not isinstance(items, list) or not items:
+            self.err(f"{path}.items", "required: a non-empty list of expressions")
+            return ()
+        out = []
+        for i, child in enumerate(items):
+            n = self.node(child, f"{path}.items[{i}]", depth + 1)
+            if n is not None:
+                out.append(n)
+        return tuple(out)
+
+    def _node_and(self, obj, path, depth):
+        return And(self._items(obj, path, depth))
+
+    def _node_or(self, obj, path, depth):
+        return Or(self._items(obj, path, depth))
+
+    def _node_not(self, obj, path, depth):
+        if "item" not in obj:
+            self.err(f"{path}.item", "required: one expression")
+            return None
+        child = self.node(obj["item"], f"{path}.item", depth + 1)
+        return None if child is None else Not(child)
+
+    def _node_age(self, obj, path, depth):
+        lo = self._int_field(obj, "min", path, 0, MAX_AGE)
+        hi = self._int_field(obj, "max", path, 0, MAX_AGE)
+        if obj.get("min") is None and obj.get("max") is None:
+            self.err(path, "age needs 'min' and/or 'max' (whole years, inclusive)")
+        if lo is not None and hi is not None and lo > hi:
+            self.err(path, f"'min' ({lo}) is greater than 'max' ({hi})")
+        return Age(lo, hi)
+
+    def _node_sex(self, obj, path, depth):
+        v = obj.get("value")
+        norm = _SEX_VALUES.get(str(v).strip().lower()) if isinstance(v, str) else None
+        if norm is None:
+            self.err(f"{path}.value", f"must be 'M' or 'F', got {v!r}")
+            return Sex("F")
+        return Sex(norm)
+
+    def _period_atom(self, obj, path, states, cls):
+        active, ever, onset = states
+        concept = self._concept(obj, path)
+        codes = self._codes(obj, path)
+        state = self._enum(obj, "state", path, states, active)
+        lookback = self._int_field(obj, "lookback_days", path, 1, MAX_LOOKBACK_DAYS)
+        min_dur = self._int_field(obj, "min_duration_days", path, 1, MAX_LOOKBACK_DAYS)
+        if state == active and obj.get("lookback_days") is not None:
+            self.err(path, f"'lookback_days' does not apply to state '{active}'; "
+                           f"use state '{ever}' (had it in the window) or '{onset}' (started in the window)")
+        if state == onset and obj.get("lookback_days") is None:
+            self.err(path, f"state '{onset}' needs 'lookback_days'")
+        if obj.get("min_duration_days") is not None and state != active:
+            self.err(path, f"'min_duration_days' only applies to state '{active}'")
+        return cls(concept, codes, state, lookback, min_dur)
+
+    def _node_condition(self, obj, path, depth):
+        if obj.get("state") in ("current", "started"):
+            self.err(f"{path}.state", f"conditions use 'active' / 'ever' / 'onset', got {obj.get('state')!r}")
+            obj = {**obj, "state": "active" if obj.get("state") == "current" else "onset"}
+        return self._period_atom(obj, path, CONDITION_STATES, Condition)
+
+    def _node_medication(self, obj, path, depth):
+        if obj.get("state") in ("active", "onset"):
+            self.err(f"{path}.state", f"medications use 'current' / 'ever' / 'started', got {obj.get('state')!r}")
+            obj = {**obj, "state": "current" if obj.get("state") == "active" else "started"}
+        return self._period_atom(obj, path, MEDICATION_STATES, Medication)
+
+    def _node_procedure(self, obj, path, depth):
+        return Procedure(
+            self._concept(obj, path),
+            self._codes(obj, path),
+            self._int_field(obj, "lookback_days", path, 1, MAX_LOOKBACK_DAYS),
+        )
+
+    def _node_lab(self, obj, path, depth):
+        concept = self._concept(obj, path)
+        codes = self._codes(obj, path)
+        select = self._enum(obj, "select", path, LAB_SELECTS, "latest")
+        lookback = self._int_field(obj, "lookback_days", path, 1, MAX_LOOKBACK_DAYS)
+        lo = self._num_field(obj, "min", path)
+        hi = self._num_field(obj, "max", path)
+        unit = obj.get("unit")
+        units: tuple[str, ...] | None = None
+        if unit is not None:
+            if isinstance(unit, str):
+                unit = [unit]
+            if (not isinstance(unit, list) or not unit
+                    or not all(isinstance(u, str) and u.strip() for u in unit)):
+                self.err(f"{path}.unit", f"must be a unit string such as '%' or a list of equivalent units, got {obj.get('unit')!r}")
+            else:
+                units = tuple(sorted({u.strip() for u in unit}))
+        text_in = obj.get("text_in")
+        texts: tuple[str, ...] | None = None
+        if text_in is not None:
+            if isinstance(text_in, str):
+                text_in = [text_in]
+            if (not isinstance(text_in, list) or not text_in
+                    or not all(isinstance(s, str) and s.strip() for s in text_in)):
+                self.err(f"{path}.text_in", "must be a non-empty list of strings")
+            else:
+                texts = tuple(sorted({s.strip() for s in text_in}))
+        numeric = lo is not None or hi is not None
+        if numeric and texts is not None:
+            self.err(path, "use either numeric 'min'/'max' or 'text_in', not both")
+        if lo is not None and hi is not None and lo > hi:
+            self.err(path, f"'min' ({lo:g}) is greater than 'max' ({hi:g})")
+        if numeric and units is None and unit is None:
+            self.err(f"{path}.unit", "required with 'min'/'max' (the unit the bounds are written in, e.g. '%')")
+        if not numeric and unit is not None:
+            self.err(f"{path}.unit", "only meaningful together with 'min'/'max'")
+        if select in ("min", "max") and not numeric:
+            self.err(f"{path}.select", f"select '{select}' needs numeric 'min'/'max' bounds")
+        return Lab(concept, codes, select, lookback, lo, hi, units if numeric else None, texts)
+
+
+def parse_expr(obj: Any, path: str = "expr") -> Node:
+    """Parse and validate one expression tree; raise :class:`RuleError` on any problem."""
+    p = _Parser()
+    node = p.node(obj, path, 1)
+    if p.errors or node is None:
+        raise RuleError(p.errors or [f"{path}: invalid expression"])
+    return node
+
+
+# ---------------------------------------------------------------------------
+# Criterion parsing
+# ---------------------------------------------------------------------------
+
+
+def _normalize_key_pattern(s: str) -> str:
+    parts = s.strip().split(":", 2)
+    if len(parts) >= 2 and parts[0] in FAMILIES and parts[1] != "*":
+        parts[1] = normalize_system(parts[1])
+    return ":".join(parts)
+
+
+def _parse(obj: Any) -> tuple[Criterion | None, list[str]]:
+    errors: list[str] = []
+    if not isinstance(obj, Mapping):
+        return None, [f"criterion must be a JSON object, got {type(obj).__name__}"]
+    extra = set(obj) - CRITERION_FIELDS - DERIVED_FIELDS
+    if extra:
+        errors.append(f"unknown top-level field(s) {sorted(extra)} (allowed: {sorted(CRITERION_FIELDS)})")
+
+    cid = obj.get("criterion_id")
+    m = _CRITERION_ID_RE.match(cid) if isinstance(cid, str) else None
+    if m is None:
+        errors.append(f"criterion_id: must look like 'NCT01234567:inc:3' (inc / exc / unk), got {cid!r}")
+        nct, tag = None, None
+    else:
+        nct, tag = m.group(1), m.group(2)
+
+    nct_id = obj.get("nct_id", nct)
+    if nct is not None and nct_id != nct:
+        errors.append(f"nct_id: {nct_id!r} does not match criterion_id {cid!r}")
+
+    polarity = obj.get("polarity", _POLARITY_BY_TAG.get(tag) if tag else None)
+    if polarity not in POLARITIES:
+        errors.append(f"polarity: must be one of {list(POLARITIES)}, got {polarity!r}")
+    elif tag is not None and _POLARITY_BY_TAG[tag] != polarity:
+        errors.append(f"polarity: {polarity!r} does not match the ':{tag}:' part of criterion_id")
+
+    text = obj.get("text")
+    if not isinstance(text, str):
+        errors.append("text: required, the original criterion sentence")
+        text = ""
+
+    status = obj.get("status")
+    if status not in CRITERION_STATUSES:
+        errors.append(f"status: must be one of {list(CRITERION_STATUSES)}, got {status!r}")
+
+    expr = None
+    if status == "rule":
+        if obj.get("expr") is None:
+            errors.append("expr: required when status is 'rule'")
+        else:
+            p = _Parser()
+            expr = p.node(obj["expr"], "expr", 1)
+            errors.extend(p.errors)
+    elif obj.get("expr") is not None:
+        errors.append(f"expr: only allowed when status is 'rule' (status is {status!r})")
+
+    patterns: tuple[str, ...] = ()
+    tdo = obj.get("text_depends_on")
+    if tdo is not None:
+        if status != "text":
+            errors.append("text_depends_on: only allowed when status is 'text'")
+        elif not isinstance(tdo, list) or not tdo or not all(isinstance(s, str) for s in tdo):
+            errors.append("text_depends_on: must be a non-empty list of key patterns such as ['cond:*', 'med:*']")
+        else:
+            norm = []
+            for i, s in enumerate(tdo):
+                k = _normalize_key_pattern(s)
+                if not any(r.match(k) for r in _KEY_PATTERN_RES):
+                    errors.append(
+                        f"text_depends_on[{i}]: bad key pattern {s!r}; use '*', 'demo:age', 'cond:*', "
+                        f"'lab:LOINC:*' or an exact key such as 'lab:LOINC:4548-4'"
+                    )
+                else:
+                    norm.append(k)
+            patterns = tuple(sorted(set(norm)))
+    elif status == "text":
+        patterns = ("*",)
+
+    meta = obj.get("meta")
+    if meta is not None and not isinstance(meta, Mapping):
+        errors.append("meta: must be an object if present")
+        meta = None
+
+    if errors:
+        return None, errors
+    crit = Criterion(
+        criterion_id=cid,
+        nct_id=nct_id,
+        polarity=polarity,
+        text=text,
+        status=status,
+        expr=expr,
+        text_depends_on=patterns,
+        meta=dict(meta) if meta is not None else None,
+    )
+    return crit, []
+
+
+def validate_criterion(obj: Any) -> list[str]:
+    """Return every problem with a criterion record (empty list when valid)."""
+    return _parse(obj)[1]
+
+
+def parse_criterion(obj: Any) -> Criterion:
+    """Validate and parse a criterion record; raise :class:`RuleError` if invalid."""
+    crit, errors = _parse(obj)
+    if errors:
+        raise RuleError(errors)
+    assert crit is not None
+    return crit
+
+
+def parse_criteria(objs) -> list[Criterion]:
+    """Parse many records; raise one :class:`RuleError` listing errors per criterion."""
+    out, errors = [], []
+    for i, obj in enumerate(objs):
+        crit, errs = _parse(obj)
+        if errs:
+            cid = obj.get("criterion_id", f"#{i}") if isinstance(obj, Mapping) else f"#{i}"
+            errors.extend(f"[{cid}] {e}" for e in errs)
+        else:
+            out.append(crit)
+    if errors:
+        raise RuleError(errors)
+    seen: set[str] = set()
+    dups = [c.criterion_id for c in out if c.criterion_id in seen or seen.add(c.criterion_id)]
+    if dups:
+        raise RuleError([f"duplicate criterion_id {d!r}" for d in dups])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Canonical serialisation
+# ---------------------------------------------------------------------------
+
+
+def _num(v: float) -> int | float:
+    return int(v) if float(v).is_integer() else v
+
+
+def expr_to_dict(node: Node) -> dict:
+    """Canonical JSON-able dict of an expression.
+
+    Defaults are written out, empty optional fields omitted, code / unit /
+    text lists sorted, and ``and`` / ``or`` items sorted by their canonical
+    JSON so logically identical trees serialise identically.
+    """
+    t = TYPE_NAMES[type(node)]
+    if isinstance(node, (And, Or)):
+        items = [expr_to_dict(c) for c in node.items]
+        items.sort(key=lambda d: json.dumps(d, sort_keys=True))
+        return {"type": t, "items": items}
+    if isinstance(node, Not):
+        return {"type": t, "item": expr_to_dict(node.item)}
+    if isinstance(node, Age):
+        d: dict = {"type": t}
+        if node.min is not None:
+            d["min"] = node.min
+        if node.max is not None:
+            d["max"] = node.max
+        return d
+    if isinstance(node, Sex):
+        return {"type": t, "value": node.value}
+    d = {"type": t, "concept": node.concept, "codes": list(node.codes)}
+    if isinstance(node, (Condition, Medication)):
+        d["state"] = node.state
+        if node.lookback_days is not None:
+            d["lookback_days"] = node.lookback_days
+        if node.min_duration_days is not None:
+            d["min_duration_days"] = node.min_duration_days
+    elif isinstance(node, Procedure):
+        if node.lookback_days is not None:
+            d["lookback_days"] = node.lookback_days
+    elif isinstance(node, Lab):
+        d["select"] = node.select
+        if node.lookback_days is not None:
+            d["lookback_days"] = node.lookback_days
+        if node.min is not None:
+            d["min"] = _num(node.min)
+        if node.max is not None:
+            d["max"] = _num(node.max)
+        if node.unit is not None:
+            d["unit"] = list(node.unit)
+        if node.text_in is not None:
+            d["text_in"] = list(node.text_in)
+    return d
+
+
+def criterion_to_dict(c: Criterion, *, include_derived: bool = True) -> dict:
+    """Canonical dict of a criterion (derived fields included unless asked not to)."""
+    d: dict = {
+        "criterion_id": c.criterion_id,
+        "nct_id": c.nct_id,
+        "polarity": c.polarity,
+        "text": c.text,
+        "status": c.status,
+    }
+    if c.expr is not None:
+        d["expr"] = expr_to_dict(c.expr)
+    if c.status == "text":
+        d["text_depends_on"] = list(c.text_depends_on)
+    if c.meta:
+        d["meta"] = c.meta
+    if include_derived:
+        d["depends_on"] = list(c.depends_on)
+        d["time_sensitive"] = c.time_sensitive
+    return d
+
+
+def canonical_json(c: Criterion | Node, *, include_derived: bool = True) -> str:
+    """Deterministic compact JSON (sorted keys, no spaces, UTF-8 text)."""
+    d = criterion_to_dict(c, include_derived=include_derived) if isinstance(c, Criterion) else expr_to_dict(c)
+    return json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
