@@ -1,0 +1,112 @@
+"""Local replay: patient events through the matching engine, five strategies accounted.
+
+No Kafka, no database, no LLM. See docs/results/04_local_replay.md.
+
+Examples (PowerShell, from the repo root)::
+
+    # 1,000-patient stratified sample, hand-written rules, 8 processes
+    .venv\\Scripts\\python jobs\\06_local_replay.py --rules tests\\replay\\fixtures\\handwritten_rules.jsonl `
+        --sample 1000 --workers 8 --verify-baselines 300
+
+    # everyone, pilot rules (the default rules file when it exists)
+    .venv\\Scripts\\python jobs\\06_local_replay.py --sample 0 --workers 22
+
+Outputs go to data/processed/replay/<run_name>/ (metrics.json, monthly time
+series, trial-status counts, status-change table, trigger statistics).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+
+from ctm.replay.partition import ReplayConfig  # noqa: E402
+from ctm.replay.rulesets import default_trials_path, load_ruleset  # noqa: E402
+from ctm.replay.runner import build_metrics, merge, run_partitions, write_outputs  # noqa: E402
+from ctm.replay.source import load_patients, sample_patients  # noqa: E402
+
+PILOT_RULES = REPO / "data/processed/rules/pilot/criteria_rules.jsonl"
+HANDWRITTEN_RULES = REPO / "tests/replay/fixtures/handwritten_rules.jsonl"
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--rules", default=None, help="criteria JSONL (default: pilot rules if present, "
+                    "else the hand-written fixture)")
+    ap.add_argument("--trials", default=None, help="trials JSON (default: sibling trials.json / *_trials.json)")
+    ap.add_argument("--events", default=str(REPO / "data/processed/events"))
+    ap.add_argument("--patients", default=str(REPO / "data/processed/patients"))
+    ap.add_argument("--manifest", default=None, help="events _MANIFEST.json with focus_code_sets")
+    ap.add_argument("--sample", type=int, default=1000, help="patients, stratified by cohort; 0 = everyone")
+    ap.add_argument("--seed", type=int, default=6893)
+    ap.add_argument("--gate", choices=("window", "now", "none"), default="window")
+    ap.add_argument("--no-timers", action="store_true", help="disable engine timers (experiment 2 control)")
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--parts", type=int, default=None, help="partitions (default 3 x workers)")
+    ap.add_argument("--checkpoint-months", type=int, default=6)
+    ap.add_argument("--consistency-fraction", type=float, default=0.1,
+                    help="share of patients compared with full_recompute at each checkpoint")
+    ap.add_argument("--months", default=None, help="limit replay months, e.g. 2016-11:2017-12")
+    ap.add_argument("--verify-baselines", type=int, default=0,
+                    help="also really execute all strategies on this many of the run's patients and compare")
+    ap.add_argument("--no-status-changes", action="store_true", help="do not write the status-change table")
+    ap.add_argument("--run-name", default=None)
+    ap.add_argument("--out-root", default=str(REPO / "data/processed/replay"))
+    a = ap.parse_args(argv)
+
+    rules = Path(a.rules) if a.rules else (PILOT_RULES if PILOT_RULES.is_file() else HANDWRITTEN_RULES)
+    trials = Path(a.trials) if a.trials else default_trials_path(rules)
+    manifest = Path(a.manifest) if a.manifest else Path(a.events) / "_MANIFEST.json"
+    months = tuple(a.months.split(":")) if a.months else (None, None)
+    rs = load_ruleset(rules, trials, manifest)
+    tag = "pilot" if rules.resolve() == PILOT_RULES.resolve() else rules.stem.replace("_rules", "")
+    n = a.sample if a.sample > 0 else None
+    name = a.run_name or (f"{tag}_{'all' if n is None else n}p_gate-{a.gate}" + ("_notimers" if a.no_timers else ""))
+    out = Path(a.out_root) / name
+
+    cfg = ReplayConfig(events_dir=str(a.events), rules=str(rules), trials=str(trials) if trials else None,
+                       manifest=str(manifest), gate=a.gate, use_timers=not a.no_timers,
+                       checkpoint_months=a.checkpoint_months, consistency_fraction=a.consistency_fraction,
+                       replay_months=months, out_dir=str(out), record_status_changes=not a.no_status_changes)
+    patients = sample_patients(load_patients(a.patients), n, a.seed)
+    print(f"[06] run {name}: {len(patients)} patients, rules {rules} ({rs.info['criteria']} criteria, "
+          f"{rs.info['trials_with_criteria']} trials), gate={a.gate}, timers={not a.no_timers}, "
+          f"workers={a.workers}", flush=True)
+    t0 = time.perf_counter()
+    results = run_partitions(cfg, patients, workers=a.workers, parts=a.parts)
+    wall = time.perf_counter() - t0
+    m = merge(results)
+    extra = {"sample": {"n": len(patients), "seed": a.seed, "stratified_by": "cohort"}}
+    if a.verify_baselines:
+        from ctm.replay.verify import compare
+
+        sub = sample_patients(patients, a.verify_baselines, a.seed + 1)
+        t1 = time.perf_counter()
+        v = compare(cfg, rs, sub)
+        v["wall_time_s"] = round(time.perf_counter() - t1, 1)
+        extra["baseline_verification"] = v
+        print(f"[06] executed-vs-counted on {len(sub)} patients: identical={v['identical']}", flush=True)
+    metrics = build_metrics(m, rs, cfg, run_name=name, n_patients=len(patients), workers=a.workers,
+                            wall_s=wall, extra=extra)
+    write_outputs(out, m, metrics, rs, cfg)
+    s = metrics["strategies"]["all"]
+    print(f"[06] done in {wall:.1f}s ({metrics['throughput']['events_per_second_wall']} events/s); "
+          f"pairs tracked {metrics['gate']['all']['tracked_pairs_end']}")
+    for S, r in s.items():
+        print(f"     {S:11s} evals {r['evaluations']:>13,}  llm {r['llm_calls_no_cache']:>12,}  "
+              f"llm+cache {r['llm_calls_exact_cache']:>10,}  changed {r['results_changed']:>9,}")
+    c = metrics["consistency"]
+    print(f"[06] consistency: {json.dumps(c['criterion_mismatches'])} criterion mismatches over "
+          f"{sum(c['criterion_results_compared'].values()):,} compared; trial mismatches {c['trial_mismatches']}")
+    print(f"[06] wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

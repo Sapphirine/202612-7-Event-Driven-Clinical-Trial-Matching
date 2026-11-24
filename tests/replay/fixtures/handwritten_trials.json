@@ -1,0 +1,97 @@
+[
+ {
+  "nct_id": "NCT91000001",
+  "brief_title": "Add-on therapy in type 2 diabetes inadequately controlled on metformin",
+  "focus": [
+   "type2_diabetes"
+  ],
+  "conditions": [
+   "Type 2 Diabetes Mellitus"
+  ],
+  "min_age_years": 18,
+  "max_age_years": 75,
+  "sex": "ALL"
+ },
+ {
+  "nct_id": "NCT91000002",
+  "brief_title": "GLP-1 receptor agonist in adults with type 2 diabetes and cardiovascular risk",
+  "focus": [
+   "type2_diabetes"
+  ],
+  "conditions": [
+   "Type 2 Diabetes",
+   "Cardiovascular Risk"
+  ],
+  "min_age_years": 40,
+  "max_age_years": 80,
+  "sex": "ALL"
+ },
+ {
+  "nct_id": "NCT91000003",
+  "brief_title": "Intensive blood pressure control in adults with essential hypertension",
+  "focus": [
+   "hypertension"
+  ],
+  "conditions": [
+   "Hypertension"
+  ],
+  "min_age_years": 18,
+  "max_age_years": 85,
+  "sex": "ALL"
+ },
+ {
+  "nct_id": "NCT91000004",
+  "brief_title": "RAAS blockade optimisation in chronic kidney disease with albuminuria",
+  "focus": [
+   "ckd"
+  ],
+  "conditions": [
+   "Chronic Kidney Disease",
+   "Albuminuria"
+  ],
+  "min_age_years": 18,
+  "max_age_years": 80,
+  "sex": "ALL"
+ },
+ {
+  "nct_id": "NCT91000005",
+  "brief_title": "Biologic add-on therapy in persistent asthma",
+  "focus": [
+   "asthma"
+  ],
+  "conditions": [
+   "Asthma"
+  ],
+  "min_age_years": 12,
+  "max_age_years": 65,
+  "sex": "ALL"
+ },
+ {
+  "nct_id": "NCT91000006",
+  "brief_title": "Triple inhaled therapy in moderate to severe COPD",
+  "focus": [
+   "copd"
+  ],
+  "conditions": [
+   "COPD",
+   "Emphysema"
+  ],
+  "min_age_years": 40,
+  "max_age_years": 80,
+  "sex": "ALL"
+ },
+ {
+  "nct_id": "NCT91000007",
+  "brief_title": "Blood pressure management in women of reproductive age",
+  "focus": [
+   "hypertension"
+  ],
+  "conditions": [
+   "Hypertension",
+   "Women's Health"
+  ],
+  "min_age_years": 18,
+  "max_age_years": 45,
+  "sex": "FEMALE"
+ }
+]
