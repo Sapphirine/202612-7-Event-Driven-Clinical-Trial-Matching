@@ -182,3 +182,9 @@ def test_make_client_ignores_shell_base_url(monkeypatch):
     monkeypatch.setattr(llm, "load_env_file", lambda path=None: {"ANTHROPIC_API_KEY": "sk-test-not-real"})
     c = llm.make_client()
     assert str(c.base_url).rstrip("/") == "https://api.anthropic.com"
+
+
+def test_parse_json_takes_the_last_complete_results_object():
+    t = ('{"results":[{"id":1,"status":"or_placeholder"}]}\n\nCorrection - here is the complete output:\n\n'
+         '{"results":[{"id":1,"status":"human"}]}')
+    assert parse_json_object(t) == {"results": [{"id": 1, "status": "human"}]}

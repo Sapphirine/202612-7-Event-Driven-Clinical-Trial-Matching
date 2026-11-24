@@ -157,7 +157,12 @@ def message_text(msg: Any) -> str:
 
 
 def parse_json_object(text: str) -> dict | None:
-    """Parse the model's JSON answer (tolerates code fences and leading/trailing prose)."""
+    """Parse the model's JSON answer.
+
+    Tolerates code fences and prose around the object. If the answer contains several JSON
+    objects (the model sometimes writes an answer, then "Correction - here is the complete
+    output:" and a second one), the LAST complete object with a "results" list wins.
+    """
     t = text.strip()
     if t.startswith("```"):
         t = t.split("\n", 1)[1] if "\n" in t else t
@@ -168,14 +173,22 @@ def parse_json_object(text: str) -> dict | None:
         return obj if isinstance(obj, dict) else None
     except json.JSONDecodeError:
         pass
-    i, j = t.find("{"), t.rfind("}")
-    if 0 <= i < j:
+    dec = json.JSONDecoder()
+    found: list[dict] = []
+    i = t.find("{")
+    while i >= 0:
         try:
-            obj = json.loads(t[i:j + 1])
-            return obj if isinstance(obj, dict) else None
+            obj, end = dec.raw_decode(t, i)
         except json.JSONDecodeError:
-            return None
-    return None
+            i = t.find("{", i + 1)
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+        i = t.find("{", end)
+    with_results = [o for o in found if isinstance(o.get("results"), list)]
+    if with_results:
+        return with_results[-1]
+    return found[-1] if found else None
 
 
 def request_params(model: str, system_text: str, user_text: str, max_tokens: int, *, ttl: str = "5m",

@@ -48,6 +48,8 @@ class RunConfig:
     ttl: str = "5m"
     workers: int = 4
     purpose: str = "convert"
+    v2: bool = False                 # rule format v1.1 / converter v2
+    prompt_version: str = PROMPT_VERSION
 
 
 def read_done(path: Path) -> dict[str, dict]:
@@ -182,13 +184,18 @@ class Converter:
             "reason": r.reason if not fallback_errors else f"conversion failed validation after repair: {r.reason}",
             "missing_concepts": r.missing if (r.status == "unobservable" and not fallback_errors) else [],
             "refs": r.refs,
-            "model": self.cfg.model, "prompt_version": PROMPT_VERSION, "catalogue_version": self.cat.version,
+            "model": self.cfg.model, "prompt_version": self.cfg.prompt_version, "catalogue_version": self.cat.version,
             "mode": mode, "usage": {k: round(v, 2) for k, v in usage.items()}, "usd": round(usd, 7),
             "repair_rounds": repair_rounds,
             "valid_first": not first_errors, "first_errors": first_errors[:20],
             "fallback": bool(fallback_errors), "final_errors": (fallback_errors or [])[:20],
             "raw_first": raw_first, "raw_repair": raw_repair,
         }
+        if self.cfg.v2:
+            rec["format_version"] = "1.1"
+            rec["opaque"] = r.opaque if not fallback_errors else []
+            rec["warnings"] = r.warnings if not fallback_errors else ["[text_star] fallback"]
+            rec["dep_refs"] = r.dep_refs if (r.status == "text" and not fallback_errors) else []
         return rec
 
     # ------------------------------------------------------------ processing one answered request
@@ -206,7 +213,7 @@ class Converter:
                 errs = ["no result item with this id in the answer" + ("" if obj else " (answer was not valid JSON)")]
                 r = ExpandResult()
             else:
-                r = expand_item(raw, self.cat)
+                r = expand_item(raw, self.cat, v2=self.cfg.v2)
                 errs = r.errors
             if not errs:
                 self._write(self._record(it, r, raw, [], share, usd_share, mode, 0))
@@ -220,7 +227,8 @@ class Converter:
 
         def one(chunk):
             items = [{"id": i, "polarity": it.polarity, "text": it.text,
-                      "previous": info["raw"] if info["raw"] is not None else {"status": None},
+                      "previous": ({k: v for k, v in info["raw"].items() if k != "id"} if isinstance(info["raw"], dict)
+                                   else {"status": None}),
                       "errors": info["errors"]} for i, (it, info) in enumerate(chunk, 1)]
             utext = format_repair(items)
             text, u, _ = self._call(utext, self.cfg.purpose + ":repair")
@@ -228,11 +236,13 @@ class Converter:
                 self.stats["repair_requests"] += 1
             obj = parse_json_object(text)
             by_id = _items_by_id(obj)
+            if set(by_id) != set(range(1, len(chunk) + 1)) and len(by_id) == len(chunk):
+                by_id = {i: by_id[k] for i, k in enumerate(sorted(by_id), 1)}  # model echoed old ids: use order
             share = _share(u, len(chunk))
             usd_share = cost_usd(self.cfg.model, u, batch=False) / len(chunk)
             for i, (it, info) in enumerate(chunk, 1):
                 raw2 = by_id.get(i)
-                r2 = expand_item(raw2, self.cat) if raw2 is not None else ExpandResult()
+                r2 = expand_item(raw2, self.cat, v2=self.cfg.v2) if raw2 is not None else ExpandResult()
                 errs2 = r2.errors if raw2 is not None else ["no result item in the repair answer"]
                 usage = {k: info["usage"][k] + share[k] for k in USAGE_KEYS}
                 usd = info["usd"] + usd_share

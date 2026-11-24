@@ -13,20 +13,22 @@ import copy
 import re
 from typing import Any
 
-from ctm.rules import validate_criterion
+from ctm.rules import criterion_warnings, validate_criterion
 from ctm.rules.validate import MAX_CODES
 
 from .catalogue import TYPE_KIND, Catalogue
 
 STATUSES = ("rule", "text", "unobservable", "not_patient")
-_FAMILY = {"cond": "cond", "lab": "lab", "med": "med", "proc": "proc"}
+STATUSES_V2 = ("rule", "text", "unobservable", "human", "not_patient")
+_FAMILY = {"cond": "cond", "lab": "lab", "med": "med", "proc": "proc", "enc": "enc"}
 _SIMPLE_PATTERNS = {"*", "demo:age", "demo:sex", "demo:death", "demo:*", "cond:*", "lab:*", "med:*", "proc:*",
                     "enc:*"}
 PLACEHOLDER_ID = "NCT00000000:inc:1"
 
 
 class ExpandResult:
-    __slots__ = ("status", "expr", "text_depends_on", "missing", "reason", "errors", "refs", "notes")
+    __slots__ = ("status", "expr", "text_depends_on", "missing", "reason", "errors", "refs", "notes",
+                 "warnings", "opaque", "dep_refs")
 
     def __init__(self) -> None:
         self.status: str | None = None
@@ -37,6 +39,9 @@ class ExpandResult:
         self.errors: list[str] = []
         self.refs: list[str] = []
         self.notes: list[str] = []
+        self.warnings: list[str] = []
+        self.opaque: list[dict] = []
+        self.dep_refs: list[str] = []
 
     @property
     def ok(self) -> bool:
@@ -89,8 +94,11 @@ def _expand_node(node: Any, cat: Catalogue, path: str, errs: list[str], refs: li
                                   for i, c in enumerate(items)]}
     if t == "not":
         return {**node, "item": _expand_node(node.get("item"), cat, f"{path}.item", errs, refs, notes, check_names)}
+    if t == "opaque":
+        notes.append(f"opaque:{node.get('why')}:{node.get('concept')}")
+        return node
     if t not in TYPE_KIND:
-        return node  # age / sex / unknown types: the validator reports problems
+        return node  # age / sex / race / ethnicity / unknown types: the validator reports problems
     out = dict(node)
     kind = TYPE_KIND[t]
     if "codes" in node:
@@ -167,8 +175,14 @@ def _example_id(kind: str) -> str:
     return {"cond": "C1", "lab": "L1", "med": "M1", "proc": "P1"}[kind]
 
 
-def expand_text_depends_on(tdo: Any, cat: Catalogue, errs: list[str]) -> list[str]:
+def expand_text_depends_on(tdo: Any, cat: Catalogue, errs: list[str], strict: bool = False,
+                           dep_refs: list[str] | None = None) -> list[str]:
+    """Catalogue ids -> exact keys. ``strict`` (v2): a missing list or '*' is an error, so the
+    repair round asks for specific concepts."""
     if tdo is None:
+        if strict:
+            errs.append("text_depends_on: required: list the catalogue ids (e.g. ['C5','L12']) whose records could "
+                        "change the answer, plus 'demo:age' / 'demo:sex' if relevant")
         return ["*"]
     if isinstance(tdo, str):
         tdo = [tdo]
@@ -184,21 +198,31 @@ def expand_text_depends_on(tdo: Any, cat: Catalogue, errs: list[str]) -> list[st
         if p in cat:
             e = cat[p]
             out.extend(f"{_FAMILY[e.kind]}:{c}" for c in e.codes)
+            if dep_refs is not None:
+                dep_refs.append(p)
+        elif strict and p == "*":
+            errs.append("text_depends_on: '*' is not allowed: list the specific catalogue ids whose records could "
+                        "change the answer; if nothing in the catalogue is relevant, the status is 'unobservable' "
+                        "or 'human', not 'text'")
         else:
             out.append(p)  # standard patterns are checked by the validator
     return sorted(set(out)) or ["*"]
 
 
-def expand_item(item: Any, cat: Catalogue, check_names: bool = True) -> ExpandResult:
-    """Expand and validate one LLM result item (ignores its ``id``)."""
+def expand_item(item: Any, cat: Catalogue, check_names: bool = True, v2: bool = False) -> ExpandResult:
+    """Expand and validate one LLM result item (ignores its ``id``).
+
+    ``v2`` (rule format v1.1): status ``human`` allowed, ``opaque`` atoms recorded, strict
+    ``text_depends_on`` (no '*'), ``missing`` required for unobservable, validator warnings kept."""
     r = ExpandResult()
     if not isinstance(item, dict):
         r.errors.append("item must be a JSON object")
         return r
     status = item.get("status")
     r.reason = str(item.get("reason") or "")[:400]
-    if status not in STATUSES:
-        r.errors.append(f"status: must be one of {list(STATUSES)}, got {status!r}")
+    allowed = STATUSES_V2 if v2 else STATUSES
+    if status not in allowed:
+        r.errors.append(f"status: must be one of {list(allowed)}, got {status!r}")
         return r
     r.status = status
     if status == "rule":
@@ -207,14 +231,22 @@ def expand_item(item: Any, cat: Catalogue, check_names: bool = True) -> ExpandRe
             return r
         r.expr = _expand_node(copy.deepcopy(item["expr"]), cat, "expr", r.errors, r.refs, r.notes, check_names)
     elif status == "text":
-        r.text_depends_on = expand_text_depends_on(item.get("text_depends_on"), cat, r.errors)
+        r.text_depends_on = expand_text_depends_on(item.get("text_depends_on"), cat, r.errors, strict=v2,
+                                                   dep_refs=r.dep_refs)
     elif status == "unobservable":
         miss = item.get("missing") or []
         r.missing = [str(m).strip() for m in (miss if isinstance(miss, list) else [miss]) if str(m).strip()]
+        if v2 and not r.missing:
+            r.errors.append("missing: required for 'unobservable': name the concept our data lacks")
+    if v2 and r.expr is not None:
+        r.opaque = [{"why": n.split(":", 2)[1], "concept": n.split(":", 2)[2]} for n in r.notes
+                    if n.startswith("opaque:")]
     # final word: the project validator, on a placeholder criterion record
     rec = to_record(PLACEHOLDER_ID, "placeholder", r)
     if rec is not None:
         r.errors.extend(validate_criterion(rec))
+        if v2 and not r.errors:
+            r.warnings = criterion_warnings(rec)
     return r
 
 

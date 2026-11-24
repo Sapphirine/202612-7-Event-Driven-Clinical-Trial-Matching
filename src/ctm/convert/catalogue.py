@@ -35,8 +35,8 @@ from typing import Iterable
 
 import pandas as pd
 
-KIND_PREFIX = {"cond": "C", "lab": "L", "med": "M", "proc": "P"}
-TYPE_KIND = {"condition": "cond", "lab": "lab", "medication": "med", "procedure": "proc"}
+KIND_PREFIX = {"cond": "C", "lab": "L", "med": "M", "proc": "P", "enc": "E"}
+TYPE_KIND = {"condition": "cond", "lab": "lab", "medication": "med", "procedure": "proc", "encounter": "enc"}
 
 
 @dataclass
@@ -115,9 +115,12 @@ class Catalogue:
             "lab": "LABS AND OBSERVATIONS (use with type \"lab\"; [unit] is the unit of min/max; [text] entries take text_in with the exact values listed)",
             "med": "MEDICATIONS (use with type \"medication\"; an ingredient entry covers every product containing it; CLASS entries list their members present in our data)",
             "proc": "PROCEDURES (use with type \"procedure\")",
+            "enc": "ENCOUNTERS / VISIT TYPES (use with type \"encounter\"; one record per visit)",
         }
         out = []
-        for kind in ("cond", "lab", "med", "proc"):
+        for kind in ("cond", "lab", "med", "proc", "enc"):
+            if not self.by_kind(kind):
+                continue
             out.append(f"## {heads[kind]}")
             out.extend(e.line() for e in self.by_kind(kind))
             out.append("")
@@ -566,15 +569,42 @@ _PROC_KEEP_RE = re.compile(r"dialysis|transplant(?!.*referral)|rehabilitation|ch
 
 
 # ---------------------------------------------------------------------------
+# Encounters (catalogue v2)
+# ---------------------------------------------------------------------------
+
+_INPATIENT = ["32485007", "183452005", "305408004", "183460006", "183478001", "305342007", "305432006",
+              "305411003", "183495009", "1505002", "76464004", "305351004", "397821002", "308251003",
+              "711495003", "449214001"]
+ENC_GROUPS: list[tuple[str, list[str], str | None]] = [
+    ("Hospital admission, any inpatient stay (incl. emergency, surgical, ICU admissions)", _INPATIENT,
+     "use for 'hospitalized' / 'hospitalization'"),
+    ("Emergency visit or emergency admission (ER, emergency hospital admission)",
+     ["50849002", "4525004", "183452005", "183460006", "183478001"], None),
+    ("Emergency hospital admission (unplanned admission)", ["183452005", "183460006", "183478001"], None),
+    ("ICU admission or transfer", ["305351004", "397821002", "711495003"], None),
+    ("Outpatient / clinic visit (check-up, problem, symptom, follow-up, consultation)",
+     ["185349003", "185345009", "185347001", "390906007", "698314001", "308335008", "185389009", "281036007",
+      "162673000", "108219001", "86013001", "40274000", "371883000", "439740005"], None),
+    ("Urgent care visit", ["702927004"], None),
+    ("Telehealth / telephone encounter", ["185317003", "453131000124105", "448337001", "185316007"], None),
+    ("Hospice admission", ["305336008"], None),
+    ("Prenatal or postnatal visit", ["424619006", "424441002", "169762003"], None),
+]
+_ENC_DROP_RE = re.compile(r"death certification|\((disorder|finding|situation)\)|vaccine|prenatal detection", re.I)
+
+
+# ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
 
 
 def build_catalogue(vocab_dir: Path, lab_profile: dict[str, dict] | None = None,
-                    min_patients: int = 3) -> Catalogue:
+                    min_patients: int = 3, encounters: bool = False) -> Catalogue:
+    """``encounters=True`` (catalogue v2, rule format v1.1) adds the E section; ids of the
+    other sections are the same as in v1."""
     vocab_dir = Path(vocab_dir)
     lab_profile = lab_profile or {}
-    cat = Catalogue()
+    cat = Catalogue(version="cat-v2" if encounters else "cat-v1")
     counters = defaultdict(int)
     seen: set[tuple[str, tuple[str, ...]]] = set()
 
@@ -698,14 +728,33 @@ def build_catalogue(vocab_dir: Path, lab_profile: dict[str, dict] | None = None,
         add("proc", re.sub(r" \((regime/therapy)\)$", "", _clean_display(r.display)), [f"SNOMED:{r.code}"],
             n_patients=r.n)
 
+    # -- encounters (v2) --
+    if encounters and (vocab_dir / "vocab_enc.csv").exists():
+        enc = pd.read_csv(vocab_dir / "vocab_enc.csv", dtype=str)
+        enc["n"] = enc["n_patients"].astype(int)
+        esn = enc[enc.system == "SNOMED"]
+        ehave = set(esn.code)
+        en = dict(zip(esn.code, esn.n))
+        for name, codes, note in ENC_GROUPS:
+            cs = [c for c in codes if c in ehave]
+            if cs:
+                add("enc", name, [f"SNOMED:{c}" for c in cs], note=note, n_patients=max(en[c] for c in cs))
+        for r in esn.sort_values(["n", "code"], ascending=[False, True]).itertuples():
+            if r.n < min_patients or _ENC_DROP_RE.search(r.display):
+                continue
+            add("enc", re.sub(r" \((regime/therapy|environment|qualifier value)\)$", "", _clean_display(r.display)),
+                [f"SNOMED:{r.code}"], n_patients=r.n)
+
     return cat
 
 
 # What the vocabulary says exists, for the "never invent a code" check.
 def vocabulary_keys(vocab_dir: Path) -> set[str]:
     out = set()
-    fam = {"cond": "cond", "lab": "lab", "med": "med", "proc": "proc"}
-    for k in fam:
-        df = pd.read_csv(Path(vocab_dir) / f"vocab_{k}.csv", dtype=str)
+    for k in ("cond", "lab", "med", "proc", "enc"):
+        f = Path(vocab_dir) / f"vocab_{k}.csv"
+        if not f.exists():
+            continue
+        df = pd.read_csv(f, dtype=str)
         out |= {f"{k}:{s}:{c}" for s, c in zip(df.system, df.code)}
     return out

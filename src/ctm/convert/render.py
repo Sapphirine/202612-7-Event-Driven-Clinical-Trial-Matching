@@ -33,14 +33,34 @@ def render(e: dict) -> str:
         return f"NOT [{render(e['item'])}]"
     if t == "age":
         lo, hi = e.get("min"), e.get("max")
+        u = e.get("unit", "years")
         if lo is not None and hi is not None:
-            return f"age {lo} to {hi} years (inclusive)"
+            return f"age {lo} to {hi} {u} (inclusive)"
         if lo is not None:
-            return f"age {lo} years or older"
-        return f"age {hi} years or younger"
+            return f"age {lo} {u} or older"
+        return f"age {hi} {u} or younger"
     if t == "sex":
         return "sex is female" if e["value"] == "F" else "sex is male"
+    if t in ("race", "ethnicity"):
+        return f"{t} is " + " or ".join(e.get("values", []))
+    if t == "opaque":
+        return f"[UNCHECKABLE: {e.get('concept')}]"
+    return _coded(e) + _extras(e)
+
+
+def _extras(e: dict) -> str:
+    out = []
+    if e.get("first_before_days"):
+        out.append(f"with the first record at least {_days(e['first_before_days'])} ago")
+    if e.get("if_missing") == "not_met":
+        out.append("(no record counts as no)")
+    return (" " + " ".join(out)) if out else ""
+
+
+def _coded(e: dict) -> str:
+    t = e.get("type")
     c = e.get("concept", "?")
+    k = e.get("min_count")
     if t == "condition":
         st = e.get("state", "active")
         if st == "active":
@@ -51,7 +71,8 @@ def render(e: dict) -> str:
         if st == "ever":
             return f"has had {c} " + (f"at some time in the last {_days(e['lookback_days'])}"
                                       if e.get("lookback_days") else "at any time")
-        return f"newly diagnosed with {c} in the last {_days(e['lookback_days'])}"
+        return (f"newly diagnosed with {c} " + (f"at least {k} times " if k else "")
+                + f"in the last {_days(e['lookback_days'])}")
     if t == "medication":
         st = e.get("state", "current")
         if st == "current":
@@ -62,10 +83,11 @@ def render(e: dict) -> str:
         if st == "ever":
             return f"has taken {c} " + (f"at some time in the last {_days(e['lookback_days'])}"
                                         if e.get("lookback_days") else "at any time")
-        return f"started {c} in the last {_days(e['lookback_days'])}"
-    if t == "procedure":
-        return f"had procedure {c} " + (f"in the last {_days(e['lookback_days'])}" if e.get("lookback_days")
-                                        else "at any time")
+        return f"started {c} " + (f"at least {k} times " if k else "") + f"in the last {_days(e['lookback_days'])}"
+    if t in ("procedure", "encounter"):
+        what = "had procedure" if t == "procedure" else "had visit"
+        return (f"{what} {c} " + (f"at least {k} times " if k else "")
+                + (f"in the last {_days(e['lookback_days'])}" if e.get("lookback_days") else "at any time"))
     if t == "lab":
         sel = e.get("select", "latest")
         win = f" in the last {_days(e['lookback_days'])}" if e.get("lookback_days") else ""
@@ -76,12 +98,11 @@ def render(e: dict) -> str:
             return f"{which} {c} result{win} is {vals}"
         lo, hi = e.get("min"), e.get("max")
         if lo is None and hi is None:
-            return f"has a {c} result{win}"
-        if lo is not None and hi is not None:
-            test = f"between {_num(lo)} and {_num(hi)} {unit} (inclusive)"
-        elif lo is not None:
-            test = f">= {_num(lo)} {unit}"
-        else:
-            test = f"<= {_num(hi)} {unit}"
+            return (f"has at least {k} {c} results{win}" if k else f"has a {c} result{win}")
+        lo_s = (">" if e.get("min_exclusive") else ">=") + f" {_num(lo)}" if lo is not None else None
+        hi_s = ("<" if e.get("max_exclusive") else "<=") + f" {_num(hi)}" if hi is not None else None
+        test = " and ".join(x for x in (lo_s, hi_s) if x) + f" {unit}"
+        if k and sel == "any":
+            return f"at least {k} {c} values{win} are {test}"
         return f"{which} {c} value{win} is {test}"
     return str(e)

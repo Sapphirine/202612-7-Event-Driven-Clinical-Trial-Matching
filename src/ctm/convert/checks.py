@@ -20,7 +20,13 @@ from .pipeline import USAGE_KEYS, read_done
 from .prompt import SECOND_LOOK_SYSTEM, format_second_look
 from .render import render
 
-STATUSES = ("rule", "text", "unobservable", "not_patient")
+SECOND_LOOK_V2_NOTE = """
+
+Some rules contain "[UNCHECKABLE: ...]" parts: an item of the criterion that is written down but cannot be checked
+in the data (it always evaluates to "unknown"). Treat it as present in the rule: a rule that keeps every item, with
+some marked UNCHECKABLE, can be "same"."""
+
+STATUSES = ("rule", "text", "unobservable", "human", "not_patient")
 V5_START = "2026-11-24T15:33:50"  # first call with the final prompt (conv-v5)
 FOCUS_5 = 24_433
 ALL_8 = 94_249
@@ -87,7 +93,8 @@ REASON_KINDS = [
 ]
 
 
-def conversion_stats(pilot_dir: Path, ledger: Path) -> dict:
+def conversion_stats(pilot_dir: Path, ledger: Path, since: str | None = None, prefix: str = "convert:",
+                     prefix_tokens: int = 19_926) -> dict:
     pilot_dir = Path(pilot_dir)
     conv = read_done(pilot_dir / "converted.jsonl")
     crit = _read_jsonl(pilot_dir / "pilot_criteria.jsonl")
@@ -197,11 +204,12 @@ def conversion_stats(pilot_dir: Path, ledger: Path) -> dict:
                                         and re.search(r"[<>](?!=)", r["text"]))
 
     # cost
-    out["cost"] = cost_summary(P + Cc, ledger, since=V5_START)
+    out["cost"] = cost_summary(P + Cc, ledger, since=since or V5_START, prefix=prefix, prefix_tokens=prefix_tokens)
     return out
 
 
-def cost_summary(rows: list[dict], ledger: Path, since: str | None = None) -> dict:
+def cost_summary(rows: list[dict], ledger: Path, since: str | None = None, prefix: str = "convert:",
+                 prefix_tokens: int = 19_926) -> dict:
     """``since``: only ledger rows at or after this local timestamp count for the per-request numbers
     (earlier rows belong to superseded prompt versions; they still count in the total)."""
     led_all = _read_jsonl(ledger) if Path(ledger).exists() else []
@@ -225,7 +233,8 @@ def cost_summary(rows: list[dict], ledger: Path, since: str | None = None) -> di
         usd = sum(r["usd"] for r in rs)
         # main requests only (excluding repairs) for cache hit behaviour
         purp = [v for k, v in by_purpose.items() if k.endswith("|" + mode) and ":repair" not in k
-                and k.startswith("convert:") and not k.startswith("convert:dev") and "canceled" not in k]
+                and k.startswith(prefix) and not k.startswith(prefix + "dev") and "canceled" not in k
+                and "stability" not in k and "debug" not in k]
         calls = sum(v["calls"] for v in purp)
         reads = sum(v["cache_read_input_tokens"] for v in purp)
         writes = sum(v["cache_creation_input_tokens"] for v in purp)
@@ -237,7 +246,7 @@ def cost_summary(rows: list[dict], ledger: Path, since: str | None = None) -> di
             "prefix_read_share_pct": round(100 * reads / (reads + writes), 1) if reads + writes else None,
         }
     out["per_mode"] = per_mode
-    out["projection"] = project(per_mode)
+    out["projection"] = project(per_mode, prefix_tokens=prefix_tokens)
     return out
 
 
@@ -308,7 +317,7 @@ def execution_sanity(pilot_dir: Path, proc_dir: Path, n_patients: int = 2000, se
         per_rule.append({"text_hash": h, "text": r["text"], "tags": r["tags"], "polarity": r["polarity_seen"],
                          "met": c["met"], "not_met": c["not_met"], "unknown": c["unknown"],
                          "met_pct": round(100 * c["met"] / n, 2), "unknown_pct": round(100 * c["unknown"] / n, 2),
-                         "rule_en": render(r["expr"])})
+                         "rule_en": render(r["expr"]), "partial": bool(r.get("opaque"))})
     nobody = [x for x in per_rule if x["met"] == 0]
     everybody = [x for x in per_rule if x["met"] == len(states)]
     all_unknown = [x for x in per_rule if x["unknown"] == len(states)]
@@ -319,12 +328,25 @@ def execution_sanity(pilot_dir: Path, proc_dir: Path, n_patients: int = 2000, se
         "median_unknown_pct": sorted(x["unknown_pct"] for x in per_rule)[len(per_rule) // 2] if per_rule else None,
         "rules_with_any_unknown": sum(1 for x in per_rule if x["unknown"] > 0),
     }
+    part = [x for x in per_rule if x["partial"]]
+    if part:
+        n = len(states)
+        decided = [100 * (x["met"] + x["not_met"]) / n for x in part]
+        summary["partial_rules"] = {
+            "n": len(part),
+            "decided_share_pct_mean": round(sum(decided) / len(decided), 1),
+            "decided_share_pct_median": round(sorted(decided)[len(decided) // 2], 1),
+            "rules_deciding_for_at_least_one_patient": sum(1 for d in decided if d > 0),
+            "rules_never_deciding": sum(1 for d in decided if d == 0),
+            "met_share_pct_mean": round(sum(100 * x["met"] / n for x in part) / len(part), 2),
+            "not_met_share_pct_mean": round(sum(100 * x["not_met"] / n for x in part) / len(part), 2),
+        }
     return {"summary": summary, "per_rule": sorted(per_rule, key=lambda x: x["met_pct"])}
 
 
 # ---------------------------------------------------------------------------------------------- second look
 def second_look(pilot_dir: Path, n: int, seed: int, guard, client_factory: Callable, model: str,
-                log: Callable = print) -> dict:
+                log: Callable = print, v2: bool = False) -> dict:
     conv = read_done(Path(pilot_dir) / "converted.jsonl")
     rules = sorted((r for r in conv.values() if r["status"] == "rule"), key=lambda r: r["text_hash"])
     rng = random.Random(seed + 1)
@@ -335,7 +357,8 @@ def second_look(pilot_dir: Path, n: int, seed: int, guard, client_factory: Calla
         chunk = pick[i:i + 10]
         items = [{"id": j, "text": r["text"], "rule_en": render(r["expr"])} for j, r in enumerate(chunk, 1)]
         ut = format_second_look(items)
-        params = request_params(model, SECOND_LOOK_SYSTEM, ut, 3000, ttl="5m", thinking="off", effort="low")
+        system = SECOND_LOOK_SYSTEM + (SECOND_LOOK_V2_NOTE if v2 else "")
+        params = request_params(model, system, ut, 3000, ttl="5m", thinking="off", effort="low")
         worst = 3000 * PRICES[model]["out"] / 1e6 + (len(ut) + 3000) / 3 * PRICES[model]["cw5m"] / 1e6
         guard.reserve(worst)
         try:
@@ -343,7 +366,7 @@ def second_look(pilot_dir: Path, n: int, seed: int, guard, client_factory: Calla
         finally:
             guard.release(worst)
         u = usage_dict(msg.usage)
-        guard.record("second_look", model, u, batch=False)
+        guard.record("second_look_v2" if v2 else "second_look", model, u, batch=False)
         obj = parse_json_object(message_text(msg)) or {}
         by_id = {int(x.get("id")): x for x in obj.get("results", []) if isinstance(x, dict) and x.get("id") is not None}
         for j, r in enumerate(chunk, 1):
@@ -402,3 +425,77 @@ def local_status(pilot_dir: Path, url: str, model: str, log: Callable = print, l
                         "local_counts": Counter(o["local"] for o in out),
                         "confusion": {f"{a}->{b}": c for (a, b), c in sorted(cm.items())}},
             "items": out}
+
+
+# ---------------------------------------------------------------------------------------------- v2 extras
+def v2_extras(v2_dir: Path, v1_dir: Path) -> dict:
+    """v1 -> v2 transitions, partial rules, text dependency breadth, stability subset."""
+    v2 = read_done(Path(v2_dir) / "converted.jsonl")
+    v1 = read_done(Path(v1_dir) / "converted.jsonl")
+    pilot_h = {r["text_hash"] for r in _read_jsonl(Path(v2_dir) / "pilot_criteria.jsonl")}
+    canc_h = {r["text_hash"] for r in _read_jsonl(Path(v2_dir) / "cancer_sample.jsonl")}
+    out: dict = {}
+    for label, hs in (("pilot", pilot_h), ("cancer", canc_h)):
+        tr = Counter((v1[h]["status"], v2[h]["status"]) for h in hs if h in v1 and h in v2)
+        out[f"transition_{label}"] = {f"{a}->{b}": n for (a, b), n in sorted(tr.items())}
+    rules = [r for r in v2.values() if r["status"] == "rule"]
+    partial = [r for r in rules if r.get("opaque")]
+    why = Counter(o["why"] for r in partial for o in r["opaque"])
+    out["partial_rules"] = {
+        "rules": len(rules), "partial": len(partial),
+        "partial_pct_of_rules": round(100 * len(partial) / len(rules), 1) if rules else None,
+        "pilot_rules": sum(1 for r in rules if r["text_hash"] in pilot_h),
+        "pilot_partial": sum(1 for r in partial if r["text_hash"] in pilot_h),
+        "opaque_parts_by_why": dict(why),
+        "top_opaque_concepts": Counter(_norm_concept(o["concept"]) for r in partial for o in r["opaque"]).most_common(20),
+    }
+    texts = [r for r in v2.values() if r["status"] == "text"]
+    nkeys = sorted(len(r["text_depends_on"] or []) for r in texts)
+    star = [r for r in texts if "*" in (r["text_depends_on"] or [])]
+    fam = [r for r in texts if any(k.endswith(":*") for k in (r["text_depends_on"] or []))]
+    demo_only = [r for r in texts if all(k.startswith("demo:") for k in (r["text_depends_on"] or []))]
+    buckets = Counter()
+    for k in nkeys:
+        buckets["1" if k == 1 else "2-5" if k <= 5 else "6-20" if k <= 20 else "21-100" if k <= 100 else ">100"] += 1
+    warn = Counter(w.split("]")[0] + "]" for r in v2.values() for w in (r.get("warnings") or []))
+    out["text_dependencies"] = {
+        "text_criteria": len(texts),
+        "keys_min": nkeys[0] if nkeys else None, "keys_median": nkeys[len(nkeys) // 2] if nkeys else None,
+        "keys_p90": nkeys[int(len(nkeys) * 0.9)] if nkeys else None, "keys_max": nkeys[-1] if nkeys else None,
+        "buckets": dict(buckets), "with_star": len(star), "with_family_pattern": len(fam),
+        "demo_only": len(demo_only), "warnings": dict(warn),
+        "star_cases": [{"text": r["text"][:200], "deps": r["text_depends_on"], "fallback": r["fallback"]} for r in star],
+        "family_cases": [{"text": r["text"][:200], "families": [k for k in r["text_depends_on"] if k.endswith(":*")]}
+                         for r in fam],
+        "v1_text_star": sum(1 for r in v1.values() if r["status"] == "text" and "*" in (r["text_depends_on"] or [])),
+        "v1_text_family": sum(1 for r in v1.values() if r["status"] == "text"
+                              and any(k.endswith(":*") for k in (r["text_depends_on"] or []))),
+        "v1_text": sum(1 for r in v1.values() if r["status"] == "text"),
+    }
+    stab = Path(v2_dir) / "stability_rerun.jsonl"
+    if stab.exists():
+        s2 = read_done(stab)
+        pairs = [(v2[h], s2[h]) for h in s2 if h in v2]
+        same_status = sum(a["status"] == b["status"] for a, b in pairs)
+        rr = [(a, b) for a, b in pairs if a["status"] == b["status"] == "rule"]
+        same_expr = sum(json.dumps(a["expr"], sort_keys=True) == json.dumps(b["expr"], sort_keys=True) for a, b in rr)
+        same_codes = sum(sorted(_codes(a["expr"])) == sorted(_codes(b["expr"])) for a, b in rr)
+        tt = [(a, b) for a, b in pairs if a["status"] == b["status"] == "text"]
+        jac = [len(set(a["text_depends_on"]) & set(b["text_depends_on"])) /
+               max(1, len(set(a["text_depends_on"]) | set(b["text_depends_on"]))) for a, b in tt]
+        out["stability"] = {
+            "n": len(pairs), "same_status": same_status,
+            "same_status_pct": round(100 * same_status / len(pairs), 1) if pairs else None,
+            "status_changes": {f"{a}->{b}": n for (a, b), n in
+                               Counter((a["status"], b["status"]) for a, b in pairs if a["status"] != b["status"]).items()},
+            "both_rule": len(rr), "identical_expr": same_expr, "same_code_set": same_codes,
+            "both_text": len(tt), "deps_jaccard_mean": round(sum(jac) / len(jac), 3) if jac else None,
+        }
+    return out
+
+
+def _codes(e) -> list[str]:
+    out = []
+    for n in _iter_nodes(e or {}):
+        out.extend(n.get("codes") or [])
+    return out
