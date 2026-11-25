@@ -31,7 +31,10 @@ class FakeAPI:
         self.ends_after = ends_after
         self.sonnet_verdict = sonnet_verdict
         self.fail_ids = set(fail_ids)
-        self.messages = NS(batches=NS(create=self.create, retrieve=self.retrieve, results=self.results))
+        self.listed = 0
+        self.list_fails = False
+        self.messages = NS(batches=NS(create=self.create, retrieve=self.retrieve, results=self.results,
+                                      list=self.list))
 
     def create(self, requests):
         bid = f"msgbatch_fake{len(self.created):03d}"
@@ -40,9 +43,26 @@ class FakeAPI:
         self.retrieves[bid] = 0
         return NS(id=bid)
 
+    def _status(self, bid):
+        return "ended" if self.retrieves[bid] >= self.ends_after else "in_progress"
+
     def retrieve(self, bid):
         self.retrieves[bid] += 1
-        return NS(processing_status="ended" if self.retrieves[bid] >= self.ends_after else "in_progress")
+        return NS(processing_status=self._status(bid))
+
+    def list(self, limit=20):
+        """Newest first, like the API: id, processing_status, created_at, request_counts."""
+        from datetime import datetime, timezone
+        if self.list_fails:
+            raise ConnectionError("listing unavailable")
+        self.listed += 1
+        out = []
+        for bid, n, _ in reversed(self.created):
+            st = self._status(bid)
+            out.append(NS(id=bid, processing_status=st, created_at=datetime.now(timezone.utc),
+                          request_counts=NS(processing=n if st != "ended" else 0, succeeded=n if st == "ended" else 0,
+                                            errored=0, canceled=0, expired=0)))
+        return iter(out)
 
     def results(self, bid):
         out = []
@@ -99,7 +119,7 @@ def test_no_call_paths_and_second_call_costs_nothing(tmp_path):
             req(5, "inclusion", "met"), {**req(6), "criterion_text": ""}]
     ans = {a["criterion_id"]: a for a in j(reqs)}
     assert ans["NCT1:exc:3"]["tier"] == "rule" and ans["NCT1:exc:3"]["verdict"] == "not_met"
-    assert ans["NCT1:exc:4"]["tier"] == "rule" and ans["NCT1:exc:4"]["verdict"] == "unknown"
+    assert "NCT1:exc:4" not in ans and j.stats["no_view"] == 1             # no fact view: stays pending
     assert "NCT1:exc:6" not in ans                                         # no text: stays pending
     assert {ans[k]["tier"] for k in ("NCT1:exc:1", "NCT1:inc:2", "NCT1:inc:5")} == {"cloud"}
     assert ans["NCT1:inc:2"]["verdict"] == "not_met" and ans["NCT1:inc:5"]["model"] == "claude-haiku-5-5"

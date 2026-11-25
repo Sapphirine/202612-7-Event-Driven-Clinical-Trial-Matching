@@ -100,6 +100,7 @@ class AdapterConfig:
     batch_max_wait_s: float = 3600.0
     batch_dir: str = str(ROOT / "data" / "processed" / "judge" / "batches")
     escalate_max_usd: float | None = None
+    run: str = ""                 # namespace for drain chunk ids (CTM_JUDGE_RUN); required with chunk_id
     explicit: tuple = ()          # option names set explicitly (env / file)
 
     @classmethod
@@ -271,19 +272,29 @@ def batch_config(cfg: AdapterConfig) -> "BatchJudgeConfig":
 
 
 _BATCH = None
+_BATCH_RUN = ""
 
 
-def judge_batch(requests: list[dict]) -> list[dict]:
-    """The bridge's batch entry point (``--judge-batch ctm.judge.bridge_adapter:judge_batch``).
+def judge_batch(requests: list[dict], chunk_id: int | None = None) -> list[dict]:
+    """The bridge / drain batch entry point (``--judge-batch ctm.judge.bridge_adapter:judge_batch``).
 
-    Off unless CTM_JUDGE_CLOUD=1 and CTM_JUDGE_MAX_USD are set; see :mod:`ctm.judge.batch_judge`."""
-    global _BATCH
+    Off unless CTM_JUDGE_CLOUD=1 and CTM_JUDGE_MAX_USD are set; see :mod:`ctm.judge.batch_judge`.
+    ``chunk_id`` (the drain's chunk, an integer unique within one drain schema) is recorded with the batches
+    under the namespace CTM_JUDGE_RUN, which is then required (e.g. the drain schema name), so chunks of two
+    runs never share a key. A repeat call for a chunk picks up the batch it already started; nothing is paid
+    twice (resume works by question identity, with or without a chunk id)."""
+    global _BATCH, _BATCH_RUN
     from .batch_judge import BatchJudge
 
     with _LOCK:
         if _BATCH is None:
-            _BATCH = BatchJudge(batch_config(AdapterConfig.from_env()))
-    return _BATCH(requests)
+            cfg = AdapterConfig.from_env()
+            _BATCH = BatchJudge(batch_config(cfg))
+            _BATCH_RUN = cfg.run
+    if chunk_id is not None and not _BATCH_RUN:
+        raise ConfigError("judge_batch was called with chunk_id but CTM_JUDGE_RUN is not set; set it to a name "
+                          "unique to this drain (e.g. the drain schema) so chunk ids of different runs never collide")
+    return _BATCH(requests, chunk_id=chunk_id, run=_BATCH_RUN or None)
 
 
 _DEFAULT: BridgeJudge | None = None

@@ -40,6 +40,7 @@ import math
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -101,6 +102,10 @@ def qkey(req: JudgeRequest) -> str:
     return hashlib.sha1(f"{text_hash(req.criterion_text)}|{req.facts_hash}|{req.criterion_kind}".encode()).hexdigest()[:24]
 
 
+class BatchResumeError(RuntimeError):
+    """A submit may already have happened and cannot be confirmed or ruled out: refuse to pay twice."""
+
+
 @dataclass
 class BatchJudgeConfig:
     max_usd: float                                  # limit on the judge ledger TOTAL
@@ -120,6 +125,9 @@ class BatchJudgeConfig:
     max_attempts: int = 2                           # sends per question after errored / unparseable results
     purpose: str = "judge:bridge"
     prompt_version: str = PROMPT_VERSION
+    list_scan: int = 500                            # batches looked at when resolving an intent without a batch id
+    list_window_s: float = 6 * 3600                 # ... created within this long after the intent (if known)
+    abandon_after_s: float = 120.0                  # an intent younger than this is never declared "not created"
 
     def client_for(self, guard: SpendGuard, model: str | None = None) -> CloudClient:
         if model == SONNET:
@@ -136,10 +144,13 @@ class BatchJudge:
     log: Callable[[str], None] = print
     sleep: Callable[[float], None] = time.sleep
     after_collect: Callable[[str], None] | None = None   # test hook: called after a batch is collected
+    before_create: Callable[[str], None] | None = None   # test hook: after the intent file, before the create call
+    after_create: Callable[[str], None] | None = None    # test hook: after the create call, before the batch file
     stats: dict = field(default_factory=lambda: {"calls": 0, "requests": 0, "answered": 0, "by_tier": {},
                                                  "not_sent_budget": 0, "failed_results": 0, "repaired": 0,
                                                  "unparseable": 0, "batches_submitted": 0, "batches_resumed": 0,
-                                                 "escalated": 0, "escalation_skipped": 0, "gave_up": 0})
+                                                 "escalated": 0, "escalation_skipped": 0, "gave_up": 0,
+                                                 "no_view": 0, "intents_adopted": 0, "intents_abandoned": 0})
 
     def __post_init__(self):
         self.guard = SpendGuard(Path(self.cfg.ledger), self.cfg.max_usd)
@@ -180,6 +191,8 @@ class BatchJudge:
     def _states(self, kind: str, config_id: str) -> list[dict]:
         out = []
         for p in sorted(Path(self.cfg.batch_dir).glob("*.json")):
+            if p.name.startswith(("intent-", "abandoned-intent-")):
+                continue
             try:
                 st = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
@@ -189,7 +202,11 @@ class BatchJudge:
         return out
 
     # ------------------------------------------------------------------ the call
-    def __call__(self, requests: list[dict]) -> list[dict]:
+    def __call__(self, requests: list[dict], chunk_id: int | None = None, run: str | None = None) -> list[dict]:
+        """``chunk_id`` / ``run``: the caller's chunk, recorded in the batch files. Resume itself works by question
+        identity (criterion text + facts_hash + kind) in every case, with or without a chunk id."""
+        self._chunk = (run, chunk_id) if chunk_id is not None else None
+        self._resolve_intents()
         self.stats["calls"] += 1
         self.stats["requests"] += len(requests)
         out: list[dict] = []
@@ -199,7 +216,7 @@ class BatchJudge:
             if not req.criterion_text.strip():
                 continue
             if d.get("facts") is None:
-                out.append(self._answer(req, "unknown", 0.0, "rule", "none", "no fact view stored with the task"))
+                self.stats["no_view"] += 1      # no fact view: not answered (stays pending), never sent
                 continue
             if self.cfg.shortcut and "note" not in req.facts and is_uninformative(req.facts):
                 v = "not_met" if req.criterion_kind == "exclusion" else "unknown"
@@ -280,9 +297,16 @@ class BatchJudge:
                     k = st["requests"][cid]["qkey"]
                     if k in qs:
                         got.setdefault(k, a)
-        new = [k for k in qs if k not in got and not any(k == st["requests"][c]["qkey"]
-                                                          for st in open_states if st["status"] != "collected"
-                                                          for c in st["requests"])]
+                for cid in st["failed"]:                   # these sends count toward max_attempts too
+                    k = st["requests"][cid]["qkey"]
+                    if k in qs and k not in got:
+                        attempts[k] = attempts.get(k, 0) + 1
+        in_flight = {info["qkey"] for st in open_states if st["status"] != "collected"
+                     for info in st["requests"].values()}
+        waiting = [k for k in qs if k not in got and k in in_flight]
+        if waiting:
+            self.log(f"[judge_batch] {len(waiting)} {kind} questions are in a batch that has not ended; not sent again")
+        new = [k for k in qs if k not in got and k not in in_flight]
         gave_up = [k for k in new if attempts.get(k, 0) >= self.cfg.max_attempts]
         if gave_up:
             self.stats["gave_up"] += len(gave_up)
@@ -333,22 +357,122 @@ class BatchJudge:
                  f"max_tokens worst case ${worst:.4f}; room ${room:.4f}")
         return n
 
+    def _intent_path(self, intent_id: str) -> Path:
+        return Path(self.cfg.batch_dir) / f"intent-{intent_id}.json"
+
     def _submit(self, kind: str, cl: CloudClient, qs: dict[str, JudgeRequest]) -> dict:
+        intent_id = uuid.uuid4().hex[:16]
+        prefix = f"i{intent_id}-"                 # every custom_id of this batch starts with it (found by listing)
         items, reqmap = [], {}
         for i, (k, req) in enumerate(qs.items()):
-            cid = f"q{i:06d}"
+            cid = f"{prefix}{i:06d}"
             items.append({"custom_id": cid, "params": cl.params(req)})
             reqmap[cid] = {"qkey": k, "criterion_id": req.criterion_id, "facts_hash": req.facts_hash,
                            "criterion_kind": req.criterion_kind, "text_hash": text_hash(req.criterion_text),
                            "request_id": req.request_id}
-        b = self.api.messages.batches.create(requests=items)
-        st = {"batch_id": b.id, "kind": kind, "config_id": cl.config_id, "service_key": self.service_key,
-              "model": cl.model, "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "status": "submitted",
+        run, chunk_id = self._chunk if self._chunk else (None, None)
+        st = {"batch_id": None, "intent_id": intent_id, "cid_prefix": prefix, "kind": kind, "config_id": cl.config_id,
+              "service_key": self.service_key, "model": cl.model, "run": run, "chunk_id": chunk_id,
+              "chunk_key": f"{run}:{chunk_id}" if chunk_id is not None else None,
+              "request_hash": hashlib.sha1("|".join(sorted(qs)).encode()).hexdigest(),
+              "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "created_epoch": time.time(), "status": "intent",
               "requests": reqmap, "answers": {}, "failed": {}}
-        self._save(st)   # before any polling
+        ip = self._intent_path(intent_id)
+        tmp = ip.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, ip)                       # 1. the intent, BEFORE the create call
+        if self.before_create is not None:
+            self.before_create(intent_id)
+        b = self.api.messages.batches.create(requests=items)
+        if self.after_create is not None:
+            self.after_create(b.id)
+        st["batch_id"], st["status"] = b.id, "submitted"
+        self._save(st)                            # 2. the batch file, before any polling
+        ip.unlink(missing_ok=True)                # 3. the intent is now covered by the batch file
         self.stats["batches_submitted"] += 1
         self.log(f"[judge_batch] submitted {kind} batch {b.id}: {len(items)} requests ({cl.config_id})")
         return st
+
+    def _resolve_intents(self) -> None:
+        """Intents without a batch file: the process died around the create call. Find the batch through the
+        batch listing (custom_id prefix of the intent) or decide safely that it was never created."""
+        intents = sorted(Path(self.cfg.batch_dir).glob("intent-*.json"))
+        if not intents:
+            return
+        known = set()
+        for p in Path(self.cfg.batch_dir).glob("*.json"):
+            if p.name.startswith(("intent-", "abandoned-intent-")):
+                continue
+            try:
+                st = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            known.add(st.get("batch_id"))
+            if st.get("intent_id"):
+                known.add("intent:" + st["intent_id"])
+        for ip in intents:
+            it = json.loads(ip.read_text(encoding="utf-8"))
+            if "intent:" + it["intent_id"] in known:     # died after writing the batch file, before removing this
+                ip.unlink(missing_ok=True)
+                continue
+            found, unsure = self._find_batch(it, known)
+            if found:
+                it["batch_id"], it["status"] = found, "submitted"
+                it["adopted_from_listing"] = True
+                self._save(it)
+                ip.unlink(missing_ok=True)
+                known.add(found)
+                self.stats["intents_adopted"] += 1
+                self.log(f"[judge_batch] intent {it['intent_id']}: found its batch {found} in the batch listing")
+            elif unsure:
+                raise BatchResumeError(
+                    f"intent {ip} (run={it.get('run')}, chunk={it.get('chunk_id')}, {len(it['requests'])} requests) "
+                    f"has no batch id, and batch(es) {', '.join(unsure)} could be it (still running with the same "
+                    f"number of requests, or not all batches could be checked). Nothing was submitted. Run again after "
+                    f"those batches ended (their custom_ids then show whether one belongs to this intent: prefix "
+                    f"{it['cid_prefix']}); if you are sure none of them does, delete the intent file to allow a new submit.")
+            elif time.time() - float(it.get("created_epoch") or 0) < self.cfg.abandon_after_s:
+                raise BatchResumeError(
+                    f"intent {ip} is only {time.time() - float(it.get('created_epoch') or 0):.0f} s old and no batch "
+                    f"with its custom_ids is listed yet (the listing may lag a fresh create). Nothing was submitted; "
+                    f"run again in {self.cfg.abandon_after_s:.0f} s.")
+            else:
+                ip.rename(ip.with_name(ip.name.replace("intent-", "abandoned-intent-", 1)))
+                self.stats["intents_abandoned"] += 1
+                self.log(f"[judge_batch] intent {it['intent_id']}: no batch with its custom_ids exists; "
+                         f"its {len(it['requests'])} questions may be submitted again")
+
+    def _find_batch(self, it: dict, known: set) -> tuple[str | None, list[str]]:
+        """(batch id, []) when an ended batch carries the intent's custom_id prefix; (None, [batch ids that might
+        be it]) when that cannot be ruled out yet; (None, []) when no listed batch can be it."""
+        n = len(it["requests"])
+        t_int = it.get("created_epoch")
+        unsure: list[str] = []
+        try:
+            for i, b in enumerate(self.api.messages.batches.list(limit=100)):
+                if i >= self.cfg.list_scan:
+                    unsure.append(f"(more than {self.cfg.list_scan} batches listed; the rest not checked)")
+                    break
+                if b.id in known:
+                    continue
+                ca = getattr(b, "created_at", None)
+                ts = ca.timestamp() if hasattr(ca, "timestamp") else None
+                if ts is not None and t_int is not None and not (t_int - 300 <= ts <= t_int + self.cfg.list_window_s):
+                    continue
+                if b.processing_status == "ended":
+                    first = next(iter(self.api.messages.batches.results(b.id)), None)
+                    if first is not None and str(first.custom_id).startswith(it["cid_prefix"]):
+                        return b.id, []
+                    continue
+                rc = getattr(b, "request_counts", None)
+                total = None if rc is None else sum(int(getattr(rc, f, 0) or 0) for f in
+                                                    ("processing", "succeeded", "errored", "canceled", "expired"))
+                if total is None or total == n:
+                    unsure.append(b.id)
+        except Exception as e:  # noqa: BLE001 - listing failed: cannot decide, so do not resubmit
+            raise BatchResumeError(f"could not list batches to resolve intent {it['intent_id']} "
+                                   f"({type(e).__name__}); nothing submitted, run again later") from e
+        return None, unsure
 
     def _ledger_ids(self, bid: str) -> set[str]:
         out = set()
@@ -410,5 +534,5 @@ class BatchJudge:
         return True
 
 
-__all__ = ["BatchJudge", "BatchJudgeConfig", "MEASURED_USD", "parse_answer_repaired", "qkey", "request_from_dict",
+__all__ = ["BatchJudge", "BatchJudgeConfig", "BatchResumeError", "MEASURED_USD", "parse_answer_repaired", "qkey", "request_from_dict",
            "rule_out"]
