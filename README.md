@@ -23,7 +23,8 @@ Work in progress. As of 2026-11-24:
   - Converter v2, piloted on 100 trials: 34% of criteria become executable rules.
   - Local replay over ten simulated years with an ablation and a counted-and-executed comparison against three baselines.
   - Streaming pipeline (Kafka, Spark Structured Streaming, PostgreSQL). Its output equals the offline replay for all 22,901 patients, at about 29,600 events/s on 16 cores.
-- **Not done yet**: the LLM judging service (text criteria are still "unknown"), the full conversion of the focus diseases, and the web UI.
+  - Web layer: a read-only FastAPI service on 127.0.0.1:8893 with a dashboard, a patient page and a query page. The model answers shown come from a stub, and the dashboard's auto-refresh has not yet been watched during a live replay.
+- **Not done yet**: the LLM judging service (text criteria are still "unknown"), the full conversion of the focus diseases (scope A: five non-cancer diseases plus a cancer sample), and the trial-update stream.
 
 ## Setup
 
@@ -72,7 +73,9 @@ src/ctm/
   replay/     local replay and baseline counting
   stream/     Kafka replayer, Spark streaming job
   store/      PostgreSQL schema and sink
-jobs/       numbered Spark / batch jobs (01 ingest ... 08 stream match)
+  api/        read-only FastAPI service for the web pages
+web/        dashboard, patient and query pages (plain HTML/CSS/JS)
+jobs/       numbered Spark / batch jobs (01 ingest ... 12 serve)
 scripts/    data download, Synthea generation, smoke tests, streaming experiments
 tests/      unit tests, one folder per package
 docker/     Spark image
