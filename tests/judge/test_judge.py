@@ -48,6 +48,19 @@ def test_view_changes_exactly_when_engine_hash_changes(f, patterns):
         h0, v0 = h1, v1
 
 
+def test_service_uses_the_core_fact_view_and_hash(f):
+    """Guard: the service's view / hash are the engine's own functions, not a copy."""
+    import ctm.judge.facts as jf
+    import ctm.match.facts as core
+    for name in ("FactHasher", "facts_hash", "select_keys", "fact_view", "criterion_facts"):
+        assert getattr(jf, name) is getattr(core, name), name
+    st = _state(f)
+    crit = SimpleNamespace(depends_on=("lab:*", "cond:SNOMED:44054006"))
+    view, h = jf.criterion_facts(crit, st, T)
+    assert h == core.FactHasher()(st, tuple(crit.depends_on)) == facts_hash(st, crit.depends_on)
+    assert view == fact_view(st, crit.depends_on, T)
+
+
 def test_select_keys_and_view_content(f):
     st = _state(f)
     assert select_keys(st, ("cond:*", "demo:age")) == ["cond:SNOMED:44054006"]

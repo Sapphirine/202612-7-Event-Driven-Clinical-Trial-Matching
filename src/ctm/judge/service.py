@@ -12,6 +12,13 @@
   split (docs/results/06_judging.md).
 * Ledgers: every answer gets latency and cost; cloud calls go through the
   :class:`~ctm.convert.llm.SpendGuard`.
+* Cloud limits (used by :mod:`ctm.judge.bridge_adapter`): ``cloud_quota(n)``
+  returns how many of ``n`` escalations may go to the cloud now (e.g. an hourly
+  cap). An escalation that is not sent - over the quota, refused by the spend
+  guard, or a failed cloud call - keeps the local answer when there is a usable
+  one (``extra["cloud_skipped"]`` says why) and that answer is NOT cached, so the
+  same question is re-checked later. ``on_cloud_skip="unknown"`` answers
+  ``unknown`` instead of keeping the local answer.
 """
 from __future__ import annotations
 
@@ -21,7 +28,10 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable
+
+from ctm.convert.llm import BudgetExceeded
 
 from .clients import CloudClient, LocalClient, ModelReply
 from .contract import JudgeAnswer, JudgeRequest
@@ -121,6 +131,42 @@ class JudgeService:
     cloud_mode: str = "ordinary"        # or "batch"
     log: Callable[[str], None] = print
     prompt_version: str = PROMPT_VERSION   # must match the clients' prompt version (cache key)
+    cloud_quota: Callable[[int], int] | None = None   # how many escalations may go to the cloud now
+    on_cloud_skip: str = "local"           # "local": keep the local answer; "unknown": answer unknown
+
+    def _ask_cloud(self, ereqs: list[JudgeRequest]) -> list[ModelReply]:
+        """Cloud replies in order; a refused (spend guard) or failed call becomes an unusable reply."""
+        if self.cloud_mode == "batch":
+            try:
+                return self.cloud.ask_batch(ereqs, log=self.log)
+            except BudgetExceeded as e:
+                return [ModelReply(None, 0.0, "", 0.0, error=f"spend guard: {e}"[:300]) for _ in ereqs]
+        ask = getattr(self.cloud, "ask", None)
+        if ask is None:
+            return self.cloud.ask_many(ereqs, concurrency=self.cloud_concurrency)
+
+        def one(r):
+            try:
+                return ask(r)
+            except BudgetExceeded as e:
+                return ModelReply(None, 0.0, "", 0.0, error=f"spend guard: {e}"[:300])
+            except Exception as e:  # noqa: BLE001 - one failed call must not lose the others
+                return ModelReply(None, 0.0, "", 0.0, error=f"{type(e).__name__}: {e}"[:300])
+        if self.cloud_concurrency <= 1:
+            return [one(r) for r in ereqs]
+        with ThreadPoolExecutor(max_workers=self.cloud_concurrency) as ex:
+            return list(ex.map(one, ereqs))
+
+    def _skipped(self, req: JudgeRequest, rep: ModelReply | None, extra: dict, why: str) -> JudgeAnswer:
+        """An escalation that got no cloud answer: keep the local answer (or unknown); never cached."""
+        extra = {**extra, "cloud_skipped": why}
+        if rep is not None and rep.verdict is not None and self.on_cloud_skip == "local":
+            return self._answer(req, rep, "local", extra)
+        return JudgeAnswer.for_request(req, verdict="unknown", confidence=0.0, tier="local" if rep else "rule",
+                                       model=rep.model if rep else "none", evidence=f"not judged: {why}",
+                                       prompt_version=self.prompt_version,
+                                       latency_ms=round(rep.latency_ms, 1) if rep else 0.0, cost_usd=0.0,
+                                       extra=extra)
 
     def _answer(self, req: JudgeRequest, rep: ModelReply, tier: str, extra: dict) -> JudgeAnswer:
         return JudgeAnswer.for_request(
@@ -162,6 +208,7 @@ class JudgeService:
             seen[k] = i
             todo.append(i)
         escalate: list[tuple[int, dict]] = []
+        local_rep: dict[int, ModelReply] = {}
         if self.local is not None and self.policy.signal != "always":
             reps = self.local.ask_many([reqs[i] for i in todo], concurrency=self.local_concurrency)
             for i, rep in zip(todo, reps):
@@ -169,22 +216,27 @@ class JudgeService:
                 if ok or self.cloud is None:
                     out[i] = self._answer(reqs[i], rep, "local", {"why": why})
                 else:
+                    local_rep[i] = rep
                     escalate.append((i, {"why": why, "local_verdict": rep.verdict,
                                          "local_latency_ms": round(rep.latency_ms, 1)}))
         else:
             escalate = [(i, {"why": "no local tier"}) for i in todo]
         if escalate and self.cloud is not None:
-            ereqs = [reqs[i] for i, _ in escalate]
-            if self.cloud_mode == "batch":
-                reps = self.cloud.ask_batch(ereqs, log=self.log)
-            else:
-                reps = self.cloud.ask_many(ereqs, concurrency=self.cloud_concurrency)
+            n_ok = len(escalate) if self.cloud_quota is None else max(0, min(len(escalate),
+                                                                            self.cloud_quota(len(escalate))))
+            for i, extra in escalate[n_ok:]:
+                out[i] = self._skipped(reqs[i], local_rep.get(i), extra, "cloud cap reached")
+            escalate = escalate[:n_ok]
+            reps = self._ask_cloud([reqs[i] for i, _ in escalate]) if escalate else []
             for (i, extra), rep in zip(escalate, reps):
+                if rep.verdict is None and rep.error and (i in local_rep or rep.error.startswith("spend guard")):
+                    out[i] = self._skipped(reqs[i], local_rep.get(i), extra, rep.error)
+                    continue
                 a = self._answer(reqs[i], rep, "cloud", extra)
                 a.latency_ms = round(a.latency_ms + extra.get("local_latency_ms", 0.0), 1)
                 out[i] = a
         for i in todo:
-            if i in out and self.cache is not None:
+            if i in out and self.cache is not None and "cloud_skipped" not in out[i].extra:
                 self.cache.put(reqs[i], out[i])
         for i, j in dup.items():
             src = out[j]
