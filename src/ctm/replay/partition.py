@@ -154,14 +154,25 @@ def crit_category(crit) -> str:
 
 
 def pattern_class(crit) -> str:
-    """For text criteria: ``star`` (``*``), ``family`` (``cond:*`` ...) or ``exact`` keys."""
+    """For text criteria: ``star`` (``*``), ``family`` (``cond:*`` ...), ``exact_over100`` (more than 100
+    exact keys) or ``exact`` keys."""
     if crit.status != "text":
         return "-"
     if "*" in crit.depends_on:
         return "star"
     if any(k.endswith("*") for k in crit.depends_on):
         return "family"
-    return "exact"
+    return "exact_over100" if len(crit.depends_on) > 100 else "exact"
+
+
+def failure_kind(crit) -> str:
+    """Why a failing criterion rules a pair out: ``demographic`` (a rule on age / sex / race / ethnicity
+    only), ``time`` (a rule whose value can change with time alone) or ``clinical`` (any other rule)."""
+    if crit.status == "rule" and crit.depends_on and all(k.startswith("demo:") for k in crit.depends_on):
+        return "demographic"
+    if crit.status == "rule" and crit.time_sensitive:
+        return "time"
+    return "clinical"
 
 
 def item_kind(crit) -> str:
@@ -270,6 +281,7 @@ class Partition:
         self.timing: dict[str, float] = {}
         self.history_events = 0
         self.history_after_death = 0
+        self.judged: set[tuple[str, str]] = set()  # (patient, text criterion) asked at least once (per burst)
         if cfg.judge == "schedule":
             self._load_schedule()
 
@@ -342,7 +354,7 @@ class Partition:
                         acc[(m, coh, "ours", ("init" if self.phase == "initial" else "admit") + "_judge_calls")] += 1
                 else:
                     if s == "text":
-                        self._cause(coh, cid, "initial_load" if self.phase == "initial" else "admission")
+                        self._cause(coh, cid, "initial_load" if self.phase == "initial" else "admission", pid)
                 return
             acc[(m, coh, S_ours, "evals_" + s)] += 1
             self.cid_acc[(coh, cid, S_ours, "evals")] += 1
@@ -352,13 +364,13 @@ class Partition:
                 acc[(m, coh, S_ours, "timer_evals")] += 1
             if s == "text" and view == "b":
                 if trig == "timer":
-                    self._cause(coh, cid, "released_by_timer")
+                    self._cause(coh, cid, "released_by_timer", pid)
                 else:
                     key = self._attr(cid)
                     if key is None:
-                        self._cause(coh, cid, "released_by_rule_change")
+                        self._cause(coh, cid, "released_by_rule_change", pid)
                     else:
-                        self._cause(coh, cid, "touched_by_event")
+                        self._cause(coh, cid, "touched_by_event", pid)
                         self.cause_key[key] += 1
             if old is not None and old.status != new.status:
                 acc[(m, coh, S_ours, "changed")] += 1
@@ -368,10 +380,14 @@ class Partition:
                         d[cid] = (t, old.status)
                 if view == "b":
                     self._step[(pid, self.cnct[cid], t)].append(cid)
+                    self.cid_acc[(coh, cid, "ours_burst", "changed")] += 1
         return hook
 
-    def _cause(self, coh: str, cid: str, cause: str) -> None:
+    def _cause(self, coh: str, cid: str, cause: str, pid: str) -> None:
+        """Every judge call of the per-burst engine (initial load, admission, event, release) comes here."""
         self.cause[(coh, cause, self.cpat[cid])] += 1
+        self.cid_acc[(coh, cid, "ours_burst", "llm")] += 1
+        self.judged.add((pid, cid))
 
     def _attr(self, cid: str) -> str | None:
         """Which dependency key of the current burst touched this criterion (None: none did)."""
@@ -956,6 +972,7 @@ class Partition:
                         final[(coh, "candidate_only_human_or_data", "pairs")] += 1
                     if n == 1:
                         final[(coh, "one_item_kind", next(iter(kinds)))] += 1
+        extra = self._extra()
         tracked_patients = Counter(self.coh[p] for p, t in self.eng_b.tracked.items() if t)
         ever_tracked = Counter(self.coh[p] for p in first_admit)
         patients = Counter(self.coh.values())
@@ -977,7 +994,7 @@ class Partition:
             "part_id": self.part_id,
             "acc": self.acc, "cid_acc": self.cid_acc, "dly": self.dly, "dly_max": self.dly_max,
             "kstats": self.kstats, "kind_stats": self.kind_stats, "sdelta": self.sdelta,
-            "cause": self.cause, "cause_key": self.cause_key, "cflow": self.cflow,
+            "cause": self.cause, "cause_key": self.cause_key, "cflow": self.cflow, "extra": extra,
             "expo": expo, "years": years, "final": final, "consistency": self.consistency,
             "patients": patients, "tracked_patients": tracked_patients, "ever_tracked_patients": ever_tracked,
             "history_events": self.history_events, "history_after_death": self.history_after_death,
@@ -986,6 +1003,88 @@ class Partition:
             "timing": self.timing, "status_changes_path": str(path) if path else None,
             "status_changes_rows": len(self.rows),
         }
+
+    def _extra(self) -> Counter:
+        """Per-trial and per-disease detail for large rule sets (keys are tuples, values counts).
+
+        * ``("pairs_ever", coh, nct)``, ``("final", coh, nct, status)``, ``("items", coh, nct, 0..3)``,
+          ``("item_kind", coh, nct, kind)``: tracked pairs and the end-of-window split per trial;
+        * ``("latest", coh, nct, scope)``: distinct (patient, text criterion) ever asked (= the requests left
+          if only the latest one per (patient, criterion) is answered); scope ``all``, ``tracked_end`` (the
+          pair is still tracked at the end) or ``le2_end`` (the pair is a candidate with at most 2 items left
+          at the end);
+        * ``("ruled_out", coh, nct, signature)``: ruled-out pairs by the kinds of failing criteria
+          (``demographic`` / ``time`` / ``clinical`` joined with ``+``);
+        * ``("dyears", coh, disease, "patient_years"|"pair_years")`` (floats), ``("dpatients", coh, disease)``;
+        * ``("blob", ...)``: JSON size of the per-patient engine blob (a fixed 10% of patients).
+        """
+        import json as _json
+
+        ex: Counter = Counter()
+        eng = self.eng_b
+        le2: set[tuple[str, str]] = set()
+        for pid, d in eng.trial_statuses.items():
+            coh = self.coh[pid]
+            res = eng.results[pid]
+            stale = eng.stale_text(pid) if self.cfg.lazy_text else set()
+            for nct, ts in d.items():
+                ex[("final", coh, nct, ts.status)] += 1
+                if ts.status in CANDIDATE:
+                    n = 0
+                    for cid in self.trial_cids[nct]:
+                        crit = self.crit[cid]
+                        st_ = "unknown" if cid in stale else res[cid].status
+                        if criterion_outcome(crit, st_) == PENDING:
+                            n += 1
+                            ex[("item_kind", coh, nct, item_kind(crit))] += 1
+                    ex[("items", coh, nct, min(n, 3))] += 1
+                    if n <= 2:
+                        le2.add((pid, nct))
+                elif ts.status == "ineligible":
+                    kinds = set()
+                    for cid in self.trial_cids[nct]:
+                        if cid in stale:
+                            continue
+                        crit = self.crit[cid]
+                        if criterion_outcome(crit, res[cid].status) == FAIL:
+                            kinds.add(failure_kind(crit))
+                    ex[("ruled_out", coh, nct, "+".join(sorted(kinds)) or "deceased")] += 1
+        for (pid, nct) in self.pair_start:
+            ex[("pairs_ever", self.coh[pid], nct)] += 1
+        for pid, cid in self.judged:
+            coh = self.coh[pid]
+            nct = self.cnct[cid]
+            ex[("latest", coh, nct, "all")] += 1
+            if nct in eng.tracked.get(pid, ()):
+                ex[("latest", coh, nct, "tracked_end")] += 1
+            if (pid, nct) in le2:
+                ex[("latest", coh, nct, "le2_end")] += 1
+        trials = self.gate.trials
+        first: dict[tuple[str, str], int] = {}
+        for (pid, nct), (_e, _b, _d, t0) in self.pair_start.items():
+            t1 = self.pair_end.get((pid, nct), (0, 0, 0, self.end_time))[3]
+            death = eng.states[pid].death_ts
+            t_end = min(t1, death) if death is not None else t1
+            for dis in (trials[nct].primary or "(none)",):  # per primary disease: trials partition
+                ex[("dyears", self.coh[pid], dis, "pair_years")] += max(0, t_end - t0) / (365.25 * DAY)
+                k = (pid, dis)
+                first[k] = min(first.get(k, t0), t0)
+        for (pid, dis), t0 in first.items():
+            death = eng.states[pid].death_ts
+            t_end = min(self.end_time, death) if death is not None else self.end_time
+            ex[("dyears", self.coh[pid], dis, "patient_years")] += max(0, t_end - t0) / (365.25 * DAY)
+            ex[("dpatients", self.coh[pid], dis)] += 1
+        for pid in self.pids:  # a fixed 10% of patients, independent of how patients are partitioned
+            if not in_consistency_sample(pid, 0.1):
+                continue
+            b = len(_json.dumps(eng.export_patient(pid), separators=(",", ":")))
+            grp = "blob_tracked" if eng.tracked.get(pid) else "blob_untracked"
+            for g in ("blob", grp):
+                ex[(g, "bytes")] += b
+                ex[(g, "n")] += 1
+            if b > ex[("blob", "max")]:
+                ex[("blob", "max")] = b
+        return ex
 
     def run(self) -> dict:
         t0 = time.perf_counter()

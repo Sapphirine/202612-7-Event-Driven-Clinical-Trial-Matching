@@ -28,18 +28,30 @@ sys.path.insert(0, str(REPO / "src"))
 
 from ctm.replay.partition import ReplayConfig  # noqa: E402
 from ctm.replay.rulesets import default_trials_path, load_ruleset  # noqa: E402
-from ctm.replay.runner import build_metrics, merge, run_partitions, write_outputs  # noqa: E402
+from ctm.replay.runner import build_metrics, run_and_merge, write_outputs  # noqa: E402
 from ctm.replay.source import load_patients, sample_patients  # noqa: E402
 
 PILOT_RULES = REPO / "data/processed/rules/pilot/criteria_rules.jsonl"
 PILOT_V2_RULES = REPO / "data/processed/rules/pilot_v2/criteria_rules.jsonl"
 HANDWRITTEN_RULES = REPO / "tests/replay/fixtures/handwritten_rules.jsonl"
+FULL_A = REPO / "data/processed/rules/full_a"
+# named rule sets: --rules <name> picks the rules file and its trials file
+RULE_SETS = {
+    "pilot": (PILOT_RULES, PILOT_RULES.with_name("trials.json")),
+    "pilot_v2": (PILOT_V2_RULES, PILOT_V2_RULES.with_name("trials.json")),
+    # full conversion, scope A (five non-cancer diseases, 1,795 trials), prompt conv3-v1
+    "full_a_conv3": (FULL_A / "criteria_rules.jsonl", FULL_A / "trials.json"),
+    # the 150-trial cancer sample of the same conversion: always reported separately
+    "full_a_cancer": (FULL_A / "criteria_rules_cancer_sample.jsonl", FULL_A / "trials_cancer_sample.json"),
+    "handwritten": (HANDWRITTEN_RULES, HANDWRITTEN_RULES.with_name("handwritten_trials.json")),
+}
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--rules", default=None, help="criteria JSONL (default: pilot_v2, else pilot, "
-                    "else the hand-written fixture)")
+    ap.add_argument("--rules", default=None,
+                    help="criteria JSONL or a named rule set (pilot, pilot_v2, full_a_conv3, full_a_cancer, "
+                         "handwritten); default: pilot_v2, else pilot, else the hand-written fixture")
     ap.add_argument("--trials", default=None, help="trials JSON (default: sibling trials.json / *_trials.json)")
     ap.add_argument("--events", default=str(REPO / "data/processed/events"))
     ap.add_argument("--patients", default=str(REPO / "data/processed/patients"))
@@ -54,6 +66,9 @@ def main(argv=None) -> int:
     ap.add_argument("--no-timers", action="store_true", help="disable engine timers (experiment 2 control)")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--parts", type=int, default=None, help="partitions (default 3 x workers)")
+    ap.add_argument("--balance", action="store_true",
+                    help="split patients by replay event counts, heaviest partitions first (same results, "
+                         "shorter wall time when a few patients dominate)")
     ap.add_argument("--checkpoint-months", type=int, default=6)
     ap.add_argument("--consistency-fraction", type=float, default=0.1,
                     help="share of patients compared with full_recompute at each checkpoint")
@@ -74,13 +89,19 @@ def main(argv=None) -> int:
     ap.add_argument("--out-root", default=str(REPO / "data/processed/replay"))
     a = ap.parse_args(argv)
 
-    rules = Path(a.rules) if a.rules else next(
-        (p for p in (PILOT_V2_RULES, PILOT_RULES) if p.is_file()), HANDWRITTEN_RULES)
-    trials = Path(a.trials) if a.trials else default_trials_path(rules)
+    set_name = a.rules if a.rules in RULE_SETS else None
+    if set_name:
+        rules, named_trials = RULE_SETS[set_name]
+    else:
+        rules = Path(a.rules) if a.rules else next(
+            (p for p in (PILOT_V2_RULES, PILOT_RULES) if p.is_file()), HANDWRITTEN_RULES)
+        named_trials = None
+    trials = Path(a.trials) if a.trials else (named_trials or default_trials_path(rules))
     manifest = Path(a.manifest) if a.manifest else Path(a.events) / "_MANIFEST.json"
     months = tuple(a.months.split(":")) if a.months else (None, None)
     rs = load_ruleset(rules, trials, manifest)
-    tag = rules.parent.name if rules.name == "criteria_rules.jsonl" else rules.stem.replace("_rules", "")
+    tag = set_name or (rules.parent.name if rules.name == "criteria_rules.jsonl"
+                       else rules.stem.replace("_rules", ""))
     n = a.sample if a.sample > 0 else None
     name = a.run_name or (f"{tag}_{'all' if n is None else n}p_gate-{a.gate}" + ("_keepdead" if a.keep_dead else "")
                           + ("_cascade" if a.cascade else "") + ("_notimers" if a.no_timers else "")
@@ -100,9 +121,8 @@ def main(argv=None) -> int:
           f"cascade={a.cascade}, untrack_at_death={not a.keep_dead}, "
           f"workers={a.workers}", flush=True)
     t0 = time.perf_counter()
-    results = run_partitions(cfg, patients, workers=a.workers, parts=a.parts)
+    m = run_and_merge(cfg, patients, workers=a.workers, parts=a.parts, balance=a.balance)
     wall = time.perf_counter() - t0
-    m = merge(results)
     extra = {"sample": {"n": len(patients), "seed": a.seed, "stratified_by": "cohort"}}
     if a.verify_baselines:
         from ctm.replay.verify import compare

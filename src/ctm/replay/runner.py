@@ -31,6 +31,7 @@ from .partition import (
     Partition,
     ReplayConfig,
     month_label,
+    failure_kind,
     month_starts,
     pattern_class,
 )
@@ -42,7 +43,7 @@ COHORTS = ("base", "enriched", "unknown")
 USD_PER_CALL = 0.0011        # docs/setup/04_models.md: ordinary call with prompt caching, measured
 LOCAL_SECONDS_PER_CALL = 0.8  # docs/setup/04_models.md: local Qwen3 8B, measured mean per criterion
 COUNTER_KEYS = ("acc", "cid_acc", "dly", "sdelta", "expo", "years", "final", "cause", "cause_key", "cflow",
-                "patients", "tracked_patients", "ever_tracked_patients")
+                "patients", "tracked_patients", "ever_tracked_patients", "extra")
 
 
 # ------------------------------------------------------------------ running
@@ -57,6 +58,66 @@ def split_patients(patients: list[dict], n_parts: int) -> list[list[dict]]:
     return [sorted(p, key=lambda r: r["patient_id"]) for p in parts if p]
 
 
+def patient_weights(events_dir: str | Path, rs: RuleSet | None = None) -> Counter:
+    """Estimated replay cost per patient, used only to balance partitions.
+
+    Replay events per patient (only the ``patient_id`` column is read); with a rule set, multiplied by
+    1 + the number of trials whose disease codes the patient ever has (history or replay), because the
+    work per event grows with the number of tracked trials.
+    """
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    from ctm.rules.keys import code_key
+
+    from .source import month_files
+
+    w: Counter = Counter()
+    for _, files in month_files(events_dir, "replay"):
+        for f in files:
+            col = pq.read_table(str(f), columns=["patient_id"]).column("patient_id")
+            w.update(col.to_pylist())
+    if rs is None:
+        return w
+    by_key: dict[str, set[str]] = defaultdict(set)
+    for nct, t in rs.trials.items():
+        for k in t.disease_keys:
+            by_key[k].add(nct)
+    trials_of: dict[str, set[str]] = defaultdict(set)
+    for phase in ("history", "replay"):
+        for _, files in month_files(events_dir, phase):
+            for f in files:
+                t = pq.read_table(str(f), columns=["patient_id", "kind", "system", "code"])
+                t = t.filter(pc.equal(t["kind"], "condition_onset"))
+                for pid, sys_, code in zip(t["patient_id"].to_pylist(), t["system"].to_pylist(),
+                                           t["code"].to_pylist()):
+                    hit = by_key.get(code_key("cond", sys_, code))
+                    if hit:
+                        trials_of[pid] |= hit
+    return Counter({pid: n * (1 + len(trials_of.get(pid, ()))) for pid, n in w.items()})
+
+
+def split_balanced(patients: list[dict], n_parts: int, weights: Counter) -> list[list[dict]]:
+    """Longest-processing-time split: heaviest patients first, each to the lightest partition.
+
+    Returned heaviest partition first, so a pool starts the long ones early. Deterministic.
+    """
+    import heapq as _hq
+
+    order = sorted(patients, key=lambda p: (-weights.get(p["patient_id"], 0), p["patient_id"]))
+    n = max(1, min(n_parts, len(order)))
+    heap = [(0, i) for i in range(n)]
+    parts: list[list[dict]] = [[] for _ in range(n)]
+    loads = [0] * n
+    for p in order:
+        load, i = _hq.heappop(heap)
+        parts[i].append(p)
+        loads[i] = load + weights.get(p["patient_id"], 0) + 1
+        _hq.heappush(heap, (loads[i], i))
+    ranked = sorted(range(n), key=lambda i: (-loads[i], i))
+    return [sorted(parts[i], key=lambda r: r["patient_id"]) for i in ranked if parts[i]]
+
+
 def _job(args: tuple[dict, list[dict], int]) -> dict:
     cfg_d, patients, part_id = args
     cfg = ReplayConfig(**cfg_d)
@@ -64,19 +125,42 @@ def _job(args: tuple[dict, list[dict], int]) -> dict:
     return Partition(cfg, rs, patients, part_id).run()
 
 
-def run_partitions(cfg: ReplayConfig, patients: list[dict], workers: int = 1,
-                   parts: int | None = None) -> list[dict]:
-    """Replay ``patients`` split into ``parts`` partitions on ``workers`` processes."""
+def run_and_merge(cfg: ReplayConfig, patients: list[dict], workers: int = 1, parts: int | None = None,
+                  balance: bool = False) -> dict:
+    """Like ``merge(run_partitions(...))`` but merges each partition result as it arrives, so the main
+    process holds one merged result instead of all of them (the full rule set made that 6.7 GB)."""
+    m = new_merged()
+    for r in _iter_partitions(cfg, patients, workers, parts, balance):
+        merge_into(m, r)
+    return finish_merge(m)
+
+
+def _iter_partitions(cfg: ReplayConfig, patients: list[dict], workers: int, parts: int | None, balance: bool):
     n_parts = parts or (1 if workers <= 1 else workers * 3)
-    chunks = split_patients(patients, n_parts)
+    if balance:
+        chunks = split_balanced(patients, n_parts, patient_weights(
+            cfg.events_dir, load_ruleset(cfg.rules, cfg.trials, cfg.manifest)))
+    else:
+        chunks = split_patients(patients, n_parts)
     cfg_d = cfg.to_dict()
     tasks = [(cfg_d, ch, i) for i, ch in enumerate(chunks)]
     if workers <= 1:
-        return [_job(t) for t in tasks]
+        for t in tasks:
+            yield _job(t)
+        return
     ctx = mp.get_context("spawn")
     with ctx.Pool(processes=min(workers, len(tasks)), maxtasksperchild=1) as pool:
-        out = list(pool.imap_unordered(_job, tasks))
-    return sorted(out, key=lambda r: r["part_id"])
+        yield from pool.imap_unordered(_job, tasks, chunksize=1)
+
+
+def run_partitions(cfg: ReplayConfig, patients: list[dict], workers: int = 1,
+                   parts: int | None = None, balance: bool = False) -> list[dict]:
+    """Replay ``patients`` split into ``parts`` partitions on ``workers`` processes.
+
+    ``balance``: split by replay event counts (heaviest first) instead of by id hash. Results do not
+    depend on the split; only the wall time does.
+    """
+    return sorted(_iter_partitions(cfg, patients, workers, parts, balance), key=lambda r: r["part_id"])
 
 
 # ------------------------------------------------------------------ merging
@@ -92,42 +176,190 @@ def _sum_nested(a: dict, b: dict) -> dict:
     return out
 
 
-def merge(results: list[dict]) -> dict:
+def merge(results) -> dict:
+    """Merge partition results (any iterable; each result can be dropped once merged)."""
+    m = new_merged()
+    for r in results:
+        merge_into(m, r)
+    return finish_merge(m)
+
+
+def new_merged() -> dict:
     m: dict[str, Any] = {k: Counter() for k in COUNTER_KEYS}
     m.update(dly_max={}, kstats={}, kind_stats={}, consistency=[], engine_e={}, engine_b={},
              timing=[], status_changes_paths=[], history_events=0, history_after_death=0,
              pending_timers=0, status_changes_rows=0)
-    for r in results:
-        for k in COUNTER_KEYS:
-            m[k].update(r[k])
-        for k, v in r["dly_max"].items():
-            m["dly_max"][k] = max(m["dly_max"].get(k, -1), v)
-        for name in ("kstats", "kind_stats"):
-            for k, v in r[name].items():
-                cur = m[name].get(k)
-                m[name][k] = list(v) if cur is None else [x + y for x, y in zip(cur, v)]
-        for i, c in enumerate(r["consistency"]):
-            if i == len(m["consistency"]):
-                m["consistency"].append({"t": c["t"], "patients": 0, "compared": Counter(), "mismatches": Counter(),
-                                         "trials_compared": 0, "trial_mismatches": 0, "stale_skipped": 0,
-                                         "event_vs_burst_mismatches": 0})
-            mc = m["consistency"][i]
-            assert mc["t"] == c["t"]
-            for k in ("patients", "trials_compared", "trial_mismatches", "stale_skipped",
-                      "event_vs_burst_mismatches"):
-                mc[k] += c[k]
-            mc["compared"].update(c["compared"])
-            mc["mismatches"].update(c["mismatches"])
-        m["engine_e"] = _sum_nested(m["engine_e"], r["engine_e"])
-        m["engine_b"] = _sum_nested(m["engine_b"], r["engine_b"])
-        for k in ("history_events", "history_after_death", "pending_timers", "status_changes_rows"):
-            m[k] += r[k]
-        m["timing"].append({"part_id": r["part_id"], **r["timing"]})
-        if r["status_changes_path"]:
-            m["status_changes_paths"].append(r["status_changes_path"])
+    return m
+
+
+def merge_into(m: dict, r: dict) -> None:
+    """Add one partition result to the running merge ``m`` (order of arrival does not matter)."""
+    blob_max = max(m["extra"].get(("blob", "max"), 0), r.get("extra", {}).get(("blob", "max"), 0))
+    for k in COUNTER_KEYS:
+        m[k].update(r.get(k, {}))
+    if blob_max:
+        m["extra"][("blob", "max")] = blob_max
+    for k, v in r["dly_max"].items():
+        m["dly_max"][k] = max(m["dly_max"].get(k, -1), v)
+    for name in ("kstats", "kind_stats"):
+        for k, v in r[name].items():
+            cur = m[name].get(k)
+            m[name][k] = list(v) if cur is None else [x + y for x, y in zip(cur, v)]
+    for i, c in enumerate(r["consistency"]):
+        if i == len(m["consistency"]):
+            m["consistency"].append({"t": c["t"], "patients": 0, "compared": Counter(), "mismatches": Counter(),
+                                     "trials_compared": 0, "trial_mismatches": 0, "stale_skipped": 0,
+                                     "event_vs_burst_mismatches": 0})
+        mc = m["consistency"][i]
+        assert mc["t"] == c["t"]
+        for k in ("patients", "trials_compared", "trial_mismatches", "stale_skipped",
+                  "event_vs_burst_mismatches"):
+            mc[k] += c[k]
+        mc["compared"].update(c["compared"])
+        mc["mismatches"].update(c["mismatches"])
+    m["engine_e"] = _sum_nested(m["engine_e"], r["engine_e"])
+    m["engine_b"] = _sum_nested(m["engine_b"], r["engine_b"])
+    for k in ("history_events", "history_after_death", "pending_timers", "status_changes_rows"):
+        m[k] += r[k]
+    m["timing"].append({"part_id": r["part_id"], **r["timing"]})
+    if r["status_changes_path"]:
+        m["status_changes_paths"].append(r["status_changes_path"])
+
+
+def finish_merge(m: dict) -> dict:
+    m["timing"].sort(key=lambda t: t["part_id"])
+    m["status_changes_paths"].sort()
     # the years counter holds floats; round for stable output
     m["years"] = Counter({k: round(v, 6) for k, v in m["years"].items()})
+    m["extra"] = Counter({k: (round(v, 6) if isinstance(v, float) else v) for k, v in m["extra"].items()})
     return m
+
+
+# ------------------------------------------------------------------ large rule sets
+
+
+def _disease_of(rs: RuleSet) -> dict[str, tuple[str, ...]]:
+    """Each trial under its primary disease only, so the per-disease blocks add up to the total."""
+    return {nct: ((t.primary or "(none)"),) for nct, t in rs.trials.items()}
+
+
+def full_rule_set_report(m: dict, rs: RuleSet, top: int = 30) -> dict:
+    """Per-disease and concentration views (written for the 1,795-trial rule set; works for any)."""
+    ex = m["extra"]
+    crit = {c.criterion_id: c for c in rs.criteria}
+    dis_of = _disease_of(rs)
+    diseases = sorted({d for ds in dis_of.values() for d in ds})
+    llm_cid: Counter = Counter()
+    changed_cid: Counter = Counter()
+    evals_cid: Counter = Counter()
+    for (coh, cid, S, metric), n in m["cid_acc"].items():
+        if S != "ours_burst":
+            continue
+        if metric == "llm":
+            llm_cid[cid] += n
+        elif metric == "changed":
+            changed_cid[cid] += n
+        elif metric == "evals":
+            evals_cid[cid] += n
+    tracked_ncts = {k[2] for k in ex if k[0] == "pairs_ever"}
+
+    def block(ncts: set[str], dis: str | None) -> dict:
+        def tot(prefix, *rest):
+            return sum(n for k, n in ex.items() if k[0] == prefix and k[2] in ncts
+                       and (not rest or k[3:] == rest))
+        final = {s: tot("final", s) for s in ("eligible", "possible", "ineligible")}
+        items = {("3+" if i == 3 else str(i)): tot("items", i) for i in range(4)}
+        kinds = Counter()
+        rsig = Counter()
+        for k, n in ex.items():
+            if k[0] == "item_kind" and k[2] in ncts:
+                kinds[k[3]] += n
+            elif k[0] == "ruled_out" and k[2] in ncts:
+                rsig[k[3]] += n
+        cids = [c for c in crit.values() if c.nct_id in ncts]
+        llm = sum(llm_cid[c.criterion_id] for c in cids)
+        latest = {sc: tot("latest", sc) for sc in ("all", "tracked_end", "le2_end")}
+        out = {"trials": len(ncts), "trials_with_tracked_pairs": len(ncts & tracked_ncts),
+               "pairs_ever_tracked": tot("pairs_ever"), "end_of_window": final,
+               "ruled_out": final["ineligible"], "candidates": final["eligible"] + final["possible"],
+               "candidates_by_items_left": items, "candidate_items_by_kind": dict(kinds),
+               "ruled_out_by_failing_kinds": dict(rsig.most_common()),
+               "llm_requests": llm, "latest_requests": latest}
+        if dis is not None:
+            py = sum(v for k, v in ex.items() if k[0] == "dyears" and k[2] == dis and k[3] == "patient_years")
+            pairy = sum(v for k, v in ex.items() if k[0] == "dyears" and k[2] == dis and k[3] == "pair_years")
+            out["patients_ever_tracked"] = sum(n for k, n in ex.items() if k[0] == "dpatients" and k[2] == dis)
+            out["tracked_patient_years"] = round(py, 1)
+            out["tracked_pair_years"] = round(pairy, 1)
+            out["llm_requests_per_patient_year"] = round(llm / py, 2) if py else None
+            out["latest_per_patient_year"] = round(latest["all"] / py, 3) if py else None
+        return out
+
+    all_ncts = set(rs.trials)
+    per_disease = {d: block({n for n, ds in dis_of.items() if d in ds}, d) for d in diseases}
+    overall = block(all_ncts, None)
+
+    # concentration of the LLM requests over criteria
+    total = sum(llm_cid.values())
+    ranked = sorted(llm_cid.items(), key=lambda x: (-x[1], x[0]))
+    top_rows = []
+    for cid, n in ranked[:top]:
+        c = crit[cid]
+        top_rows.append({"criterion_id": cid, "requests": n, "share": round(n / total, 4) if total else None,
+                         "dependency_keys": len(c.depends_on), "pattern_class": pattern_class(c),
+                         "diseases": list(dis_of.get(c.nct_id, ())), "text": c.text[:160]})
+    cum = {}
+    run = 0
+    for i, (cid, n) in enumerate(ranked, 1):
+        run += n
+        if i in (1, 10, 30, 100, 300, 1000):
+            cum[f"top_{i}"] = round(run / total, 4) if total else None
+    n_text = sum(1 for c in crit.values() if c.status == "text")
+    if total:
+        need = 0
+        run = 0
+        for need, (cid, n) in enumerate(ranked, 1):
+            run += n
+            if run >= total / 2:
+                break
+        cum["criteria_for_half"] = need
+    by_class = Counter()
+    crit_by_class = Counter()
+    for c in crit.values():
+        if c.status == "text":
+            crit_by_class[pattern_class(c)] += 1
+    for cid, n in llm_cid.items():
+        by_class[pattern_class(crit[cid])] += n
+    keys_bins = Counter()
+    for cid, n in llm_cid.items():
+        k = len(crit[cid].depends_on)
+        keys_bins["1-5" if k <= 5 else "6-20" if k <= 20 else "21-100" if k <= 100 else ">100"] += n
+    # which criteria ever change value
+    change = {}
+    for st in ("rule", "text", "unobservable", "human"):
+        cs = [c for c in crit.values() if c.status == st and c.nct_id in tracked_ncts]
+        change[st] = {"in_tracked_trials": len(cs),
+                      "evaluated_in_replay": sum(1 for c in cs if evals_cid[c.criterion_id]),
+                      "ever_changed": sum(1 for c in cs if changed_cid[c.criterion_id])}
+    rules = [c for c in crit.values() if c.status == "rule" and c.nct_id in tracked_ncts]
+    for name, sel in (("rule_demographic_only", lambda c: failure_kind(c) == "demographic"),
+                      ("rule_time_sensitive", lambda c: failure_kind(c) == "time"),
+                      ("rule_other", lambda c: failure_kind(c) == "clinical")):
+        cs = [c for c in rules if sel(c)]
+        change[name] = {"in_tracked_trials": len(cs),
+                        "ever_changed": sum(1 for c in cs if changed_cid[c.criterion_id])}
+    blob = {}
+    for g in ("blob", "blob_tracked", "blob_untracked"):
+        n = ex.get((g, "n"), 0)
+        if n:
+            blob[g] = {"patients_sampled": n, "mean_kb": round(ex[(g, "bytes")] / n / 1024, 1)}
+    blob["max_kb"] = round(ex.get(("blob", "max"), 0) / 1024, 1)
+    return {"overall": overall, "per_disease": per_disease,
+            "concentration": {"requests": total, "text_criteria": n_text,
+                              "criteria_with_requests": len(llm_cid), "cumulative_share": cum,
+                              "by_pattern_class": dict(by_class), "text_criteria_by_pattern_class": dict(crit_by_class),
+                              "by_number_of_dependency_keys": dict(keys_bins), "top": top_rows},
+            "criteria_changing_value": change, "blob_size": blob}
 
 
 # ------------------------------------------------------------------ report
@@ -470,6 +702,7 @@ def build_metrics(m: dict, rs: RuleSet, cfg: ReplayConfig, *, run_name: str, n_p
         "partitions": m["timing"],
     }
     metrics["candidate_flow_typical_trial"] = candidate_flow(m, cfg)[1]
+    metrics["full_rule_set"] = full_rule_set_report(m, rs)
     if extra:
         metrics.update(extra)
     return metrics
@@ -585,6 +818,36 @@ def write_outputs(out_dir: str | Path, m: dict, metrics: dict, rs: RuleSet, cfg:
     pd.DataFrame(crows).to_csv(out / "criteria_activity.csv", index=False)
     files["criteria_activity"] = "criteria_activity.csv"
 
+    # per criterion LLM requests of ours (per burst), and per trial tracked pairs / split / requests
+    llm_cid: Counter = Counter()
+    for (coh, cid, S, met), n in m["cid_acc"].items():
+        if S == "ours_burst" and met == "llm":
+            llm_cid[cid] += n
+    crit = {c.criterion_id: c for c in rs.criteria}
+    rows = [{"criterion_id": cid, "nct_id": crit[cid].nct_id, "requests": n,
+             "dependency_keys": len(crit[cid].depends_on), "pattern_class": pattern_class(crit[cid]),
+             "text": crit[cid].text} for cid, n in sorted(llm_cid.items(), key=lambda x: (-x[1], x[0]))]
+    pd.DataFrame(rows, columns=["criterion_id", "nct_id", "requests", "dependency_keys", "pattern_class",
+                                "text"]).to_csv(out / "llm_requests_by_criterion.csv", index=False)
+    per_t: dict[str, Counter] = defaultdict(Counter)
+    for k, n in m["extra"].items():
+        if k[0] in ("pairs_ever",):
+            per_t[k[2]]["pairs_ever"] += n
+        elif k[0] == "final":
+            per_t[k[2]][k[3]] += n
+        elif k[0] == "items":
+            per_t[k[2]][f"items_{'3+' if k[3] == 3 else k[3]}"] += n
+        elif k[0] == "latest":
+            per_t[k[2]][f"latest_{k[3]}"] += n
+    for cid, n in llm_cid.items():
+        per_t[crit[cid].nct_id]["llm_requests"] += n
+    tcols = ["pairs_ever", "eligible", "possible", "ineligible", "items_0", "items_1", "items_2", "items_3+",
+             "llm_requests", "latest_all", "latest_tracked_end", "latest_le2_end"]
+    dis_of = _disease_of(rs)
+    pd.DataFrame([{"nct_id": nct, "diseases": " ".join(dis_of.get(nct, ())), **{c: per_t[nct][c] for c in tcols}}
+                  for nct in sorted(rs.trials)]).to_csv(out / "trials_detail.csv", index=False)
+    files.update(llm_requests_by_criterion="llm_requests_by_criterion.csv", trials_detail="trials_detail.csv")
+
     trows = Counter()
     for (a, b, c), n in m["final"].items():
         if a == "trial":
@@ -626,4 +889,5 @@ def _json_default(o):
     raise TypeError(type(o).__name__)
 
 
-__all__ = ["ROW_COLUMNS", "build_metrics", "merge", "run_partitions", "split_patients", "write_outputs"]
+__all__ = ["ROW_COLUMNS", "build_metrics", "merge", "run_and_merge", "run_partitions", "split_patients",
+           "write_outputs"]

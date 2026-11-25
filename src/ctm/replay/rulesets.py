@@ -59,6 +59,7 @@ class TrialMeta:
     max_age: float | None = None
     sex: str = "ALL"
     diseases: tuple[str, ...] = ()
+    primary: str | None = None  # the trial's primary disease (``disease`` field), else its first disease
     disease_keys: frozenset[str] = field(default_factory=frozenset)
     title: str | None = None
 
@@ -170,6 +171,7 @@ def load_trials(path: str | Path | None, criteria: Iterable[Criterion],
             max_age=_age(_first(r, "max_age_years", "max_age", "maximum_age")),
             sex=_sex(_first(r, "sex", "gender")),
             diseases=dis,
+            primary=(FOCUS_ALIASES.get(str(r.get("disease") or "").strip().lower()) or (dis[0] if dis else None)),
             disease_keys=keys,
             title=r.get("brief_title") or r.get("title"),
         )
