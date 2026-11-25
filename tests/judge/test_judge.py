@@ -239,3 +239,21 @@ def test_cache_never_serves_another_models_answer(tmp_path):
     # the same configuration again: served from the cache, with the original model recorded
     c = JudgeService(None, haiku, AnswerCache(path), EscalationPolicy("always")).judge([_req(3, fh="x")])[0]
     assert c.tier == "cache" and c.model == "claude-haiku-5-5" and haiku.calls == ["r1"]
+
+
+def test_haiku_thinking_option_and_service_key(tmp_path):
+    guard = SpendGuard(tmp_path / "l.jsonl", 1.0)
+    off = CloudClient(guard, client_factory=lambda: None, model="claude-haiku-5-5")
+    on = CloudClient(guard, client_factory=lambda: None, model="claude-haiku-5-5", thinking="adaptive",
+                     effort="medium", max_tokens=4000)
+    p = on.params(_req(1))
+    assert p["thinking"] == {"type": "adaptive"} and p["output_config"] == {"effort": "medium"}
+    assert p["max_tokens"] == 4000 and not {"temperature", "top_p", "top_k"} & set(p)
+    assert off.params(_req(1))["thinking"] == {"type": "disabled"}
+    k_off = JudgeService(None, off, None, EscalationPolicy("always")).service_key()
+    k_on = JudgeService(None, on, None, EscalationPolicy("always")).service_key()
+    assert k_off != k_on and "thinking=adaptive" in k_on and "effort=medium" in k_on
+    with pytest.raises(ValueError):
+        CloudClient(guard, client_factory=lambda: None, model="claude-haiku-5-5", effort="max")   # thinking off
+    with pytest.raises(ValueError):
+        CloudClient(guard, client_factory=lambda: None, thinking="adaptive")                     # Sonnet

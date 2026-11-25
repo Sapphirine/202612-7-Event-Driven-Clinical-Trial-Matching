@@ -68,15 +68,19 @@ def cmd_latency(args) -> None:
     from ctm.judge.clients import CloudClient
     from ctm.judge.contract import JudgeRequest
 
-    rows = [r for r in _rj(TG / "requests.jsonl") if r["gold"] is not None and r["split"] == "test"]
-    rows = random.Random(55).sample(rows, args.n)
-    cl = CloudClient(SpendGuard(LEDGER, args.max_usd), purpose="judge:latency:haiku", prompt_version=PV, model=HAIKU)
-    out = J / "haiku_latency.jsonl"
+    rows = [r for r in _rj(TG / "requests.jsonl") if r["gold"] is not None and r["split"] == args.split]
+    rows = random.Random(args.seed).sample(rows, args.n)
+    tag = "" if args.thinking == "off" else f"_think-{args.effort}"
+    cl = CloudClient(SpendGuard(LEDGER, args.max_usd), purpose="judge:latency:haiku" + tag.replace("_", ":"),
+                     prompt_version=PV, model=HAIKU, thinking=args.thinking, effort=args.effort,
+                     max_tokens=args.max_tokens)
+    out = J / f"haiku_latency{tag}{args.out_suffix}.jsonl"
     with out.open("a", encoding="utf-8") as f:
         for r in rows:  # sequential: one call at a time, the latency of a single request
             rep = cl.ask(JudgeRequest.from_dict(r))
             f.write(json.dumps({"request_id": r["request_id"], "verdict": rep.verdict, "latency_ms": rep.latency_ms,
-                                "cost_usd": rep.cost_usd, "usage": rep.signal.get("usage"), "error": rep.error}) + "\n")
+                                "cost_usd": rep.cost_usd, "usage": rep.signal.get("usage"), "error": rep.error,
+                                "stop_reason": rep.signal.get("stop_reason"), "split": args.split}) + "\n")
             f.flush()
             print(r["request_id"], rep.verdict, round(rep.latency_ms), rep.signal.get("usage"), flush=True)
     print(f"judge ledger ${cl.guard.total():.4f}")
@@ -275,15 +279,113 @@ def cmd_analyze(args) -> None:
     print(json.dumps(rep, indent=1)[:12000])
 
 
+def _paired(rows, a, b) -> dict:
+    c = Counter()
+    for r in rows:
+        ak = (a[r["request_id"]]["verdict"] or "unknown") == r["gold"]
+        bk = (b[r["request_id"]]["verdict"] or "unknown") == r["gold"]
+        c[("A" if ak else "-") + ("B" if bk else "-")] += 1
+    return {"both_right": c["AB"], "only_first_right": c["A-"], "only_second_right": c["-B"], "both_wrong": c["--"],
+            "mcnemar_exact_p": round(mcnemar_exact(c["A-"], c["-B"]), 4)}
+
+
+def _usage_stats(d: dict) -> dict:
+    xs = list(d.values())
+    out = [x["usage"]["output_tokens"] for x in xs if x.get("usage")]
+    return {"n": len(xs), "usd_per_request": round(sum(x["cost_usd"] for x in xs) / len(xs), 7),
+            "output_tokens_mean": round(sum(out) / len(out), 1), "output_tokens_max": max(out),
+            "stop_reasons": dict(Counter(x.get("stop_reason") for x in xs)),
+            "unparseable": sum(1 for x in xs if x.get("error")),
+            "batch_wall_s": round(max(x["latency_ms"] for x in xs) / 1000, 1)}
+
+
+def cmd_think(args) -> None:
+    """Haiku with adaptive thinking: dev choice (low vs medium), then the chosen one on test (once)."""
+    rq = [r for r in _rj(TG / "requests.jsonl") if r["gold"] is not None]
+    loc = {x["request_id"]: x for x in _rj(TG / f"local_{PV}.jsonl")}
+    son = {x["request_id"]: x for x in _rj(TG / f"cloud_{PV}.jsonl")}
+    off = {x["request_id"]: x for x in _rj(TG / f"cloud_{PV}_haiku.jsonl")}
+    th = {e: {x["request_id"]: x for x in _rj(TG / f"cloud_{PV}_haiku_think-{e}.jsonl")} for e in ("low", "medium")}
+    rep: dict = {"dev": {}, "test": {}}
+    dev = [r for r in rq if r["split"] == "dev"]
+    tab = lambda d, rows: table([(r["gold"], d[r["request_id"]]["verdict"] or "unknown", r["criterion_kind"])  # noqa: E731
+                                 for r in rows])
+    rep["dev"]["haiku_off"] = tab(off, dev)
+    rep["dev"]["sonnet"] = tab(son, dev)
+    cands = []
+    for e, d in th.items():
+        rows = [r for r in dev if r["request_id"] in d]
+        if len(rows) != len(dev):
+            continue
+        m = tab(d, rows)
+        m["usage"] = _usage_stats({k: v for k, v in d.items() if k in {r["request_id"] for r in dev}})
+        rep["dev"][f"haiku_think_{e}"] = m
+        cands.append((-m["accuracy"], m["wrong_rule_out_rate"], m["usage"]["usd_per_request"], e))
+    if cands:
+        choice = sorted(cands)[0][3]
+        rep["choice"] = {"effort": choice, "rule": "highest dev accuracy; ties: fewer wrong rule-outs, then cost",
+                         "candidates": [{"effort": c[3], "dev_accuracy": -c[0], "dev_wrong_rule_out": c[1],
+                                         "usd_per_request": c[2]} for c in sorted(cands)]}
+        print("CHOICE (dev only):", json.dumps(rep["choice"]))
+    test = [r for r in rq if r["split"] == "test"]
+    for e, d in th.items():
+        rows = [r for r in test if r["request_id"] in d]
+        if not rows:
+            continue
+        hk = f"haiku_think_{e}"
+        t = {hk: tab(d, rows), "haiku_off": tab(off, rows), "sonnet": tab(son, rows), "local": tab(loc, rows),
+             "paired_vs_sonnet": _paired(rows, d, son), "paired_vs_haiku_off": _paired(rows, d, off),
+             "calibration": calibration(rows, d),
+             "usage": _usage_stats({k: v for k, v in d.items() if k in {r["request_id"] for r in rows}})}
+        moved = Counter()
+        for r in rows:
+            o, n = off[r["request_id"]]["verdict"] or "unknown", d[r["request_id"]]["verdict"] or "unknown"
+            if o == "unknown" and n != "unknown":
+                moved[f"off unknown -> {n} ({'right' if n == r['gold'] else 'wrong'})"] += 1
+            if o != "unknown" and n == "unknown":
+                moved[f"off {o} -> unknown ({'right' if r['gold'] == 'unknown' else 'wrong'})"] += 1
+        t["unknown_moves"] = dict(moved)
+        cost = {"haiku": t["usage"]["usd_per_request"], "sonnet": sum(x["cost_usd"] for x in son.values()) / len(son)}
+        t["policies"] = policies(rows, loc, son, d, cost)
+        t["decision"] = {"accuracy": t[hk]["accuracy"], "wrong_rule_out_rate": t[hk]["wrong_rule_out_rate"],
+                         "accuracy_met": t[hk]["accuracy"] >= 0.810, "wrong_rule_out_met": t[hk]["wrong_rule_out_rate"] <= 0.030}
+        rep["test"][e] = t
+    lat = {}
+    for p in sorted(J.glob("haiku_latency_think-*.jsonl")):
+        xs = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+        ls = [x["latency_ms"] for x in xs if not x["error"]]
+        out = [x["usage"]["output_tokens"] for x in xs]
+        lat[p.stem] = {"n": len(xs), "p50": pct(ls, 0.5), "p95": pct(ls, 0.95), "max": round(max(ls), 1),
+                       "usd_per_call_ordinary": round(sum(x["cost_usd"] for x in xs) / len(xs), 7),
+                       "output_tokens_mean": round(sum(out) / len(out), 1),
+                       "stop_reasons": dict(Counter(x.get("stop_reason") for x in xs))}
+    rep["ordinary_calls"] = lat
+    st = {}
+    for p in sorted(ST.glob(f"answers_{PV}_haiku_think-*.jsonl")):
+        xs = _rj(p)
+        st[p.stem] = {"n": len(xs), "usd_per_request_batch": round(sum(x["cost_usd"] for x in xs) / len(xs), 7),
+                      "stop_reasons": dict(Counter(x.get("stop_reason") for x in xs))}
+    rep["structured"] = st
+    (J / "haiku_think_report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
+    print(json.dumps(rep, indent=1)[:15000])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("latency")
     p.add_argument("--n", type=int, default=30)
     p.add_argument("--max-usd", type=float, required=True)
+    p.add_argument("--split", choices=("dev", "test"), default="test")
+    p.add_argument("--seed", type=int, default=55)
+    p.add_argument("--thinking", choices=("off", "adaptive"), default="off")
+    p.add_argument("--effort", default="low")
+    p.add_argument("--max-tokens", type=int, default=300)
+    p.add_argument("--out-suffix", default="", help="e.g. _sample10 for the cost-estimate sample")
     sub.add_parser("analyze")
+    sub.add_parser("think")
     a = ap.parse_args()
-    {"latency": cmd_latency, "analyze": cmd_analyze}[a.cmd](a)
+    {"latency": cmd_latency, "analyze": cmd_analyze, "think": cmd_think}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -71,19 +71,24 @@ def cmd_cloud(args) -> None:
 
     rows = [json.loads(x) for x in (OUT / f"answers{_sfx()}.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
     msfx = "_" + args.model.split("-")[1]
+    if args.thinking == "adaptive":
+        msfx += f"_think-{args.effort}"
     out = OUT / f"answers{_sfx()}{msfx}.jsonl"
     if out.exists():
         print(f"{out} exists; not asking again")
         return
     reqs = [JudgeRequest.from_dict(r["request"]) for r in rows]
     cl = CloudClient(SpendGuard(LEDGER, args.max_usd), purpose="judge:structured" + msfx.replace("_", ":"),
-                     prompt_version=PV, model=args.model)
+                     prompt_version=PV, model=args.model, thinking=args.thinking, effort=args.effort,
+                     max_tokens=args.max_tokens)
     reps = cl.ask_batch(reqs)
     with out.open("w", encoding="utf-8") as f:
         for r, b in zip(reqs, reps):
             f.write(json.dumps({"request_id": r.request_id, "verdict": b.verdict, "confidence": b.confidence,
                                 "evidence": b.evidence, "cost_usd": b.cost_usd, "tokens_in": b.tokens_in,
                                 "tokens_out": b.tokens_out, "latency_ms": b.latency_ms, "usage": b.signal.get("usage"),
+                                "stop_reason": b.signal.get("stop_reason"), "thinking": args.thinking,
+                                "effort": args.effort, "max_tokens": args.max_tokens,
                                 "model": args.model, "error": b.error}, ensure_ascii=False) + "\n")
     print(f"{len(reqs)} done; judge ledger ${cl.guard.total():.4f}")
 
@@ -173,6 +178,9 @@ def main() -> None:
     p = sub.add_parser("cloud")
     p.add_argument("--model", default="claude-haiku-5-5", choices=("claude-sonnet-5-5", "claude-haiku-5-5"))
     p.add_argument("--max-usd", type=float, required=True)
+    p.add_argument("--thinking", choices=("off", "adaptive"), default="off")
+    p.add_argument("--effort", default="low")
+    p.add_argument("--max-tokens", type=int, default=300)
     p = sub.add_parser("empty")
     p.add_argument("--max-usd", type=float, required=True)
     args = ap.parse_args()

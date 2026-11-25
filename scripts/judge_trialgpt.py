@@ -131,13 +131,16 @@ def cmd_cloud(args) -> None:
 
     rows = [r for r in _reqs() if r["gold"] is not None and (not args.split or r["split"] == args.split)]
     msfx = "" if args.model == "claude-sonnet-5-5" else "_" + args.model.split("-")[1]
+    if args.thinking == "adaptive":
+        msfx += f"_think-{args.effort}"
     out = OUT / f"cloud{_sfx()}{msfx}.jsonl"
     done = {x["request_id"] for x in _rj(out)}
     rows = [r for r in rows if r["request_id"] not in done]
     if args.limit:
         rows = rows[: args.limit]
     guard = SpendGuard(LEDGER, args.max_usd)
-    cl = CloudClient(guard, purpose="judge:trialgpt" + msfx.replace("_", ":"), prompt_version=PV, model=args.model)
+    cl = CloudClient(guard, purpose="judge:trialgpt" + msfx.replace("_", ":"), prompt_version=PV, model=args.model,
+                     thinking=args.thinking, effort=args.effort, max_tokens=args.max_tokens)
     reqs = [JudgeRequest.from_dict(r) for r in rows]
     print(f"{len(reqs)} cloud calls ({args.mode}); judge ledger ${guard.total():.4f}")
     reps = cl.ask_batch(reqs) if args.mode == "batch" else cl.ask_many(reqs, concurrency=args.concurrency)
@@ -147,6 +150,8 @@ def cmd_cloud(args) -> None:
                                 "evidence": rep.evidence, "latency_ms": rep.latency_ms, "tokens_in": rep.tokens_in,
                                 "tokens_out": rep.tokens_out, "cost_usd": rep.cost_usd, "mode": args.mode,
                                 "model": args.model, "usage": rep.signal.get("usage"),
+                                "thinking": args.thinking, "effort": args.effort, "max_tokens": args.max_tokens,
+                                "stop_reason": rep.signal.get("stop_reason"), "raw": rep.raw if rep.error else None,
                                 "error": rep.error}) + "\n")
     print(f"done; judge ledger ${guard.total():.4f}")
 
@@ -308,6 +313,9 @@ def main() -> None:
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--model", default="claude-sonnet-5-5", choices=("claude-sonnet-5-5", "claude-haiku-5-5"))
     p.add_argument("--split", choices=("dev", "test"), default=None)
+    p.add_argument("--thinking", choices=("off", "adaptive"), default="off")
+    p.add_argument("--effort", default="low")
+    p.add_argument("--max-tokens", type=int, default=300)
     sub.add_parser("analyze")
     args = ap.parse_args()
     global PV

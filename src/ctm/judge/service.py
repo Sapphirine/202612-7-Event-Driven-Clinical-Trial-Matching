@@ -145,7 +145,7 @@ class JudgeService:
     def service_key(self) -> str:
         """What can answer in this configuration (part of the cache key)."""
         loc = getattr(self.local, "model", None) if self.local is not None else None
-        cld = getattr(self.cloud, "model", None) if self.cloud is not None else None
+        cld = (getattr(self.cloud, "config_id", None) or getattr(self.cloud, "model", None)) if self.cloud is not None else None
         pol = self.policy.to_dict()
         return (f"local={loc or '-'};cloud={cld or '-'};policy={pol['signal']}:{pol['threshold']}:"
                 f"{','.join(pol['escalate_verdicts'])};shortcut={int(self.shortcut_no_facts)}")

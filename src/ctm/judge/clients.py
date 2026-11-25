@@ -161,11 +161,23 @@ class CloudClient:
 
     def __init__(self, guard: SpendGuard, client_factory: Callable[[], Any] | None = None,
                  model: str = DEFAULT_MODEL, max_tokens: int = 300, purpose: str = "judge",
-                 prompt_version: str = PROMPT_VERSION):
+                 prompt_version: str = PROMPT_VERSION, thinking: str = "off", effort: str = "low"):
+        """``thinking``: ``"off"`` (default: Sonnet ``between_tools``, Haiku ``disabled``) or ``"adaptive"``
+        (Haiku 5.5 only here; thinking tokens are billed as output and count toward ``max_tokens``).
+        ``effort``: ``low`` (default) / ``medium`` / ``high``; Haiku 5.5 also accepts ``xhigh`` / ``max`` with
+        adaptive thinking only."""
         from ctm.convert.llm import make_client
 
         if model not in CLOUD_MODELS:
             raise ValueError(f"unknown cloud judge model {model!r}; one of {CLOUD_MODELS}")
+        if thinking not in ("off", "adaptive"):
+            raise ValueError("thinking must be 'off' or 'adaptive'")
+        if thinking == "adaptive" and not model.startswith("claude-haiku"):
+            raise ValueError("adaptive thinking is only wired for the Haiku judge")
+        if effort not in ("low", "medium", "high", "xhigh", "max") or (thinking == "off" and effort in ("xhigh", "max")):
+            raise ValueError(f"effort {effort!r} not allowed with thinking {thinking!r}")
+        self.thinking = thinking
+        self.effort = effort
         self.prompt_version = prompt_version
         self.guard = guard
         self._factory = client_factory or make_client
@@ -182,12 +194,17 @@ class CloudClient:
 
     def params(self, req: JudgeRequest) -> dict:
         p = request_params(self.model, SYSTEMS[self.prompt_version], user_message(req), self.max_tokens, ttl="5m",
-                           thinking="off", effort="low")
+                           thinking="off", effort=self.effort)
         if self.model.startswith("claude-haiku"):
             # Haiku 5.5: "between_tools" returns a 400; thinking off is {"type": "disabled"} (accepted at
-            # effort low / medium / high). No temperature / top_p / top_k (non-default values 400).
-            p["thinking"] = {"type": "disabled"}
+            # effort low / medium / high); on is {"type": "adaptive"}. No temperature / top_p / top_k.
+            p["thinking"] = {"type": "disabled"} if self.thinking == "off" else {"type": "adaptive"}
         return p
+
+    @property
+    def config_id(self) -> str:
+        """Model + thinking + effort (+ max_tokens): part of the service key in the answer cache."""
+        return f"{self.model}/thinking={self.thinking}/effort={self.effort}/max_tokens={self.max_tokens}"
 
     def _worst(self, req: JudgeRequest, batch: bool) -> float:
         return worst_case_usd(self.model, len(SYSTEMS[self.prompt_version]) // 3, len(user_message(req)) // 3 + 20, self.max_tokens,
@@ -202,7 +219,7 @@ class CloudClient:
                           + u.get("cache_creation_input_tokens", 0),
                           tokens_out=u.get("output_tokens", 0), cost_usd=cost_usd(self.model, u, batch=batch),
                           model=self.model, raw=text[:500], error=None if p else "unparseable",
-                          signal={"usage": u})
+                          signal={"usage": u, "stop_reason": getattr(msg, "stop_reason", None)})
 
     def ask(self, req: JudgeRequest) -> ModelReply:
         worst = self._worst(req, False)
