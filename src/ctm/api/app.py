@@ -80,6 +80,10 @@ def create_app(settings: Settings | None = None, store: Store | None = None, web
     def health():
         return J({**store.health(), "notice": NOTICE})
 
+    @app.get("/api/meta")
+    def meta():
+        return J({**store.meta(), "notice": NOTICE})
+
     @app.get("/api/dashboard")
     def dashboard():
         return J({**store.dashboard(), "notice": NOTICE})

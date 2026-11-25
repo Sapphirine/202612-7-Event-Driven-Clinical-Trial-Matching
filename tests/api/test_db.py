@@ -115,3 +115,17 @@ def test_read_only(client):
     with store.pool.connection() as conn:
         with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
             conn.execute(f"CREATE TABLE {SCHEMA}.should_not_exist (x int)")
+
+
+def test_answers_and_stub_flags(client):
+    m, _ = _get(client, "/api/meta")
+    d, _ = _get(client, "/api/dashboard")
+    j = d["judge"]
+    if j.get("answered") is None:
+        pytest.skip("this schema has no answers")
+    assert j["answered"] == j["applied"] + j["stale"] or j["source"] != "batch_metrics"
+    assert m["answers"]["all_stub"] == j["all_stub"]
+    if m["answers"]["any_stub"]:
+        for c in d["feed"]:
+            if c["event"] and c["event"]["kind"] == "answer" and c["event"]["stub"] is not None:
+                assert c["event"]["stub"] is True

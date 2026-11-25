@@ -29,6 +29,7 @@ INDEXES = [
     ("judge_requests", "judge_requests_pk", "(batch_id, patient_id, src, seq)"),
     ("judge_requests", "judge_requests_pair", "(patient_id, nct_id)"),
     ("judge_requests", "judge_requests_criterion", "(criterion_id)"),
+    ("judge_requests", "judge_requests_pc", "(patient_id, criterion_id)"),
     ("judge_answers", "judge_answers_patient", "(patient_id, criterion_id)"),
     ("judge_answers", "judge_answers_batch", "(batch_id)"),
     ("batch_metrics", "batch_metrics_pk", "UNIQUE (batch_id)"),

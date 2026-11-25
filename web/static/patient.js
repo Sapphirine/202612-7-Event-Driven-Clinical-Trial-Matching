@@ -48,14 +48,14 @@ function evidenceTable(evs) {
   if (!evs || !evs.length) return "";
   return `<div class="evwrap"><table class="ev"><thead><tr><th>Fact</th><th>Value</th><th>When</th><th>Checked against</th></tr></thead><tbody>` +
     evs.map((e) => `<tr><td>${esc(e.fact)}${e.code ? ` <span class="muted mono small">${esc(e.code)}</span>` : ""}</td>` +
-      `<td><b>${esc(e.value || (e.note ? "" : "–"))}</b>${e.note ? ` <span class="muted">${esc(e.note)}</span>` : ""}</td>` +
+      `<td><b>${esc(e.value || (e.note ? "" : "–"))}</b>${e.note ? ` <span class="muted">${esc(e.note)}</span>` : ""}${stubTag(e.stub)}</td>` +
       `<td class="nowrap">${e.when ? day(e.when) : ""}</td><td class="small">${esc(e.threshold || "")}</td></tr>`).join("") +
     `</tbody></table></div>`;
 }
 
 function answerLine(a) {
   if (!a) return "";
-  return `<div class="small" style="margin-top:2px">Model answer: <b>${esc(a.verdict || "?")}</b>` +
+  return `<div class="small" style="margin-top:2px">Model answer: <b>${esc(a.verdict || "?")}</b>${stubTag(a.stub)}` +
     (a.confidence != null ? ` (confidence ${esc(a.confidence)})` : "") +
     (a.model ? ` · ${esc(a.tier || "")} ${esc(a.model)}` : "") +
     (a.outcome && a.outcome !== "applied" ? ` · <span class="muted">${esc(a.outcome)} (facts changed before it arrived)</span>` : "") +
@@ -67,7 +67,9 @@ function failedBlock(p) {
   return p.failed.map((c) =>
     `<div class="crit fail"><div class="txt"><span class="badge b-out">${esc(c.why)}</span> <span class="mono small muted">${esc(critShort(c.criterion_id))}</span> ${esc(c.text)}</div>` +
     (c.rule_text ? `<div class="rule">Rule: ${esc(c.rule_text)}</div>` : "") +
-    evidenceTable(c.evidence) + `</div>`).join("") || `<div class="muted small">No stored reason.</div>`;
+    evidenceTable(c.evidence) +
+    (c.evidence_total > c.evidence.length ? `<div class="small muted">showing ${c.evidence.length} of ${c.evidence_total} evidence rows</div>` : "") +
+    `</div>`).join("") || `<div class="muted small">No stored reason.</div>`;
 }
 
 function pendingBlock(p) {
@@ -77,6 +79,7 @@ function pendingBlock(p) {
     g.items.map((c) => `<div class="crit"><div class="txt"><span class="mono small muted">${esc(critShort(c.criterion_id))}</span> ${esc(c.text)}</div>` +
       (c.rule_text ? `<div class="rule">Rule: ${esc(c.rule_text)}</div>` : "") +
       (c.reason ? `<div class="rule muted">Why not a full rule: ${esc(c.reason)}</div>` : "") +
+      (c.evidence && c.evidence.length ? `<div class="small" style="margin-top:3px">Why the rule could not decide:</div>${evidenceTable(c.evidence)}` : "") +
       answerLine(c.answer) + `</div>`).join("")).join("");
 }
 
@@ -87,7 +90,7 @@ function historyBlock(h) {
     return `<div class="hist${quiet ? " quiet" : ""}"><div><span class="nowrap num">${dtm(c.ts)}</span> ` +
       `${c.from ? stateBadge(c.from_state, c.from) + '<span class="arrow">→</span>' : '<span class="muted">start </span>'}${stateBadge(c.to_state, c.to)} ` +
       `<span class="mono small muted">${c.criteria.map(critShort).map(esc).join(", ")}</span></div>` +
-      `<div class="small">${c.event ? "caused by " + esc(c.event.text) + ` <span class="muted mono">${esc(c.event.code || "")}</span>` : `<span class="muted">${esc(c.trigger_label)}</span>`}</div></div>`;
+      `<div class="small">${c.event ? "caused by " + esc(c.event.text) + stubTag(c.event.stub) + ` <span class="muted mono">${esc(c.event.code || "")}</span>` : `<span class="muted">${esc(c.trigger_label)}</span>`}</div></div>`;
   }).join("");
 }
 
@@ -195,7 +198,7 @@ async function loadEvents(reset) {
       `<tr class="${e.changes ? "sel" : ""}"><td class="nowrap num">${dtm(e.ts)}</td><td class="nowrap"><i style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${EVENT_COLOR[e.kind] || "#999"}"></i> ${esc(e.kind_label)}</td>` +
       `<td>${esc(e.text)} <span class="muted mono small">${esc(e.code || "")}</span></td>` +
       `<td class="right">${e.changes ? `<b>${e.changes} pair change${e.changes > 1 ? "s" : ""}</b>` : ""}</td></tr>`).join("")
-      : `<tr><td colspan="4" class="empty">No events.</td></tr>`;
+      : `<tr><td colspan="4" class="empty">${current._noEvents ? "Records of this patient are not loaded." : "No events."}</td></tr>`;
     document.getElementById("evMore").style.display = d.next_before ? "" : "none";
   } catch (e) { box.innerHTML = `<tr><td colspan="4" class="err">${esc(e.message)}</td></tr>`; }
 }
@@ -212,6 +215,8 @@ async function openPatient(pid, nctFromHash) {
                                   api("/api/patients/" + encodeURIComponent(pid) + "/event_summary")]);
   } catch (e) { content.innerHTML = `<div class="panel err">${esc(e.message)}</div>`; return; }
   current = d;
+  const noEvents = sum.available && !Object.keys(sum.phases || {}).length;
+  current._noEvents = noEvents;
   current._pairs = Object.fromEntries(d.candidates.concat(d.ruled_out).map((p) => [p.nct_id, p]));
   document.querySelectorAll("#plist tr[data-id]").forEach((tr) => tr.classList.toggle("sel", tr.dataset.id === pid));
   const pt = d.patient, c = d.counts;
@@ -229,7 +234,7 @@ async function openPatient(pid, nctFromHash) {
     ["0", "1", "2", "3+"].map((k) => `<span class="muted small">${k} left: <b>${b[k] || 0}</b></span>`).join("") +
     `<span class="badge b-out">${c.ruled_out} ruled out</span><span class="muted small">${n(c.status_changes)} status changes · ${n(c.judge_requests)} model requests</span></div></div>` +
 
-    `<div class="panel mt"><h2>Records per month in the replay window, and pair changes <span class="muted small">(hover for numbers)</span></h2>${sum.available ? timelineSvg(sum, d.clock) : '<div class="empty">Events table not loaded.</div>'}</div>` +
+    `<div class="panel mt"><h2>Records per month in the replay window, and pair changes <span class="muted small">(hover for numbers)</span></h2>${!sum.available ? '<div class="empty">Events table not loaded.</div>' : noEvents ? `<div class="empty">This patient's records are not in ${esc((META && META.events_schema) || "the")}.events (only the patients loaded by scripts/web_load_events.py are). Status changes, reasons and history below come from the stream and are complete.</div>` : timelineSvg(sum, d.clock)}</div>` +
     `<div class="panel mt"><h2>Key moments: a new record or the passing of time changed a pair <span class="muted small">(newest first; click to open the pair)</span></h2><div id="moments" class="scroll" style="max-height:240px"></div></div>` +
 
     `<div class="grid g2w mt"><div class="panel"><h2>Candidates (${d.candidates.length}) <span class="muted small">fewest items left first</span></h2><div id="cands"></div></div>` +
@@ -247,7 +252,7 @@ async function openPatient(pid, nctFromHash) {
     `<div class="moment" data-nct="${esc(m.nct_id)}"><div><span class="nowrap num">${day(m.ts)}</span> <span class="mono">${esc(m.nct_id)}</span> ` +
     `${m.from ? stateBadge(m.from_state, m.from) + '<span class="arrow">→</span>' : ""}${stateBadge(m.to_state, m.to)} ` +
     `<span class="mono small muted">${m.criteria.map(critShort).map(esc).join(", ")}</span></div>` +
-    `<div class="small">${m.event ? "caused by " + esc(m.event.text) : `<span class="muted">${esc(m.trigger_label)}</span>`}</div></div>`).join("")
+    `<div class="small">${m.event ? "caused by " + esc(m.event.text) + stubTag(m.event.stub) : `<span class="muted">${esc(m.trigger_label)}</span>`}</div></div>`).join("")
     : `<div class="empty">No status flips after the initial load.</div>`;
   document.getElementById("cands").innerHTML = d.candidates.map(pairCard).join("") || `<div class="empty">No candidate trials.</div>`;
   document.getElementById("outs").innerHTML = d.ruled_out.map(pairCard).join("") || `<div class="empty">None.</div>`;
@@ -279,4 +284,4 @@ window.addEventListener("hashchange", () => {
 
 loadList("");
 const pid0 = qs("id");
-if (pid0) openPatient(pid0);
+if (pid0) metaReady.then(() => openPatient(pid0));

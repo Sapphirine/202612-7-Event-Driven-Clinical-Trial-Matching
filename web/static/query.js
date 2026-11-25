@@ -60,7 +60,8 @@ async function openTrial(nct) {
     `<div class="panel"><h1 style="margin-bottom:4px"><a class="mono" href="https://clinicaltrials.gov/study/${encodeURIComponent(t.nct_id)}" target="_blank" rel="noopener noreferrer">${esc(t.nct_id)}</a> ${esc(t.title || "")}</h1>` +
     `<div class="row small muted" style="gap:14px"><span>disease group: <b>${esc(dis(t.diseases))}</b></span><span>conditions: ${esc((t.conditions || []).join("; "))}</span><span>age ${esc(age)} years</span><span>sex ${esc(t.sex || "ALL")}</span></div>` +
     `<div class="row mt" style="gap:12px"><span class="badge b-cand">${n(c.candidates)} candidates</span><span class="badge b-out">${n(c.ruled_out)} ruled out</span>` +
-    `<span class="muted small">(${n(c.ruled_out_deceased)} of them because the patient died) · simulated clock ${day(d.clock)}</span></div>` +
+    `<span class="muted small">(${n(c.ruled_out_deceased)} of them because the patient died) · simulated clock ${day(d.clock)}</span>` +
+    (META && META.answers && META.answers.any_stub ? ` <span class="small">counts include test answers</span>${STUB_TAG}` : "") + `</div>` +
     `<div class="small mt">${Object.entries(byS).map(([k, v]) => `${esc(k)} <b>${v}</b>`).join(" · ")}</div></div>` +
 
     `<div class="grid g2w mt"><div class="panel"><h2>Candidates and ruled-out pairs at the end of each simulated month</h2><div id="tChart"></div></div>` +
@@ -163,7 +164,7 @@ function showTab(which) {
 document.getElementById("tabTrials").addEventListener("click", () => showTab("trials"));
 document.getElementById("tabRegistry").addEventListener("click", () => showTab("registry"));
 
-loadTrials().then(() => {
+metaReady.then(() => loadTrials()).then(() => {
   const t = qs("trial");
   if (t) openTrial(t);
   else if (trials.length) openTrial(trials[0].nct_id);

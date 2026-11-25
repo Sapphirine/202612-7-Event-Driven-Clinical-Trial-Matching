@@ -18,12 +18,34 @@ const EVENT_COLOR = {
 };
 const BUCKET_COLOR = { "0": "#0f4c8a", "1": "#2f72bd", "2": "#6a9fd6", "3+": "#b3cdea" };
 
+/* Marker shown on every answer, answer-caused change or answer-dependent count that comes from the
+   deterministic test stub (model "stub-v1"), so no screenshot can pass stub output off as model output. */
+const STUB_TAG = `<span class="stub" title="Produced by the deterministic test stub (stub-v1), not by a language model">TEST ANSWER \u00b7 not a model</span>`;
+function stubTag(on) { return on ? " " + STUB_TAG : ""; }
+
+let META = null;   // filled from /api/meta
+const metaReady = fetch("/api/meta").then((r) => (r.ok ? r.json() : null)).catch(() => null).then((m) => {
+  META = m;
+  if (!m) return m;
+  const chip = document.getElementById("schemaChip");
+  if (chip) chip.textContent = "schema " + m.schema;
+  const a = m.answers || {};
+  if (a.any_stub) {
+    const txt = a.all_stub
+      ? `All model answers in schema \u201c${esc(m.schema)}\u201d are TEST ANSWERS from the deterministic stub (${esc(a.models.join(", "))}), not a language model. Changes they caused are not real judgements.`
+      : `Some model answers in schema \u201c${esc(m.schema)}\u201d come from the test stub; they are marked TEST ANSWER.`;
+    const notice = document.querySelector(".notice");
+    if (notice) notice.insertAdjacentHTML("afterend", `<div class="stubbanner" role="alert">${txt}</div>`);
+  }
+  return m;
+});
+
 function header(active) {
   const nav = [["/", "Dashboard"], ["/patient", "Patient"], ["/query", "Query"]]
     .map(([h, t]) => `<a href="${h}" class="${active === h ? "on" : ""}">${t}</a>`).join("");
   document.body.insertAdjacentHTML("afterbegin",
     `<div class="top"><span class="brand">Event-Driven Clinical Trial Matching</span><nav>${nav}</nav>` +
-    `<span class="sp"></span><span class="chip" id="schemaChip">EECS E6893 · demo</span></div>` +
+    `<span class="sp"></span><span class="chip" id="schemaChip">EECS E6893 \u00b7 demo</span></div>` +
     `<div class="notice" role="note">${NOTICE}</div>`);
 }
 

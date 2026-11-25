@@ -53,6 +53,11 @@ EVENT_KIND_LABELS = {
 }
 
 
+def is_stub(model) -> bool:
+    """The deterministic test judge (``ctm.match.judging.stub_answer``), not a language model."""
+    return bool(model) and str(model).lower().startswith("stub")
+
+
 def is_candidate(status: str | None) -> bool:
     return status in ("possible", "eligible")
 
@@ -179,7 +184,8 @@ def evidence_text(ev: dict) -> dict:
     if a == "text":  # the answer of the judging model to a free-text criterion
         who = ", ".join(x for x in (ev.get("model"), ev.get("tier")) if x)
         return {"atom": a, "fact": "Model answer" + (f" ({who})" if who else ""), "value": ev.get("status"),
-                "when": None, "code": None, "note": ev.get("reason"), "status": ev.get("status")}
+                "when": None, "code": None, "note": ev.get("reason"), "status": ev.get("status"),
+                "stub": is_stub(ev.get("model"))}
     fact = ev.get("concept") or {"age": "Age", "sex": "Sex", "race": "Race", "ethnicity": "Ethnicity"}.get(a, a)
     value = None
     if "value" in ev:

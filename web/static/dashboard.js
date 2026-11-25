@@ -16,7 +16,7 @@ function changeCell(c) {
 }
 
 function causeCell(c) {
-  if (c.event) return `<span>${esc(c.event.text)}</span> <span class="muted small mono">${esc(c.event.code || "")}</span>`;
+  if (c.event) return `<span>${esc(c.event.text)}</span>${stubTag(c.event.stub)} <span class="muted small mono">${esc(c.event.code || "")}</span>`;
   return `<span class="muted">${esc(c.trigger_label || c.trigger || "")}</span>`;
 }
 
@@ -36,6 +36,8 @@ function renderFeed(d) {
   seenFeed = new Set(rows.map(feedKey));
 }
 
+function stubAnswers() { return !!(META && META.answers && META.answers.any_stub); }
+
 function renderMonth(m) {
   const el = document.getElementById("month");
   if (!m) { el.innerHTML = `<div class="empty">No simulated time yet.</div>`; return; }
@@ -49,8 +51,8 @@ function renderMonth(m) {
     `<div><div class="muted small">Net candidates</div><div class="num" style="font-size:22px;font-weight:650">${net >= 0 ? "+" : ""}${n(net)}</div></div>` +
     `<div><div class="muted small">All changes</div><div class="num" style="font-size:22px;font-weight:650">${n(m.changes)}</div></div></div>` +
     `<h3>Why pairs were ruled out</h3>` +
-    (ro.length ? `<table class="small"><tbody>${ro.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="right num">${n(v)}</td></tr>`).join("")}</tbody></table>` : `<div class="muted small">none</div>`) +
-    `<h3>What triggered changes</h3><div class="small">${Object.entries(m.by_trigger || {}).map(([k, v]) => `${esc(k)} <b class="num">${n(v)}</b>`).join(" · ")}</div>` +
+    (ro.length ? `<table class="small"><tbody>${ro.map(([k, v]) => `<tr><td>${esc(k)}${stubTag(k === "model answer" && stubAnswers())}</td><td class="right num">${n(v)}</td></tr>`).join("")}</tbody></table>` : `<div class="muted small">none</div>`) +
+    `<h3>What triggered changes</h3><div class="small">${Object.entries(m.by_trigger || {}).map(([k, v]) => `${esc(k)} <b class="num">${n(v)}</b>${stubTag(k === "model answer" && stubAnswers())}`).join(" · ")}</div>` +
     `<h3>Most active trials</h3>` +
     `<table class="small"><tbody>${(m.top_trials || []).map((t) => `<tr><td>${trialLink(t.nct_id)}</td><td class="muted">${esc((t.title || "").slice(0, 46))}</td><td class="right num nowrap" style="color:var(--cand)">+${t.gained}</td><td class="right num nowrap" style="color:var(--out)">−${t.lost}</td></tr>`).join("")}</tbody></table>`;
 }
@@ -75,9 +77,13 @@ function render(d) {
   document.getElementById("kLat").textContent = lb.latency_p50_ms != null ? `${n1(lb.latency_p50_ms / 1000)} / ${n1(lb.latency_p95_ms / 1000)} s` : "–";
   document.getElementById("kLatS").textContent = lb.batch_id != null ? `batch ${lb.batch_id}: ${n(lb.events)} events in ${n(lb.batch_ms)} ms` : "";
   document.getElementById("kJudge").textContent = n(d.judge.requests);
-  document.getElementById("kJudgeS").textContent = d.judge.answered == null ? "answers: not wired yet"
-    : `answers back ${n(d.judge.answered)}` + (d.judge.applied != null ? ` · applied ${n(d.judge.applied)}` : "") +
-      (d.judge.by_outcome && d.judge.by_outcome.stale ? ` · stale ${n(d.judge.by_outcome.stale)}` : "");
+  const j = d.judge || {};
+  const stubAns = !!j.any_stub;
+  document.getElementById("kJudgeS").innerHTML = j.answered == null ? "answers: not wired yet"
+    : `answers applied ${n(j.applied)} \u00b7 arrived stale ${n(j.stale)}` +
+      (j.superseded != null ? ` \u00b7 superseded before judging ${n(j.superseded)}` : "") + stubTag(stubAns);
+  document.getElementById("pAnsNote").innerHTML = stubAns && j.applied
+    ? `These counts include the effect of ${n(j.applied)} applied test answers.${STUB_TAG}` : "";
   document.getElementById("kChanges").textContent = n(d.status_changes);
   document.getElementById("kChangesS").textContent = "status or items-left changes";
 
@@ -124,4 +130,4 @@ async function poll() {
   }
   setTimeout(poll, POLL_MS);
 }
-poll();
+metaReady.then(poll);

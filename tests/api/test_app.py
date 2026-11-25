@@ -27,6 +27,10 @@ class FakeStore:
         self._hit("health")
         return {"db": True}
 
+    def meta(self):
+        self._hit("meta")
+        return {"schema": "web_dev", "answers": {"models": ["stub-v1"], "any_stub": True, "all_stub": True}}
+
     def dashboard(self):
         self._hit("dashboard")
         return {"clock": "2026-10-31T00:00:00Z", "pairs": {"candidates": 1}}
@@ -92,6 +96,7 @@ def test_api_routes_and_notice(client):
     assert client.get("/api/trials").status_code == 200
     assert client.get("/api/trials/NCT00000001").json()["trial"]["nct_id"] == "NCT00000001"
     assert client.get("/api/registry").status_code == 200
+    assert client.get("/api/meta").json()["answers"]["all_stub"] is True
     assert ("events", ("abc-123", "all", None, None, 5, False)) in client.store.calls
 
 

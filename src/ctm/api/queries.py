@@ -57,6 +57,7 @@ class Store:
         self.R = settings.schema
         self.E = settings.events_schema
         self._meta = _TTL(30.0)
+        self._slow = _TTL(10.0)
         self._by_version: dict[str, tuple[Any, Any]] = {}
         self._vlock = threading.Lock()
 
@@ -111,29 +112,79 @@ class Store:
 
     # ------------------------------------------------------------------ shared shaping
 
+    def answer_models(self, conn) -> dict:
+        """Which models wrote the answers in this schema (cached 30 s); ``stub-*`` = the test stub."""
+        def make():
+            if "model" not in self.columns(conn, self.R, "judge_answers"):
+                return {"models": [], "any_stub": False, "all_stub": False}
+            rows = conn.execute(f"SELECT DISTINCT model FROM {self.R}.judge_answers").fetchall()
+            ms = sorted(r["model"] for r in rows if r["model"])
+            stub = [P.is_stub(m) for m in ms]
+            return {"models": ms, "any_stub": any(stub), "all_stub": bool(ms) and all(stub)}
+        return self._meta.get(("models", self.R), make)
+
     def _answer_causes(self, conn, rows: list[dict]) -> dict:
-        """(batch_id, patient_id, criterion_id) -> the applied model answer, for changes with trigger 'answer'."""
+        """Answers behind changes with trigger 'answer'.
+
+        New stream schema: ``status_changes.answer_grp`` + ``answer_requests`` point at the exact answers
+        (key ``("grp", patient_id, answer_grp)``). Older schemas: matched on (batch, patient, criterion).
+        """
         want = [r for r in rows if r.get("trigger") in ("answer", "judge")]
-        if not want or not ({"batch_id", "patient_id", "criterion_id", "outcome"}
-                            <= self.columns(conn, self.R, "judge_answers")):
+        ja = self.columns(conn, self.R, "judge_answers")
+        if not want or not ja:
+            return {}
+        if "answer_grp" in self.columns(conn, self.R, "status_changes") and {"grp", "request_id"} <= ja:
+            want = [r for r in want if r.get("answer_grp") is not None]
+            if not want:
+                return {}
+            res = conn.execute(
+                f"SELECT patient_id, grp, request_id, criterion_id, verdict, model, tier, outcome "
+                f"FROM {self.R}.judge_answers WHERE patient_id = ANY(%s) AND grp = ANY(%s)",
+                (list({r["patient_id"] for r in want}), list({r["answer_grp"] for r in want}))).fetchall()
+            out: dict = defaultdict(list)
+            for x in res:
+                out[("grp", x["patient_id"], x["grp"])].append(x)
+            return dict(out)
+        if not {"batch_id", "patient_id", "criterion_id", "outcome"} <= ja:
             return {}
         res = conn.execute(
             f"SELECT batch_id, patient_id, criterion_id, verdict, model, tier FROM {self.R}.judge_answers "
             f"WHERE patient_id = ANY(%s) AND batch_id = ANY(%s) AND outcome = 'applied'",
             (list({r["patient_id"] for r in want}), list({r["batch_id"] for r in want}))).fetchall()
-        return {(a["batch_id"], a["patient_id"], a["criterion_id"]): a for a in res}
+        return {(a["batch_id"], a["patient_id"], a["criterion_id"]): [a] for a in res}
+
+    @staticmethod
+    def _answers_of_change(r: dict, crits: list[str], answers: dict) -> list[dict]:
+        if r.get("answer_grp") is not None:
+            got = answers.get(("grp", r["patient_id"], r["answer_grp"]), [])
+            reqs = {x for x in (r.get("answer_requests") or "").split("|") if x}
+            if reqs:
+                return [x for x in got if x["request_id"] in reqs]
+            return [x for x in got if x["criterion_id"] in crits]
+        for c in crits:
+            hit = answers.get((r.get("batch_id"), r["patient_id"], c))
+            if hit:
+                return hit
+        return []
 
     def _change(self, r: dict, trials: dict | None = None, answers: dict | None = None) -> dict:
         kind = P.change_kind(r["from_status"], r["to_status"])
         ev = None
         crits = [c for c in (r.get("criteria") or "").split("|") if c]
-        a = None
-        if answers and crits:
-            a = next((answers.get((r.get("batch_id"), r["patient_id"], c)) for c in crits
-                      if (r.get("batch_id"), r["patient_id"], c) in answers), None)
-        if a is not None:
+        got = self._answers_of_change(r, crits, answers) if answers else []
+        if got:
+            models = sorted({x.get("model") for x in got if x.get("model")})
+            tiers = sorted({x.get("tier") for x in got if x.get("tier")})
+            if len(got) > 1:
+                what = ", ".join(f"{_short(x['criterion_id'])} {x['verdict']}" for x in got)
+            else:
+                what = str(got[0]["verdict"])
+            plural = "s" if len(got) > 1 else ""
             ev = {"event_id": None, "kind": "answer", "code": None,
-                  "text": f"Model answer: {a['verdict']} ({', '.join(x for x in (a.get('model'), a.get('tier')) if x)})"}
+                  "stub": any(P.is_stub(m) for m in models),
+                  "text": f"Model answer{plural}: {what} ({', '.join(models + tiers)})"}
+        elif r.get("trigger") in ("answer", "judge"):
+            ev = {"event_id": None, "kind": "answer", "code": None, "stub": None, "text": "Model answer"}
         elif r.get("event_id") or r.get("event_kind"):
             ev = {"event_id": r.get("event_id"), "kind": r.get("event_kind"), "code": r.get("event_code"),
                   "text": P.event_text(r.get("event_kind"), r.get("display"), r.get("value_num"),
@@ -146,7 +197,7 @@ class Store:
             "from_state": P.state_of(r["from_status"]), "to_state": P.state_of(r["to_status"]),
             "change": kind, "change_label": P.CHANGE_LABELS[kind],
             "trigger": r.get("trigger"), "trigger_label": P.TRIGGER_LABELS.get(r.get("trigger"), r.get("trigger")),
-            "criteria": [c for c in (r.get("criteria") or "").split("|") if c],
+            "criteria": crits,
             "event": ev,
         }
         if trials is not None:
@@ -162,28 +213,33 @@ class Store:
         return {**body, "server_time": P.iso(datetime.now(timezone.utc)), "version": list(map(P.iso, ver))}
 
     def _answers_total(self, conn) -> dict:
-        """How many judge answers came back (and what happened to them), when the stream writes answers."""
-        bm = self.columns(conn, self.R, "batch_metrics")
-        for c in ANSWER_METRIC_COLUMNS:
-            if c in bm:
-                n = conn.execute(f"SELECT coalesce(sum({c}),0)::bigint AS n FROM {self.R}.batch_metrics").fetchone()["n"]
-                return {"answered": int(n), "source": f"batch_metrics.{c}"}
-        for t in ANSWER_TABLES:
-            cols = self.columns(conn, self.R, t)
-            if not cols:
-                continue
+        """Answers that came back (applied / arrived stale) and tasks superseded before judging."""
+        R = self.R
+        out: dict = {"answered": None, "source": None}
+        bm = self.columns(conn, R, "batch_metrics")
+        if {"answers_applied", "answers_stale"} <= bm:
+            r = conn.execute(f"SELECT coalesce(sum(answers_applied),0)::bigint AS a, "
+                             f"coalesce(sum(answers_stale),0)::bigint AS s FROM {R}.batch_metrics").fetchone()
+            out = {"applied": int(r["a"]), "stale": int(r["s"]), "answered": int(r["a"] + r["s"]),
+                   "source": "batch_metrics"}
+        else:
+            cols = self.columns(conn, R, "judge_answers")
             if {"batch_id", "outcome"} <= cols:
-                by = self._answer_outcomes(conn, t)
-                return {"answered": sum(by.values()), "by_outcome": dict(by.most_common()),
-                        "applied": by.get("applied", 0), "source": t}
-            n = conn.execute(f"SELECT count(*) AS n FROM {self.R}.{t}").fetchone()["n"]
-            return {"answered": int(n), "source": t}
-        jr = self.columns(conn, self.R, "judge_requests")
-        for c in ANSWER_FLAG_COLUMNS:
-            if c in jr:
-                n = conn.execute(f"SELECT count({c}) AS n FROM {self.R}.judge_requests").fetchone()["n"]
-                return {"answered": int(n), "source": f"judge_requests.{c}"}
-        return {"answered": None, "source": None}
+                by = self._answer_outcomes(conn, "judge_answers")
+                out = {"answered": sum(by.values()), "applied": by.get("applied", 0), "stale": by.get("stale", 0),
+                       "by_outcome": dict(by.most_common()), "source": "judge_answers"}
+            elif cols:
+                n = conn.execute(f"SELECT count(*) AS n FROM {R}.judge_answers").fetchone()["n"]
+                out = {"answered": int(n), "source": "judge_answers"}
+        if "status" in self.columns(conn, R, "judge_tasks"):
+            # a full count of judge_tasks (760k rows at full scale) costs ~60 ms: refresh at most every 10 s
+            r = self._slow.get(("tasks", R), lambda: conn.execute(
+                f"SELECT count(*) AS n, count(*) FILTER (WHERE status = 'superseded') AS sup, "
+                f"count(*) FILTER (WHERE status = 'answered') AS ans FROM {R}.judge_tasks").fetchone())
+            out.update({"tasks": r["n"], "tasks_answered": r["ans"], "superseded": r["sup"]})
+        if out.get("answered") is not None:
+            out.update(self.answer_models(conn))
+        return out
 
     def _answer_outcomes(self, conn, table: str) -> Counter:
         """Answer counts by outcome, counted incrementally by batch (only new batches are re-read)."""
@@ -367,6 +423,9 @@ class Store:
     def _featured(self, conn) -> list[dict]:
         """Patients with the most 'candidate -> ruled out because of a new record' moments (lab results first)."""
         R = self.R
+        # patients whose records are loaded come first (the timeline needs them)
+        has_ev = (f"(EXISTS (SELECT 1 FROM {self.E}.events e WHERE e.patient_id = m.patient_id)) DESC, "
+                  if self.has_events(conn) else "")
         rows = conn.execute(
             f"WITH m AS (SELECT patient_id, count(*) FILTER (WHERE event_kind = 'observation') AS by_lab, "
             f"count(*) AS n FROM {R}.status_changes WHERE from_status IN {CAND} AND to_status = 'ineligible' "
@@ -374,7 +433,7 @@ class Store:
             f"c AS (SELECT patient_id, count(*) AS cand FROM {R}.pair_status WHERE status IN {CAND} GROUP BY 1) "
             f"SELECT m.patient_id, m.by_lab, m.n FROM m JOIN c USING (patient_id) "
             f"JOIN {R}.patients p USING (patient_id) WHERE p.death_date IS NULL "
-            f"ORDER BY least(m.by_lab, 10) DESC, c.cand DESC, m.n DESC LIMIT 15").fetchall()
+            f"ORDER BY {has_ev}least(m.by_lab, 10) DESC, c.cand DESC, m.n DESC LIMIT 15").fetchall()
         return [{"patient_id": r["patient_id"], "moments": {"ruled_out_by_record": r["n"], "by_lab": r["by_lab"]}}
                 for r in rows]
 
@@ -449,6 +508,7 @@ class Store:
                     out[r["criterion_id"]] = {k: P.iso(a.get(k)) for k in
                                               ("verdict", "confidence", "tier", "model", "evidence", "outcome",
                                                "answered_at") if a.get(k) is not None}
+                    out[r["criterion_id"]]["stub"] = P.is_stub(a.get("model"))
                 return out
         return None
 
@@ -467,7 +527,7 @@ class Store:
         nct = r["nct_id"]
         failed = []
         for item in r.get("failed_criteria") or []:
-            cid, result, evs = (list(item) + [None, None, None])[:3]
+            cid, result, evs, ev_total = (list(item) + [None, None, None, None])[:4]
             c = self._criterion(cid, crit)
             expr = (self.ref.rules.get(cid) or {}).get("expr")
             ev_out = []
@@ -480,11 +540,21 @@ class Store:
             if any(ev.get("atom") == "deceased" or "died" in str(ev.get("reason", "")) for ev in evs or []):
                 why = "Patient died"
             failed.append({**c, "result": result, "why": why, "evidence": ev_out,
+                           "evidence_total": ev_total if isinstance(ev_total, int) else len(ev_out),
                            "answer": (answers or {}).get(cid)})
         groups: dict[str, list] = defaultdict(list)
+        pending_ev = r.get("pending_evidence") if isinstance(r.get("pending_evidence"), dict) else None
         for item in r.get("pending_criteria") or []:
             cid, kind = (list(item) + [None, None])[:2]
-            groups[kind or "?"].append({**self._criterion(cid, crit), "answer": (answers or {}).get(cid)})
+            pev = []
+            if pending_ev and cid in pending_ev:
+                expr = (self.ref.rules.get(cid) or {}).get("expr")
+                for ev in pending_ev[cid] or []:
+                    e = P.evidence_text(ev)
+                    e["threshold"] = P.threshold_for(expr, ev)
+                    pev.append(e)
+            groups[kind or "?"].append({**self._criterion(cid, crit), "answer": (answers or {}).get(cid),
+                                        "evidence": pev})
         pending_groups = [{"kind": k, "label": P.KIND_LABELS.get(k, k), "items": groups[k]}
                           for k in P.KIND_ORDER + sorted(set(groups) - set(P.KIND_ORDER)) if k in groups]
         t = trials.get(nct) or {}
@@ -672,6 +742,12 @@ class Store:
         return {"registry": self.ref.registry, "population": self.ref.population,
                 "stream_perf": self.ref.stream_perf}
 
+    def meta(self) -> dict:
+        """What every page needs to know about the schema (for the stub-answer banner)."""
+        with self.pool.connection() as conn:
+            return {"schema": self.R, "events_schema": self.E, "events_table": self.has_events(conn),
+                    "answers": self.answer_models(conn)}
+
     def health(self) -> dict:
         with self.pool.connection() as conn:
             ok = conn.execute("SELECT 1 AS ok").fetchone()["ok"] == 1
@@ -705,6 +781,11 @@ def monthly_counts(deltas: list[dict], clock) -> list[dict]:
             break
         cur = _next_month(cur)
     return res
+
+
+def _short(cid: str) -> str:
+    p = str(cid).split(":")
+    return f"{p[1]}:{p[2]}" if len(p) >= 3 else str(cid)
 
 
 def _next_month(ym: str) -> str:
