@@ -2,7 +2,8 @@
 
 * No-facts shortcut (``shortcut_no_facts``): a request whose fact view has no recorded
   fact gets ``not_met`` (exclusion) / ``unknown`` (inclusion) without a model call.
-* Answer cache: key = (criterion text hash, facts_hash, prompt version). The
+* Answer cache: key = (criterion text hash, facts_hash, prompt version, service key =
+  local model, cloud model, escalation policy, shortcut). The
   same criterion text with the same relevant facts gets the same answer, across
   patients and trials. (``facts_hash`` covers neither age/sex nor the request
   time; see :mod:`ctm.judge.facts`.)
@@ -40,7 +41,14 @@ from .prompt import PROMPT_VERSION
 
 
 class AnswerCache:
-    """SQLite answer cache keyed by (criterion text hash, facts_hash, prompt version)."""
+    """SQLite answer cache keyed by (criterion text hash, facts_hash, prompt version, service key).
+
+    The service key names the tiers that can produce an answer (local model, cloud model, escalation
+    policy, shortcut; :meth:`JudgeService.service_key`). Without it a cache shared by two configurations
+    would serve, for example, a Haiku answer to a service that re-checks with Sonnet, or an unchecked
+    local rule-out to a service that re-checks rule-outs. (Table ``answers_v2``; the old table
+    ``answers`` without the service key is left alone and never read.)
+    """
 
     def __init__(self, path: str | Path | None):
         self.path = str(path) if path else ":memory:"
@@ -48,36 +56,36 @@ class AnswerCache:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._lock = threading.Lock()
-        self._db.execute("CREATE TABLE IF NOT EXISTS answers (text_hash TEXT, facts_hash TEXT, prompt_version TEXT, "
-                         "verdict TEXT, confidence REAL, tier TEXT, model TEXT, evidence TEXT, created TEXT, "
-                         "PRIMARY KEY (text_hash, facts_hash, prompt_version))")
+        self._db.execute("CREATE TABLE IF NOT EXISTS answers_v2 (text_hash TEXT, facts_hash TEXT, prompt_version TEXT, "
+                         "service TEXT, verdict TEXT, confidence REAL, tier TEXT, model TEXT, evidence TEXT, "
+                         "created TEXT, PRIMARY KEY (text_hash, facts_hash, prompt_version, service))")
         self._db.commit()
         self.hits = 0
         self.misses = 0
 
-    def get(self, req: JudgeRequest, prompt_version: str = PROMPT_VERSION) -> dict | None:
+    def get(self, req: JudgeRequest, prompt_version: str = PROMPT_VERSION, service: str = "") -> dict | None:
         with self._lock:
-            row = self._db.execute("SELECT verdict, confidence, tier, model, evidence FROM answers WHERE "
-                                   "text_hash=? AND facts_hash=? AND prompt_version=?",
-                                   (req.cache_key_text, req.facts_hash, prompt_version)).fetchone()
+            row = self._db.execute("SELECT verdict, confidence, tier, model, evidence FROM answers_v2 WHERE "
+                                   "text_hash=? AND facts_hash=? AND prompt_version=? AND service=?",
+                                   (req.cache_key_text, req.facts_hash, prompt_version, service)).fetchone()
         if row is None:
             self.misses += 1
             return None
         self.hits += 1
         return {"verdict": row[0], "confidence": row[1], "tier": row[2], "model": row[3], "evidence": row[4]}
 
-    def put(self, req: JudgeRequest, a: JudgeAnswer) -> None:
+    def put(self, req: JudgeRequest, a: JudgeAnswer, service: str = "") -> None:
         if a.tier == "cache" or a.verdict is None:
             return
         with self._lock:
-            self._db.execute("INSERT OR REPLACE INTO answers VALUES (?,?,?,?,?,?,?,?,?)",
-                             (req.cache_key_text, req.facts_hash, a.prompt_version, a.verdict, a.confidence,
+            self._db.execute("INSERT OR REPLACE INTO answers_v2 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                             (req.cache_key_text, req.facts_hash, a.prompt_version, service, a.verdict, a.confidence,
                               a.tier, a.model, a.evidence, a.answered_at))
             self._db.commit()
 
     def __len__(self) -> int:
         with self._lock:
-            return self._db.execute("SELECT count(*) FROM answers").fetchone()[0]
+            return self._db.execute("SELECT count(*) FROM answers_v2").fetchone()[0]
 
 
 @dataclass
@@ -134,6 +142,14 @@ class JudgeService:
     cloud_quota: Callable[[int], int] | None = None   # how many escalations may go to the cloud now
     on_cloud_skip: str = "local"           # "local": keep the local answer; "unknown": answer unknown
 
+    def service_key(self) -> str:
+        """What can answer in this configuration (part of the cache key)."""
+        loc = getattr(self.local, "model", None) if self.local is not None else None
+        cld = getattr(self.cloud, "model", None) if self.cloud is not None else None
+        pol = self.policy.to_dict()
+        return (f"local={loc or '-'};cloud={cld or '-'};policy={pol['signal']}:{pol['threshold']}:"
+                f"{','.join(pol['escalate_verdicts'])};shortcut={int(self.shortcut_no_facts)}")
+
     def _ask_cloud(self, ereqs: list[JudgeRequest]) -> list[ModelReply]:
         """Cloud replies in order; a refused (spend guard) or failed call becomes an unusable reply."""
         if self.cloud_mode == "batch":
@@ -179,13 +195,14 @@ class JudgeService:
 
     def judge(self, reqs: Iterable[JudgeRequest]) -> list[JudgeAnswer]:
         reqs = list(reqs)
+        skey = self.service_key()
         out: dict[int, JudgeAnswer] = {}
         todo: list[int] = []
         seen: dict[tuple[str, str], int] = {}
         dup: dict[int, int] = {}
         for i, r in enumerate(reqs):
             t0 = time.perf_counter()
-            c = self.cache.get(r, self.prompt_version) if self.cache is not None else None
+            c = self.cache.get(r, self.prompt_version, skey) if self.cache is not None else None
             if c is not None:
                 out[i] = JudgeAnswer.for_request(r, verdict=c["verdict"], confidence=c["confidence"], tier="cache",
                                                  model=c["model"], evidence=c["evidence"],
@@ -237,7 +254,7 @@ class JudgeService:
                 out[i] = a
         for i in todo:
             if i in out and self.cache is not None and "cloud_skipped" not in out[i].extra:
-                self.cache.put(reqs[i], out[i])
+                self.cache.put(reqs[i], out[i], skey)
         for i, j in dup.items():
             src = out[j]
             out[i] = JudgeAnswer.for_request(reqs[i], verdict=src.verdict, confidence=src.confidence, tier="cache",

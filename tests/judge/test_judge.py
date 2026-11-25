@@ -204,3 +204,38 @@ def test_rule_out_escalation_depends_on_kind():
     assert pol.trust(exc, ModelReply("not_met", 1.0, "", 1, signal=hi))[0]
     assert not pol.trust(inc, ModelReply("not_met", 1.0, "", 1, signal=hi))[0]  # would rule out
     assert pol.trust(inc, ModelReply("met", 1.0, "", 1, signal=hi))[0]
+
+
+def test_haiku_params_thinking_disabled_and_no_sampling(tmp_path):
+    guard = SpendGuard(tmp_path / "l.jsonl", 1.0)
+    p = CloudClient(guard, client_factory=lambda: None, model="claude-haiku-5-5").params(_req(1))
+    assert p["model"] == "claude-haiku-5-5" and p["thinking"] == {"type": "disabled"}
+    assert p["output_config"] == {"effort": "low"}
+    assert not {"temperature", "top_p", "top_k"} & set(p)
+    assert p["system"][0]["cache_control"] == {"type": "ephemeral"}
+    s = CloudClient(guard, client_factory=lambda: None).params(_req(1))
+    assert s["model"] == "claude-sonnet-5-5" and s["thinking"] == {"type": "between_tools"}
+    with pytest.raises(ValueError):
+        CloudClient(guard, client_factory=lambda: None, model="claude-haiku-5-5-20990101")
+
+
+def test_cache_never_serves_another_models_answer(tmp_path):
+    class Named(FakeCloud):
+        def __init__(self, model, verdict):
+            super().__init__()
+            self.model, self.verdict = model, verdict
+
+        def ask_many(self, reqs, concurrency=4):
+            self.calls += [r.request_id for r in reqs]
+            return [ModelReply(self.verdict, 0.9, self.model, 1.0, model=self.model) for _ in reqs]
+
+    path = tmp_path / "cache.sqlite"
+    haiku = Named("claude-haiku-5-5", "met")
+    sonnet = Named("claude-sonnet-5-5", "not_met")
+    a = JudgeService(None, haiku, AnswerCache(path), EscalationPolicy("always")).judge([_req(1, fh="x")])[0]
+    assert a.model == "claude-haiku-5-5" and a.tier == "cloud"
+    b = JudgeService(None, sonnet, AnswerCache(path), EscalationPolicy("always")).judge([_req(2, fh="x")])[0]
+    assert b.model == "claude-sonnet-5-5" and b.tier == "cloud" and sonnet.calls == ["r2"]
+    # the same configuration again: served from the cache, with the original model recorded
+    c = JudgeService(None, haiku, AnswerCache(path), EscalationPolicy("always")).judge([_req(3, fh="x")])[0]
+    assert c.tier == "cache" and c.model == "claude-haiku-5-5" and haiku.calls == ["r1"]

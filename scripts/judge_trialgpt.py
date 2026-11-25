@@ -3,6 +3,8 @@
     python scripts/judge_trialgpt.py prepare
     python scripts/judge_trialgpt.py local   [--concurrency 4] [--samples 0]   # Ollama qwen3, resumable
     python scripts/judge_trialgpt.py cloud   --max-usd 8 [--mode batch]        # Sonnet 5.5, resumable
+    python scripts/judge_trialgpt.py cloud   --max-usd 2.9 --model claude-haiku-5-5 [--split test]
+                                             # Haiku 5.5 -> cloud{_pv}_haiku.jsonl (analysis: scripts/judge_haiku.py)
     python scripts/judge_trialgpt.py analyze                                    # dev: choose policy; test: report
 
 One annotation (id 883) has an empty criterion text and is dropped too (1,005 rows are scored).
@@ -127,14 +129,15 @@ def cmd_cloud(args) -> None:
     from ctm.convert.llm import SpendGuard
     from ctm.judge.clients import CloudClient
 
-    rows = [r for r in _reqs() if r["gold"] is not None]
-    out = OUT / f"cloud{_sfx()}.jsonl"
+    rows = [r for r in _reqs() if r["gold"] is not None and (not args.split or r["split"] == args.split)]
+    msfx = "" if args.model == "claude-sonnet-5-5" else "_" + args.model.split("-")[1]
+    out = OUT / f"cloud{_sfx()}{msfx}.jsonl"
     done = {x["request_id"] for x in _rj(out)}
     rows = [r for r in rows if r["request_id"] not in done]
     if args.limit:
         rows = rows[: args.limit]
     guard = SpendGuard(LEDGER, args.max_usd)
-    cl = CloudClient(guard, purpose="judge:trialgpt", prompt_version=PV)
+    cl = CloudClient(guard, purpose="judge:trialgpt" + msfx.replace("_", ":"), prompt_version=PV, model=args.model)
     reqs = [JudgeRequest.from_dict(r) for r in rows]
     print(f"{len(reqs)} cloud calls ({args.mode}); judge ledger ${guard.total():.4f}")
     reps = cl.ask_batch(reqs) if args.mode == "batch" else cl.ask_many(reqs, concurrency=args.concurrency)
@@ -143,6 +146,7 @@ def cmd_cloud(args) -> None:
             f.write(json.dumps({"request_id": r["request_id"], "verdict": rep.verdict, "confidence": rep.confidence,
                                 "evidence": rep.evidence, "latency_ms": rep.latency_ms, "tokens_in": rep.tokens_in,
                                 "tokens_out": rep.tokens_out, "cost_usd": rep.cost_usd, "mode": args.mode,
+                                "model": args.model, "usage": rep.signal.get("usage"),
                                 "error": rep.error}) + "\n")
     print(f"done; judge ledger ${guard.total():.4f}")
 
@@ -302,6 +306,8 @@ def main() -> None:
     p.add_argument("--mode", choices=("batch", "ordinary"), default="batch")
     p.add_argument("--concurrency", type=int, default=4)
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--model", default="claude-sonnet-5-5", choices=("claude-sonnet-5-5", "claude-haiku-5-5"))
+    p.add_argument("--split", choices=("dev", "test"), default=None)
     sub.add_parser("analyze")
     args = ap.parse_args()
     global PV

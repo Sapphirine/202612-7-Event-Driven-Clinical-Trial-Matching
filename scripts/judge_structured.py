@@ -2,6 +2,8 @@
 
     python scripts/judge_structured.py run --n 200 --max-usd 8      # local + cloud (batch)
     python scripts/judge_structured.py report                        # agreement, review sheet
+    python scripts/judge_structured.py --prompt-version judge-v2 cloud --model claude-haiku-5-5 --max-usd 2.9
+        # another cloud model on exactly the requests of answers{_pv}.jsonl -> answers{_pv}_haiku.jsonl
 
 Inputs: data/processed/judge/r4/sample_requests.jsonl (written by jobs/10_judge_requests.py).
 Outputs: data/processed/judge/structured/{answers.jsonl, report.json, review.md}
@@ -58,6 +60,31 @@ def cmd_run(args) -> None:
                                 "cloud": {"verdict": b.verdict, "confidence": b.confidence, "evidence": b.evidence,
                                           "cost_usd": b.cost_usd, "tokens_in": b.tokens_in, "tokens_out": b.tokens_out}},
                                ensure_ascii=False) + "\n")
+    print(f"{len(reqs)} done; judge ledger ${cl.guard.total():.4f}")
+
+
+def cmd_cloud(args) -> None:
+    """Another cloud model on exactly the same requests as answers{_pv}.jsonl (batch)."""
+    from ctm.convert.llm import SpendGuard
+    from ctm.judge.clients import CloudClient
+    from ctm.judge.contract import JudgeRequest
+
+    rows = [json.loads(x) for x in (OUT / f"answers{_sfx()}.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    msfx = "_" + args.model.split("-")[1]
+    out = OUT / f"answers{_sfx()}{msfx}.jsonl"
+    if out.exists():
+        print(f"{out} exists; not asking again")
+        return
+    reqs = [JudgeRequest.from_dict(r["request"]) for r in rows]
+    cl = CloudClient(SpendGuard(LEDGER, args.max_usd), purpose="judge:structured" + msfx.replace("_", ":"),
+                     prompt_version=PV, model=args.model)
+    reps = cl.ask_batch(reqs)
+    with out.open("w", encoding="utf-8") as f:
+        for r, b in zip(reqs, reps):
+            f.write(json.dumps({"request_id": r.request_id, "verdict": b.verdict, "confidence": b.confidence,
+                                "evidence": b.evidence, "cost_usd": b.cost_usd, "tokens_in": b.tokens_in,
+                                "tokens_out": b.tokens_out, "latency_ms": b.latency_ms, "usage": b.signal.get("usage"),
+                                "model": args.model, "error": b.error}, ensure_ascii=False) + "\n")
     print(f"{len(reqs)} done; judge ledger ${cl.guard.total():.4f}")
 
 
@@ -143,12 +170,15 @@ def main() -> None:
     p.add_argument("--max-usd", type=float, required=True)
     p.add_argument("--mode", choices=("batch", "ordinary"), default="batch")
     sub.add_parser("report")
+    p = sub.add_parser("cloud")
+    p.add_argument("--model", default="claude-haiku-5-5", choices=("claude-sonnet-5-5", "claude-haiku-5-5"))
+    p.add_argument("--max-usd", type=float, required=True)
     p = sub.add_parser("empty")
     p.add_argument("--max-usd", type=float, required=True)
     args = ap.parse_args()
     global PV
     PV = args.prompt_version
-    {"run": cmd_run, "report": cmd_report, "empty": cmd_empty}[args.cmd](args)
+    {"run": cmd_run, "report": cmd_report, "empty": cmd_empty, "cloud": cmd_cloud}[args.cmd](args)
 
 
 if __name__ == "__main__":

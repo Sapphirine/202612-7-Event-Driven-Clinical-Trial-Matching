@@ -1,4 +1,4 @@
-"""Model clients for judging: local Ollama (qwen3) and cloud Claude Sonnet 5.5.
+"""Model clients for judging: local Ollama (qwen3) and cloud Claude (Sonnet 5.5 by default; Haiku 5.5 selectable).
 
 Local: Ollama's native ``/api/chat`` on localhost with a JSON-schema ``format``
 (constrained output), thinking off (``think: false``), optional token logprobs
@@ -6,7 +6,8 @@ Local: Ollama's native ``/api/chat`` on localhost with a JSON-schema ``format``
 
 Cloud: the Anthropic SDK client of :mod:`ctm.convert.llm` (key from ``.env``,
 ``https://api.anthropic.com`` explicitly, ``ANTHROPIC_BASE_URL`` ignored),
-thinking off (``between_tools``), system prompt cached; ordinary calls or the
+thinking off (Sonnet 5.5: ``between_tools``; Haiku 5.5: ``disabled``), effort low, no sampling
+parameters, system prompt cached (5 minutes); ordinary calls or the
 Batch API. Every cloud call is priced into a ledger and checked by a
 :class:`ctm.convert.llm.SpendGuard` first.
 """
@@ -152,14 +153,19 @@ class LocalClient:
 # ------------------------------------------------------------------------------------------- cloud
 
 
+CLOUD_MODELS = ("claude-sonnet-5-5", "claude-haiku-5-5")
+
+
 class CloudClient:
-    """Claude Sonnet 5.5 judge: ordinary calls (cached system prompt) or the Batch API."""
+    """Claude judge (``model`` in :data:`CLOUD_MODELS`): ordinary calls (cached system prompt) or the Batch API."""
 
     def __init__(self, guard: SpendGuard, client_factory: Callable[[], Any] | None = None,
                  model: str = DEFAULT_MODEL, max_tokens: int = 300, purpose: str = "judge",
                  prompt_version: str = PROMPT_VERSION):
         from ctm.convert.llm import make_client
 
+        if model not in CLOUD_MODELS:
+            raise ValueError(f"unknown cloud judge model {model!r}; one of {CLOUD_MODELS}")
         self.prompt_version = prompt_version
         self.guard = guard
         self._factory = client_factory or make_client
@@ -175,8 +181,13 @@ class CloudClient:
         return self._client
 
     def params(self, req: JudgeRequest) -> dict:
-        return request_params(self.model, SYSTEMS[self.prompt_version], user_message(req), self.max_tokens, ttl="5m",
-                              thinking="off", effort="low")
+        p = request_params(self.model, SYSTEMS[self.prompt_version], user_message(req), self.max_tokens, ttl="5m",
+                           thinking="off", effort="low")
+        if self.model.startswith("claude-haiku"):
+            # Haiku 5.5: "between_tools" returns a 400; thinking off is {"type": "disabled"} (accepted at
+            # effort low / medium / high). No temperature / top_p / top_k (non-default values 400).
+            p["thinking"] = {"type": "disabled"}
+        return p
 
     def _worst(self, req: JudgeRequest, batch: bool) -> float:
         return worst_case_usd(self.model, len(SYSTEMS[self.prompt_version]) // 3, len(user_message(req)) // 3 + 20, self.max_tokens,
