@@ -77,3 +77,41 @@ def test_trec_split_criteria_like_trialgpt():
     assert mod.split_criteria(inc, "inclusion") == ["Age 18 or older", "Histologically confirmed cancer"]
     exc = ": \n\n Pregnancy \n\n Exclusion Criteria: \n\n Prior chemotherapy"
     assert mod.split_criteria(exc, "exclusion") == ["Pregnancy", "Prior chemotherapy"]
+
+
+def test_split_drops_either_header_phrase_in_any_section():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("trec_rank", Path(__file__).resolve().parents[2] / "scripts" / "trec_rank.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    inc = "Adults \n\n Patients meeting none of the EXCLUSION CRITERIA below \n\n BMI over 30"
+    assert mod.split_criteria(inc, "inclusion") == ["Adults", "BMI over 30"]     # as TrialGPT's parse_criteria
+
+
+def test_trialgpt_graded_precision_and_extra_auroc():
+    from ctm.judge.ranking import per_topic
+
+    scores = {"t": {"A": 3.0, "B": 2.0, "C": 1.0, "D": 0.0}}
+    qrels = {"t": {"A": 2, "B": 1, "C": 0, "D": 1}}
+    v = per_topic(scores, qrels, k=2)["t"]
+    assert v["p@2_trialgpt"] == pytest.approx((2 + 1) / (2 * 2))          # sum r / (max R x k)
+    assert v["p@2_eligible"] == pytest.approx(0.5) and v["p@2_relevant"] == pytest.approx(1.0)
+    # excluded (B, D) vs rest (A, C) with the score negated: -2 vs (-3, -1) -> 1/2; -0 vs (-3, -1) -> 1
+    assert v["auroc_excluded_vs_rest_mean"] == pytest.approx((0.5 + 1.0) / 2)
+
+
+def test_bootstrap_ci_is_deterministic_and_brackets_the_mean():
+    from ctm.judge.ranking import bootstrap_ci, per_topic
+
+    scores = {f"t{i}": {"A": float(i % 3), "B": 1.0} for i in range(12)}
+    qrels = {f"t{i}": {"A": 2, "B": 1} for i in range(12)}
+    per = per_topic(scores, qrels)
+    ci1 = bootstrap_ci(per, n_boot=500, seed=1)
+    ci2 = bootstrap_ci(per, n_boot=500, seed=1)
+    assert ci1 == ci2
+    m = evaluate(scores, qrels)["ndcg@10"]
+    assert ci1["ndcg@10"][0] <= m <= ci1["ndcg@10"][1]
+    same = {f"t{i}": {"A": 1.0, "B": 0.0} for i in range(5)}
+    assert bootstrap_ci(per_topic(same, {t: {"A": 2, "B": 1} for t in same}), n_boot=100)["ndcg@10"] == [1.0, 1.0]

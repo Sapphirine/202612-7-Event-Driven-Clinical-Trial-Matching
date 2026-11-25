@@ -1,25 +1,37 @@
 """Trial-level aggregation of criterion verdicts and ranking metrics (TREC Clinical Trials evaluation).
 
+Checked (2026-11-25, read-only) against the public TrialGPT repository (github.com/ncbi-nlp/TrialGPT:
+``trialgpt_matching/TrialGPT.py``, ``trialgpt_ranking/rank_results.py``, ``trialgpt_ranking/TrialGPT.py``)
+and the paper (Jin et al., Nature Communications 2024, PMC11574183, Methods "Evaluation settings").
+
 Aggregations (criterion verdicts are ours: met / not_met / unknown, on the criterion TEXT):
 
-* :func:`trialgpt_linear_score` - the criterion-count part of TrialGPT-Ranking ("matching score", as in the
-  TrialGPT repository's ``trialgpt_ranking/rank_results.py``, reproduced from that code, not from a file in
-  this project): ``included / (included + not_included + no_info_inclusion)``, minus 1 if any inclusion is
-  not met, minus 1 if any exclusion is met. Our verdicts map to theirs as inclusion met -> included, not_met
-  -> not included, unknown -> not enough information; exclusion met -> excluded. TrialGPT's full ranking
-  score ADDS an LLM aggregation step (relevance + eligibility scores from a second prompt), which we do not
-  run; so this is TrialGPT's aggregation without its LLM part.
+* :func:`trialgpt_linear_score` - TrialGPT's "matching score" (``get_matching_score`` in rank_results.py):
+  ``included / (included + not_included + not_enough_info_inclusion + 1e-9)``, minus 1 if any inclusion is
+  "not included", minus 1 if any exclusion is "excluded"; "not applicable" inclusions are left out of the
+  fraction; exclusion labels other than "excluded" have no effect. Our verdicts map as: inclusion met ->
+  included, not_met -> not included, unknown -> not enough information; exclusion met -> excluded, not_met /
+  unknown -> no effect. Lost: our judge has no "not applicable", so an inclusion TrialGPT would call not
+  applicable (left out of the denominator) comes back as unknown (counted) or not_met (-1).
+  TrialGPT's FINAL ranking score is ``matching score + (relevance_score_R + eligibility_score_E) / 100``,
+  where R (0..100) and E (-R..R) come from a second GPT-4 prompt ("LLM aggregation") that sees the note, the
+  trial title, target conditions and summary, and the criterion-level predictions. We do not run that step,
+  so this is TrialGPT's linear part only, not its full ranking.
 * :func:`ours_score` - ours: a trial that any answer rules out (inclusion not_met or exclusion met) gets -1;
   otherwise the share of inclusion criteria answered met (unknown counts as not met).
 
-Metrics, per topic, then averaged over topics (as TREC / TrialGPT report them):
+Metrics, per topic, then averaged over topics:
 
-* NDCG@k with linear gains = the qrel label (0 not relevant, 1 excluded, 2 eligible; trec_eval's
-  ``ndcg_cut``), and P@k (relevance =
-  label 2 "eligible", and separately label >= 1). Ties in the score are handled **tie-aware**: the expected
-  value over all orders of tied trials (a tied block contributes its mean gain at each of its positions;
-  McSherry & Najork 2008), so the result does not depend on an arbitrary tie-break.
-* AUROC of the score for eligible (2) vs excluded (1), and eligible (2) vs not eligible (0 or 1); ties count 1/2.
+* NDCG@k with linear gains = the label r (0 irrelevant or unlabeled, 1 ineligible, 2 eligible), as the paper's
+  DCG formula (trec_eval's ``ndcg_cut`` does the same).
+* P@k as the paper defines it: ``sum of r over the top k / (max R x k)`` with max R = 2, i.e. graded
+  (``p@k_trialgpt``). Also two binary variants (relevant = label 2; relevant = label >= 1) for reference.
+* Ties in the score are handled **tie-aware**: the expected value over all orders of tied trials (a tied block
+  contributes its mean gain at each of its positions; McSherry & Najork 2008).
+* AUROC: the paper reports AUROC "for excluding ineligible clinical trials" as a binary task but does not say
+  which classes; we report three variants: eligible (2) vs ineligible (1); eligible vs the rest; and ineligible
+  (1) vs the rest with the score negated (low score = excluded). Ties count 1/2.
+* Unlabeled pairs are not used (the paper: "Patient-trial pairs with unlabeled eligibility are not included").
 """
 from __future__ import annotations
 
@@ -111,33 +123,72 @@ def evaluate(scores: dict[str, dict[str, float]], qrels: dict[str, dict[str, int
 
     Per-topic NDCG@k / P@k averaged over topics; AUROC per topic averaged over topics that have both
     classes, and pooled over all pairs."""
-    nd, p2, p1, au21, au2r = [], [], [], [], []
-    pool_pos, pool_ex, pool_rest = [], [], []
+    per = per_topic(scores, qrels, k)
+    out: dict = {"topics": len(per), "n_pairs": sum(v["_n"] for v in per.values())}
+    for m in METRICS(k):
+        xs = [v[m] for v in per.values() if v.get(m) is not None]
+        out[m] = round(sum(xs) / len(xs), 4) if xs else None
+    pool_pos, pool_ex = [], []
+    for t, sc in scores.items():
+        q = qrels.get(t, {})
+        pool_pos += [sc[x] for x in sc if q.get(x) == 2]
+        pool_ex += [sc[x] for x in sc if q.get(x) == 1]
+    out["auroc_eligible_vs_excluded_pooled"] = round(auroc(pool_pos, pool_ex), 4) if pool_pos and pool_ex else None
+    return out
+
+
+def METRICS(k: int = 10) -> tuple[str, ...]:
+    return (f"ndcg@{k}", f"p@{k}_trialgpt", f"p@{k}_eligible", f"p@{k}_relevant", "auroc_eligible_vs_excluded_mean",
+            "auroc_eligible_vs_rest_mean", "auroc_excluded_vs_rest_mean")
+
+
+def per_topic(scores: dict[str, dict[str, float]], qrels: dict[str, dict[str, int]], k: int = 10) -> dict[str, dict]:
+    """Every metric for every topic that has at least one labelled trial (None where undefined)."""
+    out = {}
     for t, sc in scores.items():
         q = qrels.get(t, {})
         pairs = [(sc[x], q[x]) for x in sc if x in q]
         if not pairs:
             continue
-        nd.append(ndcg_at_k(pairs, k))
-        p2.append(precision_at_k([(s, 1.0 if g == 2 else 0.0) for s, g in pairs], k))
-        p1.append(precision_at_k([(s, 1.0 if g >= 1 else 0.0) for s, g in pairs], k))
         pos = [s for s, g in pairs if g == 2]
         ex = [s for s, g in pairs if g == 1]
-        rest = [s for s, g in pairs if g != 2]
-        a = auroc(pos, ex)
-        if a is not None:
-            au21.append(a)
-        a = auroc(pos, rest)
-        if a is not None:
-            au2r.append(a)
-        pool_pos += pos
-        pool_ex += ex
-        pool_rest += rest
-    mean = lambda xs: round(sum(xs) / len(xs), 4) if xs else None  # noqa: E731
-    return {"topics": len(nd), f"ndcg@{k}": mean(nd), f"p@{k}_eligible": mean(p2), f"p@{k}_relevant": mean(p1),
-            "auroc_eligible_vs_excluded_mean": mean(au21), "auroc_eligible_vs_rest_mean": mean(au2r),
-            "auroc_eligible_vs_excluded_pooled": round(auroc(pool_pos, pool_ex), 4) if pool_pos and pool_ex else None,
-            "n_pairs": len(pool_pos) + len(pool_rest)}
+        rest2 = [s for s, g in pairs if g != 2]
+        rest1 = [-s for s, g in pairs if g != 1]
+        out[t] = {"_n": len(pairs), f"ndcg@{k}": ndcg_at_k(pairs, k),
+                  f"p@{k}_trialgpt": precision_at_k([(s, g / 2.0) for s, g in pairs], k),
+                  f"p@{k}_eligible": precision_at_k([(s, 1.0 if g == 2 else 0.0) for s, g in pairs], k),
+                  f"p@{k}_relevant": precision_at_k([(s, 1.0 if g >= 1 else 0.0) for s, g in pairs], k),
+                  "auroc_eligible_vs_excluded_mean": auroc(pos, ex), "auroc_eligible_vs_rest_mean": auroc(pos, rest2),
+                  "auroc_excluded_vs_rest_mean": auroc([-s for s in ex], rest1)}
+    return out
 
 
-__all__ = ["auroc", "evaluate", "ndcg_at_k", "ours_score", "precision_at_k", "trialgpt_linear_score"]
+def bootstrap_ci(per: dict[str, dict], k: int = 10, n_boot: int = 2000, seed: int = 6893,
+                 level: float = 0.95) -> dict[str, list[float] | None]:
+    """Percentile bootstrap over topics (topics resampled with replacement) for each topic-mean metric."""
+    import random
+
+    rng = random.Random(seed)
+    topics = sorted(per)
+    out: dict[str, list[float] | None] = {}
+    if not topics:
+        return out
+    lo_q, hi_q = (1 - level) / 2, 1 - (1 - level) / 2
+    for m in METRICS(k):
+        vals = [per[t][m] for t in topics]
+        if all(v is None for v in vals):
+            out[m] = None
+            continue
+        means = []
+        for _ in range(n_boot):
+            xs = [vals[rng.randrange(len(vals))] for _ in vals]
+            xs = [x for x in xs if x is not None]
+            if xs:
+                means.append(sum(xs) / len(xs))
+        means.sort()
+        out[m] = [round(means[int(lo_q * (len(means) - 1))], 4), round(means[int(hi_q * (len(means) - 1))], 4)]
+    return out
+
+
+__all__ = ["METRICS", "auroc", "bootstrap_ci", "evaluate", "ndcg_at_k", "ours_score", "per_topic",
+           "precision_at_k", "trialgpt_linear_score"]

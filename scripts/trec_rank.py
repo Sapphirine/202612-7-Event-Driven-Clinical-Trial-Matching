@@ -46,11 +46,16 @@ PREFIX_TOKENS = 766   # cached system prompt (measured: cache_read_input_tokens 
 
 
 def split_criteria(text: str, kind: str) -> list[str]:
-    """TrialGPT's split: paragraphs by blank line; drop the header and pieces under 5 characters."""
+    """TrialGPT's ``parse_criteria`` (trialgpt_matching/TrialGPT.py, checked): split on blank lines, strip, drop
+    any piece that contains "inclusion criteria" OR "exclusion criteria" (case-insensitive, in either section),
+    then drop pieces shorter than 5 characters; numbering from 0 per section over the kept pieces."""
     out = []
     for c in (text or "").split("\n\n"):
         c = c.strip()
-        if f"{kind} criteria" in c.lower() or len(c) < 5:
+        low = c.lower()
+        if "inclusion criteria" in low or "exclusion criteria" in low:
+            continue
+        if len(c) < 5:
             continue
         out.append(c)
     return out
@@ -225,7 +230,7 @@ def cmd_run(args) -> None:
 
 
 def cmd_score(args) -> None:
-    from ctm.judge.ranking import evaluate, ours_score, trialgpt_linear_score
+    from ctm.judge.ranking import bootstrap_ci, evaluate, ours_score, per_topic, trialgpt_linear_score
 
     topics = load_topics()
     pairs = pairs_for(args.option, topics)
@@ -253,6 +258,7 @@ def cmd_score(args) -> None:
                 continue
             sc[k[0]][k[1]] = fn(by_pair.get(k, []))
         rep[name] = evaluate(sc, qrels)
+        rep[name]["ci95_bootstrap_topics"] = bootstrap_ci(per_topic(sc, qrels), n_boot=args.n_boot, seed=args.seed)
     # reference at no cost: random order (every trial tied -> the tie-aware expected value of a random ranking)
     rep["random_order"] = evaluate({t: {x: 0.0 for x in q} for t, q in qrels.items()}, qrels)
     (OUT / f"score_{args.option.replace(':', '_')}.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
@@ -274,6 +280,8 @@ def main() -> None:
     p = sub.add_parser("score")
     p.add_argument("--option", required=True)
     p.add_argument("--allow-partial", action="store_true")
+    p.add_argument("--n-boot", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=6893)
     a = ap.parse_args()
     {"check": cmd_check, "dry-run": cmd_dry, "run": cmd_run, "score": cmd_score}[a.cmd](a)
 
