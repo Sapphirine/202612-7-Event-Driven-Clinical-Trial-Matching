@@ -38,8 +38,9 @@ from stream_full_rules import q, sh, spark  # noqa: E402
 
 
 def split(schema: str) -> dict:
-    rows = q(schema, "SELECT status, CASE WHEN status = 'ineligible' THEN 'ruled_out' WHEN to_confirm >= 3 THEN '3+' "
-                     "ELSE to_confirm::text END, count(*) FROM pair_status WHERE tracked GROUP BY 1, 2 ORDER BY 1, 2")
+    # items left = every pending item of the pair (pair_status.blocking), as in the offline replay and the web
+    rows = q(schema, "SELECT status, CASE WHEN status = 'ineligible' THEN 'ruled_out' WHEN blocking >= 3 THEN '3+' "
+                     "ELSE blocking::text END, count(*) FROM pair_status WHERE tracked GROUP BY 1, 2 ORDER BY 1, 2")
     out = {"tracked": 0, "ruled_out": 0, "candidates_by_items_left": {}}
     for st, b, n in rows:
         out["tracked"] += n

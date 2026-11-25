@@ -52,7 +52,8 @@ def drain(a, conn) -> int:
     if a.crash_after:
         at, _, n = a.crash_after.partition(":")
         crash = (at, int(n))
-    d = BatchDrain(conn, None if a.dry_run else producer(a.bootstrap or kafka_bootstrap()), a.topic, fn,
+    need_kafka = not a.dry_run or a.fetch_views
+    d = BatchDrain(conn, producer(a.bootstrap or kafka_bootstrap()) if need_kafka else None, a.topic, fn,
                    chunk_size=a.chunk_size, max_requests=a.max_requests, max_usd=a.max_usd,
                    usd_per_request=a.usd_per_request, patients=patients, max_to_confirm=a.max_to_confirm,
                    limit=a.limit, order=a.order, include_ruled_out=a.include_ruled_out,
@@ -60,7 +61,7 @@ def drain(a, conn) -> int:
                    log=lambda s: print(s, flush=True))
     t0 = time.time()
     if a.dry_run:
-        out = d.dry_run()
+        out = d.dry_run(one_per_pair=bool(a.one_per_pair or a.rounds), first=a.first, fetch_views=a.fetch_views)
         print("[drain] dry run (nothing sent) " + json.dumps(out), flush=True)
     elif a.one_per_pair or a.rounds:
         out = d.run_rounds(rounds=a.rounds, first=a.first, apply_timeout_s=a.apply_timeout)
@@ -89,11 +90,16 @@ def main(argv=None) -> int:
                         "fewer); 'stub' = ctm.match.judging:stub_judge_batch")
     d.add_argument("--patients-file", default=None, help="only these patient ids (one per line)")
     d.add_argument("--max-to-confirm", type=int, default=None,
-                   help="only pairs with at most N items left to confirm (all kinds)")
+                   help="only pairs with at most N items left: every pending item on the pair counts (text, "
+                        "rule-unknown, partial rule, human, unobservable, unclear polarity) = pair_status.blocking")
     d.add_argument("--limit", type=int, default=None, help="at most this many latest requests")
     d.add_argument("--include-ruled-out", action="store_true", help="also pairs already ruled out")
     d.add_argument("--chunk-size", type=int, default=1000, help="requests per judge call")
-    d.add_argument("--dry-run", action="store_true", help="send nothing; print what would be sent")
+    d.add_argument("--dry-run", action="store_true", help="send nothing; print what would be sent "
+                   "(with --one-per-pair: round 1 only)")
+    d.add_argument("--fetch-views", action="store_true",
+                   help="dry run: fetch the fact views first (stream must run; no judge call, no result changes) so "
+                        "the with-facts / zero-facts split and the paid count are exact")
     d.add_argument("--max-requests", type=int, default=None, help="budget: requests sent in total (this schema)")
     d.add_argument("--max-usd", type=float, default=None, help="budget: estimated dollars in total (this schema)")
     d.add_argument("--usd-per-request", type=float, default=0.00012,

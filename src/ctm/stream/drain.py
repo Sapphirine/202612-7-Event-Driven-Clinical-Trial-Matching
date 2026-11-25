@@ -59,7 +59,7 @@ def criterion_order(criterion_id: str, kind: str | None, n_facts: int | None, fi
     if first == "given":
         return given
     exc = (kind == "exclusion") or (kind is None and sec == "exc")
-    empty = not n_facts
+    empty = n_facts == 0  # unknown (view not fetched yet) counts as "has facts", which ~99% of tasks have
     cls = (3 if empty else 0) if exc else (1 if empty else 2)
     return (cls, *given)
 
@@ -98,23 +98,29 @@ class BatchDrain:
         return rows
 
     def select(self) -> list[tuple]:
-        """Latest pending requests: (patient, criterion, nct, hash, request_id, kind, ts, to_confirm, status)."""
+        """Latest pending requests: (patient, criterion, nct, hash, request_id, kind, ts, items_left, status,
+        n_facts, view_status).
+
+        ``items_left`` is ``pair_status.blocking``: on a candidate pair, every pending item of every kind (text,
+        rule-unknown, partial rule, human, unobservable, unclear polarity) - the same count as the offline replay's
+        "items left" and the web pages. (``pair_status.to_confirm`` counts only human / unobservable items.)
+        ``n_facts`` / ``view_status``: known once the task's fact view was fetched, else None."""
         where = ["l.request_id IS NOT NULL", "p.tracked"]
         params: list = []
         if not self.include_ruled_out:
             where.append("p.status <> 'ineligible'")
         if self.max_to_confirm is not None:
-            where.append("p.to_confirm <= %s")
+            where.append("p.blocking <= %s")
             params.append(self.max_to_confirm)
         if self.patients is not None:
             where.append("l.patient_id = ANY(%s)")
             params.append(self.patients)
         # pending: no task yet, or a task that is still open and not known to be stale
         where.append("(t.criterion_id IS NULL OR (t.status = 'open' AND coalesce(t.view_status, 'current') = 'current'))")
-        order = ("p.to_confirm, l.ts, l.patient_id, l.criterion_id" if self.order == "priority"
+        order = ("p.blocking, l.ts, l.patient_id, l.criterion_id" if self.order == "priority"
                  else "l.ts, l.patient_id, l.criterion_id")
         sql = ("SELECT l.patient_id, l.criterion_id, l.nct_id, l.facts_hash, l.request_id, l.criterion_kind, "
-               "extract(epoch FROM l.ts)::bigint, p.to_confirm, p.status "
+               "extract(epoch FROM l.ts)::bigint, p.blocking, p.status, t.n_facts, t.view_status "
                "FROM judge_latest l JOIN pair_status p ON p.patient_id = l.patient_id AND p.nct_id = l.nct_id "
                "LEFT JOIN judge_tasks t ON t.criterion_id = l.criterion_id AND t.facts_hash = l.facts_hash "
                f"WHERE {' AND '.join(where)} ORDER BY {order}")
@@ -123,24 +129,64 @@ class BatchDrain:
             params.append(self.limit)
         return self._q(sql, tuple(params))
 
-    def dry_run(self) -> dict:
+    def dry_run(self, one_per_pair: bool = False, first: str = "given", fetch_views: bool = False) -> dict:
+        """What would be sent; nothing is sent to the judge. ``fetch_views`` (needs the stream running) asks the
+        operator for the fact views first, so the with-facts / zero-facts split (and the likely-rule-out order) is
+        exact; it creates task rows and changes no result."""
         rows = self.select()
-        tasks = {(r[1], r[3]) for r in rows}
+        if fetch_views and rows:
+            self._ensure_tasks(rows)
+            self._fetch_views(rows)
+            rows = self.select()
         all_latest = self._q("SELECT count(*) FROM judge_latest")[0][0]
-        out = {"latest_requests_total": all_latest, "selected_requests": len(rows), "selected_tasks": len(tasks),
+        out = {"latest_requests_total": all_latest, "selected_requests": len(rows),
+               "selected_tasks": len({(r[1], r[3]) for r in rows}),
                "by_pair_status": dict(Counter(r[8] for r in rows)),
+               "items_left": "pair_status.blocking: every pending item of the pair, all kinds",
                "by_items_left": dict(sorted(Counter(_bucket(r[7]) for r in rows).items())),
                "by_kind": dict(Counter(r[5] for r in rows)),
-               "patients": len({r[0] for r in rows}), "pairs": len({(r[0], r[2]) for r in rows}),
-               # round mode: round 1 sends one request per pair (exact up to stale views); later rounds depend
-               # on the answers and cannot be known in advance
-               "one_per_pair_round1_requests": len({(r[0], r[2]) for r in rows}),
-               "one_per_pair_round1_est_usd": round(len({(r[0], r[2]) for r in rows}) * self.usd, 4),
-               "usd_per_request": self.usd, "est_usd": round(len(tasks) * self.usd, 4),
-               "already_sent_requests": self._sent()[0],
-               "filters": {"patients_file": None if self.patients is None else len(self.patients),
-                           "max_to_confirm": self.max_to_confirm, "limit": self.limit, "order": self.order,
-                           "include_ruled_out": self.include_ruled_out}}
+               "patients": len({r[0] for r in rows}), "pairs": len({(r[0], r[2]) for r in rows})}
+        if one_per_pair:
+            # round 1 only: one pending criterion per pair, distinct tasks; later rounds depend on the answers
+            sel = self.round1(rows, first)
+            out["mode"] = f"one_per_pair round 1 (first={first}); later rounds depend on the answers"
+            if first == "likely-rule-out" and any(r[9] is None for r in rows):
+                out["round1_order_note"] = ("fact counts unknown until views are fetched (--fetch-views): the "
+                                            "likely-rule-out choice used here assumes every task has facts; tasks "
+                                            "without facts are often shared between pairs, so the real round 1 can "
+                                            "differ a lot - use --fetch-views for the exact number")
+        else:
+            sel = rows
+            out["mode"] = "everything at once"
+        tasks: dict = {}
+        for r in sel:
+            k = (r[1], r[3])
+            if k not in tasks or (r[7] is not None and (tasks[k][7] is None or r[7] < tasks[k][7])):
+                tasks[k] = r
+        out["requests_to_send"] = len(tasks)
+        out["requests_to_send_by_items_left"] = dict(sorted(Counter(_bucket(r[7]) for r in tasks.values()).items()))
+        out["requests_to_send_by_kind"] = dict(Counter(r[5] for r in tasks.values()))
+        known = [r for r in tasks.values() if r[9] is not None]
+        if len(known) == len(tasks):
+            wf = sum(1 for r in known if r[9] > 0)
+            out["facts"] = {"with_facts": wf, "zero_facts": len(known) - wf,
+                            "with_facts_by_kind": dict(Counter(r[5] for r in known if r[9] > 0)),
+                            "zero_facts_by_kind": dict(Counter(r[5] for r in known if r[9] == 0)),
+                            "with_facts_by_items_left": dict(sorted(Counter(_bucket(r[7]) for r in known
+                                                                            if r[9] > 0).items()))}
+            out["paid_requests"] = wf
+            out["note"] = "zero-facts requests are answered without a model call by the judging service"
+        else:
+            out["facts"] = (f"unknown until views are fetched ({len(known)} of {len(tasks)} known; "
+                            f"--fetch-views with the stream running makes it exact)")
+            out["paid_requests"] = None
+        out.update({"usd_per_request": self.usd, "est_usd": round(len(tasks) * self.usd, 4),
+                    "est_usd_paid_only": (round(out["paid_requests"] * self.usd, 4)
+                                          if out["paid_requests"] is not None else None),
+                    "already_sent_requests": self._sent()[0],
+                    "filters": {"patients_file": None if self.patients is None else len(self.patients),
+                                "max_to_confirm (items left, all kinds)": self.max_to_confirm, "limit": self.limit,
+                                "order": self.order, "include_ruled_out": self.include_ruled_out}})
         if self.max_requests is not None or self.max_usd is not None:
             cap = len(tasks)
             if self.max_requests is not None:
@@ -151,6 +197,17 @@ class BatchDrain:
         return out
 
     # -- run --------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def round1(rows: list[tuple], first: str) -> list[tuple]:
+        """The rows round 1 of the round mode would pick: per pair, the first pending criterion by ``first``
+        (rows whose view is known not to be current are left out, as the round mode does)."""
+        by_pair: dict[tuple, list] = {}
+        for x in rows:
+            if x[10] is not None and x[10] != "current":
+                continue
+            by_pair.setdefault((x[0], x[2]), []).append(x)
+        return [min(xs, key=lambda x: criterion_order(x[1], x[5], x[9], first)) for xs in by_pair.values()]
 
     def _sent(self) -> tuple[int, float]:
         r = self._q("SELECT coalesce(sum(n_tasks), 0), coalesce(sum(est_usd), 0) FROM judge_chunks")[0]
@@ -379,7 +436,8 @@ class BatchDrain:
         return {"request_id": r[4], "patient_id": r[0], "trial_id": r[2], "criterion_id": k[0],
                 "criterion_text": text, "criterion_kind": kind or r[5], "ts": r[6], "facts_hash": k[1],
                 "facts": json.loads(zlib.decompress(bytes(fz))) if fz is not None else None,
-                "pair_to_confirm": r[7]}
+                # not in the contract: items left on the pair, all kinds (priority hint for the service)
+                "pair_blocking": r[7], "pair_to_confirm": r[7]}
 
     def _new_chunk(self, keys, reqs) -> int:
         with self.conn.cursor() as cur:
@@ -399,7 +457,7 @@ class BatchDrain:
     def _chunk_requests(self, cid: int) -> list[dict]:
         rows = self._q(
             "SELECT DISTINCT ON (t.criterion_id, t.facts_hash) l.patient_id, t.criterion_id, l.nct_id, t.facts_hash, "
-            "l.request_id, t.criterion_kind, extract(epoch FROM l.ts)::bigint, p.to_confirm, p.status, t.facts_z, "
+            "l.request_id, t.criterion_kind, extract(epoch FROM l.ts)::bigint, p.blocking, p.status, t.facts_z, "
             "c.text FROM judge_tasks t JOIN judge_latest l ON l.criterion_id = t.criterion_id "
             "AND l.facts_hash = t.facts_hash LEFT JOIN pair_status p ON p.patient_id = l.patient_id "
             "AND p.nct_id = l.nct_id LEFT JOIN criteria c ON c.criterion_id = t.criterion_id "
