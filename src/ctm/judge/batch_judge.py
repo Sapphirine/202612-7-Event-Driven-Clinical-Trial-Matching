@@ -128,6 +128,7 @@ class BatchJudgeConfig:
     list_scan: int = 500                            # batches looked at when resolving an intent without a batch id
     list_window_s: float = 6 * 3600                 # ... created within this long after the intent (if known)
     abandon_after_s: float = 120.0                  # an intent younger than this is never declared "not created"
+    est_usd_per_request: float | None = None        # override of the measured mean (x SAFETY) in the guard
 
     def client_for(self, guard: SpendGuard, model: str | None = None) -> CloudClient:
         if model == SONNET:
@@ -343,6 +344,8 @@ class BatchJudge:
         return t
 
     def _estimate(self, cl: CloudClient) -> float:
+        if self.cfg.est_usd_per_request and cl.model == self.cfg.model:
+            return self.cfg.est_usd_per_request
         return MEASURED_USD.get((cl.model, cl.thinking), None) or cl._worst(
             JudgeRequest("", "", "", "", "x" * 3000, "inclusion", 0, "", {}), True)
 
