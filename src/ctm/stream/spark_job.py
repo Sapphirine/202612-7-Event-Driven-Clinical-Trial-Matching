@@ -165,7 +165,7 @@ class _Progress:
 def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, init_state: str | None,
                 topic: str = EVENTS_TOPIC, max_offsets: int | None = 200_000, delay_s: int = 1,
                 min_partitions: int | None = None, trigger: str = "available_now", query_name: str = "match",
-                api: str = "row", log=print):
+                api: str = "row", log=print, request_rows: bool = True):
     from pyspark.sql import functions as F
 
     from ctm.store import sink
@@ -216,7 +216,7 @@ def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, in
         rows = tbl.to_pylist()
         try:
             m = sink.write_batch(conn, int(batch_id), rows, query_name=query_name, started_at=t0,
-                                 collect_ms=collect_ms)
+                                 collect_ms=collect_ms, request_rows=request_rows)
         except Exception:
             conn.rollback()
             raise
@@ -239,15 +239,31 @@ def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, in
     return w.start()
 
 
-def write_initial_rows(spark, rows_path: str, schema: str) -> dict:
+def write_initial_rows(spark, rows_path: str, schema: str, request_rows: bool = True) -> dict:
     """Send the initial-state rows (Parquet) to PostgreSQL as batch -1."""
     from ctm.store import sink
 
-    rows = spark.read.parquet(rows_path).toArrow().to_pylist()
+    from collections import Counter
+
+    import pyarrow.dataset as ds
+
+    # in parts of 200,000 rows: the initial rows of a large run (millions) do not fit in the driver at once
     conn = sink.connect(pg_dsn(), schema)
-    m = sink.write_batch(conn, -1, rows, query_name="initial_state")
+    parts = list(ds.dataset(rows_path, format="parquet").to_batches(batch_size=200_000))
+    carry: Counter = Counter()
+    tot = Counter()
+    m = {}
+    for i, b in enumerate(parts or [None]):
+        rows = b.to_pylist() if b is not None else []
+        last = i == max(0, len(parts) - 1)
+        m = sink.write_batch(conn, -1, rows, query_name="initial_state", request_rows=request_rows,
+                             replace=i == 0, metrics=last, carry=carry if last else None)
+        if not last:
+            carry.update(m["counters"])
+        for k in ("status_changes", "judge_requests", "pair_rows"):
+            tot[k] += m[k]
     conn.close()
-    return {k: m[k] for k in ("status_changes", "judge_requests", "pair_rows")}
+    return dict(tot)
 
 
 __all__ = ["build_initial_state", "spark_session", "start_query", "write_initial_rows", "IN_CONTAINER"]

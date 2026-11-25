@@ -79,6 +79,7 @@ OUTPUT_DDL = ("kind string, patient_id string, src string, seq int, nct_id strin
               "event_code string, facts_hash string, payload string, data binary")
 STATE_DDL = "blob binary, timer_ms long, pend string, digests string"
 ANSWER_KIND = "judge_answer"
+VIEW_KIND = "view_request"   # batch drain: "send me the fact view of (criterion, facts_hash)"; changes nothing
 
 
 def order_items(items: list[dict]) -> list[dict]:
@@ -204,6 +205,11 @@ class KeyProcessor:
         t0 = time.perf_counter()
         wm_s = self._wm(watermark_ms)
         extra = Counter()
+        views = [x for x in items if x.get("kind") == VIEW_KIND]
+        if views:
+            items = [x for x in items if x.get("kind") != VIEW_KIND]
+            if not items:
+                return self._views_only(pid, env, views, t0)
         events = [x for x in items if x.get("kind") != ANSWER_KIND]
         if env is None:  # a patient the initial state did not know: start empty at its first event
             if not events:  # only answers for an unknown patient: nothing to apply them to
@@ -222,7 +228,35 @@ class KeyProcessor:
         queue = list(env.pend) + order_items(items)
         pend, kts, nb = self._drain(s, queue, wm_s, extra, log, env.nb)
         self._advance(s, wm_s, pend)
-        return self._finish(s, env, pend, kts, extra, "i", t0, out0, log, nb)
+        res = self._finish(s, env, pend, kts, extra, "i", t0, out0, log, nb)
+        if views:  # after the step: views of the state as it now is (read only)
+            res.rows[-1:-1] = self._view_rows(s, pid, views, len(res.rows) - 1)
+            res.rows[-1]["seq"] = len(res.rows) - 1
+        return res
+
+    def _views_only(self, pid: str, env: Envelope | None, views: list[dict], t0: float) -> Result:
+        """Only fact-view requests for this key: answer them without touching the state (no step, no advance,
+        so the state is exactly what it was)."""
+        c = Counter(keys=1, view_requests=len(views))
+        if env is None:
+            rows = [{"kind": "view", "patient_id": pid, "src": "i", "seq": i, "criterion_id": v.get("criterion_id"),
+                     "facts_hash": v.get("facts_hash"), "trigger": "untracked"} for i, v in enumerate(views)]
+            return Result(None, rows + [self._stat_row(pid, "i", len(rows), None, c, [])], None)
+        s = start_session(self.ctx, env.blob, pure=self.pure)
+        rows = self._view_rows(s, pid, views, 0)
+        c["step_us"] += int((time.perf_counter() - t0) * 1e6)
+        rows.append(self._stat_row(pid, "i", len(rows), s.clock(), c, []))
+        return Result(env, rows, env.timer_ms)
+
+    def _view_rows(self, s, pid: str, views: list[dict], seq0: int) -> list[dict]:
+        out = []
+        for i, v in enumerate(views):
+            st, view = s.fact_view_for(str(v["criterion_id"]), str(v["facts_hash"]),
+                                       int(v["as_of"]) if v.get("as_of") is not None else None)
+            out.append({"kind": "view", "patient_id": pid, "src": "i", "seq": seq0 + i,
+                        "criterion_id": v["criterion_id"], "facts_hash": v["facts_hash"], "trigger": st,
+                        "data": pack_facts(view) if view is not None else None})
+        return out
 
     def on_timer(self, pid: str, env: Envelope | None, watermark_ms: int) -> Result:
         """The key's event-time timer expired (watermark passed it)."""

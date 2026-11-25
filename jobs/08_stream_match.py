@@ -52,15 +52,32 @@ def sample_ids(n: int, seed: int) -> list[str] | None:
     return [p["patient_id"] for p in sample_patients(load_patients(repo_path(PATIENTS_DIR)), n, seed)]
 
 
+NAMED_RULES = {  # same names as jobs/06 --rules
+    "pilot_v2": (RULES_V2, TRIALS_V2),
+    "full_a_conv3": ("data/processed/rules/full_a/criteria_rules.jsonl", "data/processed/rules/full_a/trials.json"),
+    "full_a_cancer": ("data/processed/rules/full_a/criteria_rules_cancer_sample.jsonl",
+                      "data/processed/rules/full_a/trials_cancer_sample.json"),
+}
+
+
 def proc_cfg(a) -> ProcessorConfig:
-    eng = EngineConfig(rules=a.rules, trials=a.trials)
+    rules, trials = NAMED_RULES.get(a.rules, (a.rules, a.trials))
+    if a.rules in NAMED_RULES and a.trials != TRIALS_V2:
+        trials = a.trials
+    eng = EngineConfig(rules=rules, trials=trials)
     async_judge = bool(getattr(a, "async_judge", False))
     if not async_judge and a.cmd == "run":  # the run follows what init-state chose
         f = run_dir(a.name) / "run.json"
         if f.exists():
             async_judge = bool(json.loads(f.read_text()).get("config", {}).get("async_judge", False))
+    facts_view = not getattr(a, "no_facts_view", False)
+    if a.cmd == "run":
+        f = run_dir(a.name) / "run.json"
+        if f.exists():
+            facts_view = bool(json.loads(f.read_text()).get("config", {}).get("facts_view", facts_view))
     return ProcessorConfig(engine=eng, horizon=None if a.horizon == "none" else a.horizon, step_mode=a.step_mode,
-                           judge_hash=not a.no_judge_hash, compress_level=a.compress, async_judge=async_judge)
+                           judge_hash=not a.no_judge_hash, compress_level=a.compress, async_judge=async_judge,
+                           facts_view=facts_view)
 
 
 def cmd_init(a) -> int:
@@ -92,7 +109,7 @@ def cmd_init(a) -> int:
     conn = sink.connect(pg_dsn(), a.schema)
     st = sink.load_static(conn, rs, pats)
     conn.close()
-    rows = write_initial_rows(spark, str(d / "init" / "rows"), a.schema)
+    rows = write_initial_rows(spark, str(d / "init" / "rows"), a.schema, request_rows=a.judge_rows == "all")
     out = {"patients": info["patients"], "build_s": info["wall_s"], "total_s": round(time.time() - t0, 1),
            "static": st, "initial_rows": rows}
     (d / "init_info.json").write_text(json.dumps(out, indent=1))
@@ -115,7 +132,8 @@ def cmd_run(a) -> int:
     spark = spark_session("ctm-stream-match", a.master, a.shuffle_partitions, kafka=True, extra=extra)
     q = start_query(spark, cfg, schema=a.schema, checkpoint=str(ck), init_state=str(init), topic=a.topic,
                     max_offsets=a.max_offsets or None, delay_s=a.delay, trigger=a.trigger, query_name=a.name,
-                    min_partitions=a.min_partitions or a.shuffle_partitions, api=a.api)
+                    min_partitions=a.min_partitions or a.shuffle_partitions, api=a.api,
+                    request_rows=a.judge_rows == "all")
     stop = {"flag": False}
 
     def on_term(signum, frame):
@@ -195,6 +213,11 @@ def main(argv=None) -> int:
         p.add_argument("--async-judge", action="store_true",
                        help="text criteria wait for judge answers: requests go to judge_tasks, answers come back "
                             "on the topic (jobs/11_judge_bridge.py). 'run' follows the choice of 'init-state'")
+        p.add_argument("--no-facts-view", action="store_true",
+                       help="async: requests carry no fact view (the batch drain fetches views of the latest "
+                            "requests at the end); for large rule sets. 'run' follows 'init-state'")
+        p.add_argument("--judge-rows", choices=("all", "latest"), default="all",
+                       help="all: every request into judge_requests; latest: only judge_latest (large rule sets)")
         if name == "init-state":
             p.add_argument("--sample", type=int, default=1000, help="0 = everyone")
             p.add_argument("--seed", type=int, default=6893)

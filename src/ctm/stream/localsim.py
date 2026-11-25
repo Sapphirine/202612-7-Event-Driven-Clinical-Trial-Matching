@@ -24,7 +24,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Iterable
 
-from .messages import ANSWER, is_tick
+from .messages import NO_TS_KINDS, is_tick
 from .processor import Envelope, KeyProcessor
 
 
@@ -59,7 +59,7 @@ class LocalStream:
         batch_max = None
         for m in msgs:
             self.offset += 1
-            if m.get("kind") == ANSWER:  # null event time: no watermark contribution, never late
+            if m.get("kind") in NO_TS_KINDS:  # null event time: no watermark contribution, never late
                 by_key[str(m["patient_id"])].append({**m, "_off": self.offset} if self.offsets else m)
                 continue
             if self.offsets:

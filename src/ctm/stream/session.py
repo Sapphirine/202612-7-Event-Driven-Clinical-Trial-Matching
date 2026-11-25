@@ -190,13 +190,16 @@ def change_row(c: StatusChange, to_confirm: int, cids: list[str], ev: tuple | No
             "criteria": "|".join(cids), "event_id": ev_id, "event_kind": ev_kind, "event_code": ev_code}
 
 
-def attribute_event(index, cids: list[str], burst: list[dict] | None) -> tuple | None:
-    """The burst event that touched the first changed criterion (as the offline replay does)."""
+def attribute_event(index, cids: list[str], burst: list[dict] | None, looked: list | None = None) -> tuple | None:
+    """The burst event that touched the first changed criterion (as the offline replay does).
+
+    ``looked``: the burst's ``index.lookup`` sets, computed once per burst by the caller."""
     if not burst or not cids:
         return None
     first = cids[0]
-    for e in burst:
-        if e["kind"] == "death" or first in index.lookup(event_key(e)):
+    for i, e in enumerate(burst):
+        hit = looked[i] if looked is not None else index.lookup(event_key(e))
+        if e["kind"] == "death" or first in hit:
             code = None if e["kind"] == "death" else f"{e['system']}:{e['code']}"
             return e["event_id"], e["kind"], code
     return None
@@ -257,6 +260,10 @@ class PatientSession:
             changes: list[StatusChange] = []
             eng, ctx, pid = self.eng, self.ctx, self.pid
             self.gate_timers = _fire_gate_timers(ctx, eng, pid, self.gate_timers, ts, changes)
+            # report the gate admissions before the burst (as the offline replay does): otherwise criteria the
+            # burst changes in the same second would be listed on the admission rows
+            self._emit(changes, None, "admission")
+            changes = []
             if applied:
                 changes += eng.process_burst(applied)
                 admit, new_t = ctx.gate.on_burst(eng.states[pid], applied, ts, eng.tracked[pid])
@@ -275,7 +282,8 @@ class PatientSession:
         else:
             changes = []
             self.gate_timers = _fire_gate_timers(self.ctx, self.eng, self.pid, self.gate_timers, until, changes)
-            changes += self.eng.advance_time(until)
+            self._emit(changes, None, "admission")
+            changes = self.eng.advance_time(until)
         self._emit(changes, None, "admission")
 
     def answers(self, answers: list[Mapping[str, Any]], at: int | None = None) -> list[str]:
@@ -298,6 +306,20 @@ class PatientSession:
         self._emit(changes, None, "admission")
         return outcomes
 
+    def fact_view_for(self, criterion_id: str, facts_hash: str, as_of: int | None = None
+                      ) -> tuple[str, dict | None]:
+        """For the batch drain: the criterion's fact view if ``facts_hash`` is still its current hash.
+
+        Returns (status, view): ``current`` with the view (as of ``as_of``, the request time), ``stale`` (the
+        facts changed since; an answer would be dropped) or ``untracked``. Reads only; changes nothing."""
+        eng = self.eng if self.eng is not None else _load(self.ctx, self._blob)
+        crit = eng.index.criteria.get(criterion_id)
+        if crit is None or criterion_id not in eng._tracked_cids.get(self.pid, ()):
+            return "untracked", None
+        if eng.facts_hash(self.pid, crit) != facts_hash:
+            return "stale", None
+        return "current", fact_view(eng.states[self.pid], tuple(crit.depends_on), as_of)
+
     def blob(self) -> dict:
         if self.pure:
             return self._blob
@@ -309,10 +331,15 @@ class PatientSession:
         tc = self.tr.to_confirm
         assert len(tc) == len(changes), (len(tc), len(changes))
         index = self.ctx.index
+        looked = None
         for c, n in zip(changes, tc):
             # a criterion that changed twice in the same second (timer, then the burst) is listed once
             cids = list(dict.fromkeys(self.tr.step.get((c.patient_id, c.nct_id, c.ts), ())))
-            ev = attribute_event(index, cids, burst) if c.trigger == "event" else None
+            ev = None
+            if c.trigger == "event":
+                if looked is None and burst:
+                    looked = [() if e["kind"] == "death" else index.lookup(event_key(e)) for e in burst]
+                ev = attribute_event(index, cids, burst, looked)
             self.out.changes.append(change_row(c, n, cids, ev, self.cohort, label))
         self.tr.step.clear()
         self.tr.to_confirm = []

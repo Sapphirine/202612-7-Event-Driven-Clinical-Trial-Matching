@@ -114,6 +114,7 @@ from ctm.rules.model import Criterion
 from ctm.state.patient_state import PatientState
 from ctm.state.timeutil import to_epoch, to_iso
 
+from . import evaluation as _evaluation
 from .evaluation import DEFAULT_POLICY, MET, NOT_MET, UNKNOWN, Judge, Policy, Result, evaluate_criterion
 from .facts import FactHasher
 from .index import DependencyIndex
@@ -182,6 +183,9 @@ class Counters:
     deferred_judge_calls: int = 0
     """lazy_text: judge calls for a criterion that had been left stale in an earlier round."""
     pairs_dropped_at_death: int = 0
+    rule_results_shared: int = 0
+    """Rule evaluations answered from another criterion with the same expression (same patient, state and
+    time); they are still counted in ``criterion_evaluations``."""
     # asynchronous judging (``async_judge=True``); all 0 otherwise
     judge_requests: int = 0
     """New requests: text evaluations whose (criterion, facts hash) had neither an answer nor a request."""
@@ -300,6 +304,17 @@ class _Engine:
         self.trial_statuses: dict[str, dict[str, TrialStatus]] = {}
         self._heap: list[tuple[int, str, str]] = []
         self._timer_at: dict[tuple[str, str], int] = {}
+        # identical rule expressions are evaluated once per (patient, state version, time): the result of
+        # ``evaluate`` depends only on (expression, state, time, policy). ``_memo`` holds the results of the
+        # current (patient, state, version, time); it is reset when any of them changes.
+        self._expr_id: dict[str, tuple] = {}        # cid -> (criterion, id of its expression)
+        self._expr_ids: dict[Any, int] = {}
+        self._state_ver: dict[str, int] = {}
+        self._memo_key: tuple | None = None
+        self._memo: dict[int, Result] = {}
+        self._gather_cache: dict = {}
+        self._hash_memo_key: tuple | None = None
+        self._hash_memo: dict[tuple, str] = {}
 
     # ------------------------------------------------------------------ API
 
@@ -398,6 +413,7 @@ class _Engine:
                 if not self.states[pid].apply(e):
                     self.counters.duplicate_events += 1
                     continue
+                self._state_ver[pid] = self._state_ver.get(pid, 0) + 1
                 self.counters.events_applied += 1
                 touched[pid].add(event_key(e))
             for pid, keys in touched.items():
@@ -541,6 +557,8 @@ class _Engine:
     def import_patient(self, blob: Mapping[str, Any]) -> None:
         """Load a patient exported by :meth:`export_patient` (no evaluation, no counters)."""
         pid = str(blob["patient_id"])
+        self._memo_key = None
+        self._state_ver[pid] = self._state_ver.get(pid, 0) + 1
         if pid in self.states:
             raise ValueError(f"patient {pid!r} already added")
         self.states[pid] = PatientState.from_dict(blob["state"])
@@ -566,6 +584,8 @@ class _Engine:
     def drop_patient(self, patient_id: str) -> None:
         """Forget a patient entirely (state, results, timers); counters are kept."""
         pid = patient_id
+        self._memo_key = None
+        self._state_ver[pid] = self._state_ver.get(pid, 0) + 1
         for d in (self.states, self.tracked, self._tracked_cids, self.results, self.trial_statuses,
                   self._stale, self._book, self._asked):
             d.pop(pid, None)
@@ -589,7 +609,17 @@ class _Engine:
     def facts_hash(self, patient_id: str, criterion: Criterion) -> str:
         """The hash of the facts ``criterion`` depends on, for this patient now (``ctm.match.facts``)."""
         hasher = self._hasher or FactHasher()
-        return hasher(self.states[patient_id], tuple(criterion.depends_on))
+        st = self.states[patient_id]
+        deps = tuple(criterion.depends_on)
+        # same patient, same state version: criteria with the same dependency patterns share the hash
+        key = (patient_id, id(st), self._state_ver.get(patient_id, 0))
+        if key != self._hash_memo_key:
+            self._hash_memo_key = key
+            self._hash_memo = {}
+        h = self._hash_memo.get(deps)
+        if h is None:
+            h = self._hash_memo[deps] = hasher(st, deps)
+        return h
 
     def _text_result(self, pid: str, crit: Criterion, t: int, register: bool, trigger: str = "event") -> Result:
         """``async_judge``: the answer for the current facts, or "awaiting model" (and a request if new)."""
@@ -822,6 +852,33 @@ class _Engine:
             asked.pop(cid, None)
         return self.trial_statuses[pid].pop(nct, None)
 
+    def _rule_result(self, pid: str, crit: Criterion, t: int) -> Result:
+        """``evaluate_criterion`` for a rule criterion, shared between criteria with the same expression."""
+        hit = self._expr_id.get(crit.criterion_id)
+        if hit is not None and hit[0] is crit:
+            eid = hit[1]
+        else:  # first time, or the criterion was replaced (add_trial)
+            eid = self._expr_ids.setdefault(crit.expr, len(self._expr_ids))
+            self._expr_id[crit.criterion_id] = (crit, eid)
+        st = self.states[pid]
+        key = (pid, id(st), self._state_ver.get(pid, 0), t)
+        if key != self._memo_key:
+            self._memo_key = key
+            self._memo = {}
+            self._gather_cache = {}
+        res = self._memo.get(eid)
+        if res is None:
+            # the state does not change while the memo key holds: merged fact lists can be shared too
+            _evaluation._GATHER_CACHE = self._gather_cache
+            try:
+                res = evaluate_criterion(crit, st, t, self.policy, self.judge)
+            finally:
+                _evaluation._GATHER_CACHE = None
+            self._memo[eid] = res
+        else:
+            self.counters.rule_results_shared += 1
+        return res
+
     def _evaluate(self, pid: str, cid: str, t: int, trigger: str) -> bool:
         """Evaluate one criterion, store the result, (re)schedule its timer.
 
@@ -833,6 +890,8 @@ class _Engine:
             c.judge_calls += 1
         if self.async_judge and crit.status == "text":
             res = self._text_result(pid, crit, t, register=trigger != "answer", trigger=trigger)
+        elif crit.status == "rule":
+            res = self._rule_result(pid, crit, t)
         else:
             res = evaluate_criterion(crit, self.states[pid], t, self.policy, self.judge)
         c.criterion_evaluations += 1

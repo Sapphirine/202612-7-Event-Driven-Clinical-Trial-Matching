@@ -165,16 +165,30 @@ def _folded(values: tuple[str, ...]) -> frozenset[str]:
     return frozenset(v.strip().casefold() for v in values)
 
 
+_GATHER_CACHE: dict | None = None
+"""Set by the engine around one evaluation while the patient's state and the time stay the same (see
+``IncrementalEngine._rule_result``): merged fact lists are then reused between criteria. None = no cache."""
+
+
 def _gather(store: dict, keys: tuple[str, ...]) -> list:
     """Facts of several keys merged by time (no copy for a single key)."""
     if len(keys) == 1:
         return store.get(keys[0], ())
+    cache = _GATHER_CACHE
+    if cache is not None:
+        hit = cache.get((id(store), keys))
+        if hit is not None:
+            return hit
     lists = [store[k] for k in keys if k in store]
     if not lists:
-        return ()
-    if len(lists) == 1:
-        return lists[0]
-    return list(heap_merge(*lists))
+        out = ()
+    elif len(lists) == 1:
+        out = lists[0]
+    else:
+        out = list(heap_merge(*lists))
+    if cache is not None:
+        cache[(id(store), keys)] = out
+    return out
 
 
 def _code_of(store: dict, keys: tuple[str, ...], eid: str | None) -> str | None:

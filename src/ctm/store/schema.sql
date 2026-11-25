@@ -158,6 +158,54 @@ CREATE TABLE IF NOT EXISTS judge_tasks (
     PRIMARY KEY (criterion_id, facts_hash)
 );
 CREATE INDEX IF NOT EXISTS judge_tasks_open ON judge_tasks (created_at) WHERE status = 'open';
+-- batch drain (jobs/11 --judge-batch): the fact view fetched from the operator at drain time
+-- (view_status current | stale | untracked) and the chunk the task was sent in
+ALTER TABLE judge_tasks ADD COLUMN IF NOT EXISTS view_status text;
+ALTER TABLE judge_tasks ADD COLUMN IF NOT EXISTS chunk_id bigint;
+CREATE INDEX IF NOT EXISTS judge_tasks_chunk ON judge_tasks (chunk_id);
+
+-- judge_latest: the newest request per (patient, criterion), upserted by the sink (a later batch, or a later
+-- row of the same batch, wins). This is what a "latest only" judge needs; it stays small (one row per
+-- (patient, criterion) ever asked) even when judge_requests (every request) is not written.
+CREATE TABLE IF NOT EXISTS judge_latest (
+    patient_id      text NOT NULL,
+    criterion_id    text NOT NULL,
+    nct_id          text,
+    facts_hash      text,
+    request_id      text,
+    criterion_kind  text,
+    ts              timestamptz,          -- simulated time of the request
+    trigger         text,
+    batch_id        bigint NOT NULL,
+    src             char(1) NOT NULL,
+    seq             int NOT NULL,
+    PRIMARY KEY (patient_id, criterion_id)
+);
+CREATE INDEX IF NOT EXISTS judge_latest_task ON judge_latest (criterion_id, facts_hash);
+
+-- judge_drain_pairs: the candidate pairs when a round drain (--one-per-pair) first started; pending tasks of
+-- these pairs that a later answer rules out are counted as skipped_ruled_out
+CREATE TABLE IF NOT EXISTS judge_drain_pairs (
+    patient_id  text NOT NULL,
+    nct_id      text NOT NULL,
+    PRIMARY KEY (patient_id, nct_id)
+);
+
+-- judge_chunks: one row per chunk the batch drain sent to the judge (membership: judge_tasks.chunk_id).
+-- status: sent (judge called, answers not stored yet) | answered | delivered
+CREATE TABLE IF NOT EXISTS judge_chunks (
+    chunk_id      bigint PRIMARY KEY,
+    label         text,
+    n_tasks       int,
+    n_requests    int,
+    est_usd       double precision,
+    status        text NOT NULL,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    answered_at   timestamptz,
+    delivered_at  timestamptz,
+    n_answers     int,
+    n_delivered   int
+);
 
 -- judge_deliveries: an answer message produced to Kafka for one request (written by the bridge after the
 -- producer flushed). A restarted bridge sends what is answered and not delivered; a request delivered twice

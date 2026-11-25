@@ -76,7 +76,7 @@ def ensure_topics(bootstrap: str, recreate: bool = False, names: list[str] | Non
     for n in names:
         if n in existing:
             continue
-        spec = TOPICS[n]
+        spec = TOPICS.get(n, TOPICS[EVENTS_TOPIC])  # other names: like patient-events (one partition)
         p = (partitions or {}).get(n, spec["partitions"])
         new.append(NewTopic(n, num_partitions=p, replication_factor=1, config=spec["config"]))
     if new:

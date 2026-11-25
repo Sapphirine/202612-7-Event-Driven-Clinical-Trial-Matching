@@ -76,6 +76,16 @@ def decode(value: bytes | str) -> dict:
 
 
 ANSWER = "judge_answer"
+VIEW_REQUEST = "view_request"
+NO_TS_KINDS = (ANSWER, VIEW_REQUEST)   # control messages: null event time, never late
+
+
+def encode_view_request(patient_id: str, criterion_id: str, facts_hash: str, as_of: int | None
+                        ) -> tuple[bytes, bytes]:
+    """Batch drain: ask the operator for the fact view of (criterion, facts_hash) of one patient."""
+    v = {"kind": VIEW_REQUEST, "patient_id": patient_id, "criterion_id": criterion_id, "facts_hash": facts_hash,
+         "as_of": as_of}
+    return str(patient_id).encode(), json.dumps(v, separators=(",", ":")).encode()
 
 
 def encode_answer(answer: Mapping[str, Any]) -> tuple[bytes, bytes]:

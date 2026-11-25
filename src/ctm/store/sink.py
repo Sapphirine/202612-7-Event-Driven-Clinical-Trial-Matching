@@ -205,6 +205,57 @@ def task_tuples(batch_id: int, judges: Iterable[Mapping[str, Any]]) -> list[tupl
     return list(out.values())
 
 
+LATEST_COLS = ("patient_id", "criterion_id", "nct_id", "facts_hash", "request_id", "criterion_kind", "ts", "trigger",
+               "batch_id", "src", "seq")
+
+
+def latest_tuples(batch_id: int, judges: Iterable[Mapping[str, Any]]) -> list[tuple]:
+    """The newest async request per (patient, criterion) among the batch's judge rows."""
+    best: dict[tuple[str, str], tuple] = {}
+    for r in judges:
+        if not r.get("payload"):
+            continue
+        k = (r["patient_id"], r["criterion_id"])
+        order = (SRC_RANK.get(r["src"], 9), int(r["seq"]))
+        cur = best.get(k)
+        if cur is None or order > cur[0]:
+            best[k] = (order, r)
+    out = []
+    for (pid, cid), (_, r) in best.items():
+        p = json.loads(r["payload"])
+        out.append((pid, cid, r.get("nct_id"), r.get("facts_hash"), p.get("request_id"), p.get("criterion_kind"),
+                    ts(r["ts"]), r.get("trigger"), batch_id, r["src"], int(r["seq"])))
+    return out
+
+
+def latest_upsert_sql() -> str:
+    cols = ", ".join(LATEST_COLS)
+    upd = ", ".join(f"{c} = EXCLUDED.{c}" for c in LATEST_COLS if c not in ("patient_id", "criterion_id"))
+    return (f"INSERT INTO judge_latest ({cols}) SELECT {cols} FROM _latest_in "
+            f"ON CONFLICT (patient_id, criterion_id) DO UPDATE SET {upd} "
+            f"WHERE (judge_latest.batch_id, judge_latest.src, judge_latest.seq) <= "
+            f"(EXCLUDED.batch_id, EXCLUDED.src, EXCLUDED.seq)")
+
+
+def view_tuples(rows: Iterable[Mapping[str, Any]]) -> list[tuple]:
+    """Fact views the operator returned for the drain (kind "view"): (criterion, hash, facts_z, status, n)."""
+    out = {}
+    for r in rows:
+        if r["kind"] != "view":
+            continue
+        data = bytes(r["data"]) if r.get("data") is not None else None
+        n = None
+        if data is not None:
+            try:
+                n = json.loads(zlib.decompress(data)).get("n_facts")
+            except Exception:  # noqa: BLE001
+                pass
+        k = (r["criterion_id"], r["facts_hash"])
+        if k not in out or (data is not None and out[k][2] is None):
+            out[k] = (k[0], k[1], data, r.get("trigger"), n)
+    return list(out.values())
+
+
 def answer_tuple(batch_id: int, r: Mapping[str, Any]) -> tuple:
     p = json.loads(r["payload"])
     a = p.get("answer") or {}
@@ -265,23 +316,50 @@ def _copy(cur, table: str, cols, tuples) -> None:
 
 
 def write_batch(conn, batch_id: int, rows: Iterable[Mapping[str, Any]], *, query_name: str = "",
-                started_at: float | None = None, collect_ms: int | None = None, watermark_ms: int | None = None
-                ) -> dict:
-    """Write one micro-batch (one transaction) and its metrics row. Returns the metrics."""
+                started_at: float | None = None, collect_ms: int | None = None, watermark_ms: int | None = None,
+                request_rows: bool = True, replace: bool = True, metrics: bool = True,
+                carry: Counter | None = None) -> dict:
+    """Write one micro-batch (one transaction) and its metrics row. Returns the metrics.
+
+    ``request_rows=False``: do not append every judge request to ``judge_requests`` (only ``judge_latest``
+    is kept up to date); for large rule sets, where requests run into the tens of millions.
+    ``replace=False`` / ``metrics=False`` / ``carry``: one batch written in several parts (the initial state of
+    a large run): only the first part deletes earlier rows of the batch, only the last writes the metrics row,
+    with the counters of the earlier parts added (``carry``)."""
     t0 = time.perf_counter()
     rows = list(rows)
     changes, judges, pairs, c, kts, sim_max = split_rows(rows)
+    if carry:
+        c.update(carry)
     answers = [r for r in rows if r["kind"] == "answer"]
     tasks = task_tuples(batch_id, judges)
+    latest = latest_tuples(batch_id, judges)
+    views = view_tuples(rows)
     with conn.cursor() as cur:
-        cur.execute(delete_batch_sql("status_changes"), (batch_id,))
-        replaced = cur.rowcount
-        cur.execute(delete_batch_sql("judge_requests"), (batch_id,))
-        replaced += cur.rowcount
-        cur.execute(delete_batch_sql("judge_answers"), (batch_id,))
-        replaced += cur.rowcount
+        replaced = 0
+        if replace:
+            cur.execute(delete_batch_sql("status_changes"), (batch_id,))
+            replaced = cur.rowcount
+            cur.execute(delete_batch_sql("judge_requests"), (batch_id,))
+            replaced += cur.rowcount
+            cur.execute(delete_batch_sql("judge_answers"), (batch_id,))
+            replaced += cur.rowcount
         _copy(cur, "status_changes", CHANGE_COLS, (change_tuple(batch_id, r) for r in changes))
-        _copy(cur, "judge_requests", JUDGE_COLS, (judge_tuple(batch_id, r) for r in judges))
+        if request_rows:
+            _copy(cur, "judge_requests", JUDGE_COLS, (judge_tuple(batch_id, r) for r in judges))
+        if latest:
+            cur.execute("CREATE TEMP TABLE IF NOT EXISTS _latest_in (LIKE judge_latest INCLUDING DEFAULTS) "
+                        "ON COMMIT DELETE ROWS")
+            _copy(cur, "_latest_in", LATEST_COLS, latest)
+            cur.execute(latest_upsert_sql())
+        if views:
+            cur.execute("CREATE TEMP TABLE IF NOT EXISTS _view_in (criterion_id text, facts_hash text, facts_z bytea, "
+                        "view_status text, n_facts int) ON COMMIT DELETE ROWS")
+            _copy(cur, "_view_in", ("criterion_id", "facts_hash", "facts_z", "view_status", "n_facts"), views)
+            cur.execute("UPDATE judge_tasks t SET facts_z = coalesce(v.facts_z, t.facts_z), "
+                        "n_facts = coalesce(v.n_facts, t.n_facts), view_status = v.view_status FROM _view_in v "
+                        "WHERE t.criterion_id = v.criterion_id AND t.facts_hash = v.facts_hash "
+                        "AND (t.view_status IS NULL OR t.view_status <> 'current')")
         if answers:
             _copy(cur, "judge_answers", ANSWER_COLS, (answer_tuple(batch_id, r) for r in answers))
         if tasks:
@@ -295,6 +373,9 @@ def write_batch(conn, batch_id: int, rows: Iterable[Mapping[str, Any]], *, query
             _copy(cur, "_pair_in", PAIR_COLS, (pair_tuple(batch_id, r) for r in pairs))
             cur.execute(pair_upsert_sql())
     conn.commit()
+    if not metrics:
+        return {"counters": dict(c), "status_changes": len(changes), "judge_requests": len(judges),
+                "pair_rows": len(pairs)}
     commit = time.time()
     sink_ms = int((time.perf_counter() - t0) * 1000)
     lat = [int(commit * 1000) - int(k) for k in kts]

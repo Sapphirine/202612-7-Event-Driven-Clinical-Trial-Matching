@@ -62,4 +62,26 @@ def stub_judge(requests: Iterable[Mapping[str, Any]]) -> list[dict]:
     return [stub_answer(r) for r in requests]
 
 
-__all__ = ["ANSWER_FIELDS", "Judge", "REQUEST_FIELDS", "STUB_MODEL", "stub_answer", "stub_judge", "stub_verdict"]
+STUB_BATCH_MODEL = "stub-batch-v1"
+
+
+def stub_judge_batch(requests: Iterable[Mapping[str, Any]], chunk_id: int | None = None,
+                     missing: float = 0.05) -> list[dict]:
+    """A stub of a *batch* judge (like a provider's Batch API): the same verdicts as :func:`stub_answer`,
+    returned in another order, and about ``missing`` of the requests without an answer (they stay pending;
+    which ones depends on ``chunk_id``, so a later chunk answers them). No model, no waiting."""
+    out = []
+    for r in requests:
+        u = int(hashlib.sha1(f"{r['criterion_id']}|{r['facts_hash']}|{chunk_id}".encode()).hexdigest()[:8], 16)
+        if u / 2 ** 32 < missing:
+            continue
+        a = stub_answer(r)
+        a["model"] = STUB_BATCH_MODEL
+        a["tier"] = "cloud"
+        out.append(a)
+    out.reverse()
+    return out
+
+
+__all__ = ["ANSWER_FIELDS", "Judge", "REQUEST_FIELDS", "STUB_BATCH_MODEL", "STUB_MODEL", "request_id", "stub_answer",
+           "stub_judge", "stub_judge_batch", "stub_verdict"]
