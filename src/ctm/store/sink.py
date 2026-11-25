@@ -3,7 +3,10 @@
 The operator emits rows of four kinds (see ``ctm.stream.processor``):
 ``change`` (status change), ``judge`` (judge request), ``pair`` (current pair
 summary) and ``stat`` (per-key counters and the Kafka timestamps of the events
-processed). :func:`write_batch` writes them in **one transaction**:
+processed); with asynchronous judging also ``answer`` (what the operator did with a
+judge answer message: ``judge_answers``), and judge rows carry the fact view, stored
+once per (criterion, facts hash) in ``judge_tasks`` (``ON CONFLICT DO NOTHING``).
+:func:`write_batch` writes them in **one transaction**:
 
 1. ``DELETE`` the batch's rows from the append-only tables (a retried batch
    replaces exactly what an earlier attempt wrote), then ``COPY`` them in;
@@ -23,22 +26,29 @@ from __future__ import annotations
 import json
 import math
 import time
+import zlib
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
 CHANGE_COLS = ("batch_id", "patient_id", "src", "seq", "cohort", "nct_id", "ts", "from_status", "to_status",
                "from_blocking", "to_blocking", "to_confirm", "trigger", "criteria", "event_id", "event_kind",
-               "event_code")
-JUDGE_COLS = ("batch_id", "patient_id", "src", "seq", "nct_id", "criterion_id", "ts", "trigger", "facts_hash")
+               "event_code", "answer_grp", "answer_requests")
+JUDGE_COLS = ("batch_id", "patient_id", "src", "seq", "nct_id", "criterion_id", "ts", "trigger", "facts_hash",
+              "request_id", "criterion_kind")
+TASK_COLS = ("criterion_id", "facts_hash", "nct_id", "criterion_kind", "facts_z", "n_facts", "first_batch", "first_ts")
+ANSWER_COLS = ("batch_id", "patient_id", "src", "seq", "nct_id", "criterion_id", "request_id", "facts_hash",
+               "outcome", "at", "after_bursts", "grp", "kafka_offset", "kafka_ts", "verdict", "tier", "model",
+               "answer")
 PAIR_COLS = ("patient_id", "nct_id", "cohort", "status", "blocking", "failed", "pending", "to_confirm",
-             "opaque_pending", "deceased", "tracked", "breakdown", "failed_criteria", "pending_criteria", "sim_ts",
-             "last_change_ts", "batch_id")
+             "opaque_pending", "deceased", "tracked", "breakdown", "failed_criteria", "pending_criteria",
+             "pending_evidence", "sim_ts", "last_change_ts", "batch_id")
 METRIC_COLS = ("batch_id", "query_name", "started_at", "committed_at", "input_rows", "events_applied", "bursts",
                "keys", "timer_calls", "evals_rule", "evals_text", "evals_unobservable", "evals_human",
                "judge_requests", "status_changes", "pair_rows", "timers_fired", "late_bursts", "duplicates",
                "pending_events", "sim_ts_max", "watermark", "collect_ms", "sink_ms", "python_step_ms",
-               "latency_p50_ms", "latency_p95_ms", "latency_max_ms", "latency_hist", "counters")
+               "latency_p50_ms", "latency_p95_ms", "latency_max_ms", "latency_hist", "counters", "answers_applied",
+               "answers_stale")
 SRC_RANK = {"b": 0, "i": 1, "t": 2}
 
 
@@ -157,12 +167,59 @@ def change_tuple(batch_id: int, r: Mapping[str, Any]) -> tuple:
     return (batch_id, r["patient_id"], r["src"], int(r["seq"]), r.get("cohort"), r["nct_id"], ts(r["ts"]),
             r.get("from_status"), r.get("to_status"), _int(r.get("from_blocking")), _int(r.get("to_blocking")),
             _int(r.get("to_confirm")), r.get("trigger"), r.get("criteria") or "", r.get("event_id"),
-            r.get("event_kind"), r.get("event_code"))
+            r.get("event_kind"), r.get("event_code"), *_answer_ref(r))
+
+
+def _answer_ref(r: Mapping[str, Any]) -> tuple:
+    p = r.get("payload")
+    if not p:
+        return None, None
+    p = json.loads(p)
+    reqs = p.get("answer_requests")
+    return _int(p.get("answer_grp")), ("|".join(reqs) if reqs else None)
 
 
 def judge_tuple(batch_id: int, r: Mapping[str, Any]) -> tuple:
+    p = json.loads(r["payload"]) if r.get("payload") else {}
     return (batch_id, r["patient_id"], r["src"], int(r["seq"]), r["nct_id"], r["criterion_id"], ts(r["ts"]),
-            r.get("trigger"), r.get("facts_hash"))
+            r.get("trigger"), r.get("facts_hash"), p.get("request_id"), p.get("criterion_kind"))
+
+
+def task_tuples(batch_id: int, judges: Iterable[Mapping[str, Any]]) -> list[tuple]:
+    """One judge_tasks row per distinct (criterion, facts hash) among the batch's async requests (first wins)."""
+    out: dict[tuple[str, str], tuple] = {}
+    for r in judges:
+        if r.get("data") is None or r.get("facts_hash") is None:
+            continue
+        k = (r["criterion_id"], r["facts_hash"])
+        if k in out:
+            continue
+        data = bytes(r["data"])
+        p = json.loads(r["payload"]) if r.get("payload") else {}
+        n_facts = None
+        try:
+            n_facts = json.loads(zlib.decompress(data)).get("n_facts")
+        except Exception:  # noqa: BLE001 - only a convenience column
+            pass
+        out[k] = (k[0], k[1], r.get("nct_id"), p.get("criterion_kind"), data, n_facts, batch_id, ts(r["ts"]))
+    return list(out.values())
+
+
+def answer_tuple(batch_id: int, r: Mapping[str, Any]) -> tuple:
+    p = json.loads(r["payload"])
+    a = p.get("answer") or {}
+    kts = p.get("kts")
+    return (batch_id, r["patient_id"], r["src"], int(r["seq"]), r.get("nct_id"), r["criterion_id"],
+            a.get("request_id"), r.get("facts_hash"), r.get("trigger") or "unknown", ts(r.get("ts")),
+            _int(p.get("after_bursts")), _int(p.get("grp")), _int(p.get("off")),
+            datetime.fromtimestamp(int(kts) / 1000, tz=timezone.utc) if kts is not None else None,
+            a.get("verdict"), a.get("tier"), a.get("model"), json.dumps(a, separators=(",", ":")))
+
+
+def task_insert_sql() -> str:
+    cols = ", ".join(TASK_COLS)
+    return (f"INSERT INTO judge_tasks ({cols}) SELECT {cols} FROM _task_in "
+            f"ON CONFLICT (criterion_id, facts_hash) DO NOTHING")
 
 
 def pair_tuple(batch_id: int, r: Mapping[str, Any]) -> tuple:
@@ -171,8 +228,8 @@ def pair_tuple(batch_id: int, r: Mapping[str, Any]) -> tuple:
     return (r["patient_id"], r["nct_id"], r.get("cohort"), p.get("status"), _int(p.get("blocking")),
             _int(p.get("failed")), _int(p.get("pending")), _int(p.get("to_confirm")),
             _int(p.get("opaque_pending")), p.get("deceased"), bool(p.get("tracked")), j(p.get("breakdown")),
-            j(p.get("failed_criteria")), j(p.get("pending_criteria")), ts(r.get("ts")),
-            ts(p.get("last_change_ts")), batch_id)
+            j(p.get("failed_criteria")), j(p.get("pending_criteria")), j(p.get("pending_evidence") or None),
+            ts(r.get("ts")), ts(p.get("last_change_ts")), batch_id)
 
 
 def _int(v):
@@ -212,14 +269,26 @@ def write_batch(conn, batch_id: int, rows: Iterable[Mapping[str, Any]], *, query
                 ) -> dict:
     """Write one micro-batch (one transaction) and its metrics row. Returns the metrics."""
     t0 = time.perf_counter()
+    rows = list(rows)
     changes, judges, pairs, c, kts, sim_max = split_rows(rows)
+    answers = [r for r in rows if r["kind"] == "answer"]
+    tasks = task_tuples(batch_id, judges)
     with conn.cursor() as cur:
         cur.execute(delete_batch_sql("status_changes"), (batch_id,))
         replaced = cur.rowcount
         cur.execute(delete_batch_sql("judge_requests"), (batch_id,))
         replaced += cur.rowcount
+        cur.execute(delete_batch_sql("judge_answers"), (batch_id,))
+        replaced += cur.rowcount
         _copy(cur, "status_changes", CHANGE_COLS, (change_tuple(batch_id, r) for r in changes))
         _copy(cur, "judge_requests", JUDGE_COLS, (judge_tuple(batch_id, r) for r in judges))
+        if answers:
+            _copy(cur, "judge_answers", ANSWER_COLS, (answer_tuple(batch_id, r) for r in answers))
+        if tasks:
+            cur.execute("CREATE TEMP TABLE IF NOT EXISTS _task_in (LIKE judge_tasks INCLUDING DEFAULTS) "
+                        "ON COMMIT DELETE ROWS")
+            _copy(cur, "_task_in", TASK_COLS, tasks)
+            cur.execute(task_insert_sql())
         if pairs:
             cur.execute("CREATE TEMP TABLE IF NOT EXISTS _pair_in (LIKE pair_status INCLUDING DEFAULTS) "
                         "ON COMMIT DELETE ROWS")
@@ -248,6 +317,7 @@ def write_batch(conn, batch_id: int, rows: Iterable[Mapping[str, Any]], *, query
         "latency_p50_ms": p50, "latency_p95_ms": p95, "latency_max_ms": mx,
         "latency_hist": json.dumps(latency_hist(lat), separators=(",", ":")),
         "counters": json.dumps(dict(c), separators=(",", ":")),
+        "answers_applied": c.get("answers_applied", 0), "answers_stale": c.get("answers_stale", 0),
     }
     with conn.cursor() as cur:
         cur.execute(metrics_upsert_sql(), tuple(m[k] for k in METRIC_COLS) + (replaced,))

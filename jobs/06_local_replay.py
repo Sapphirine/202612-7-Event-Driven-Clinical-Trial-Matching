@@ -61,6 +61,15 @@ def main(argv=None) -> int:
     ap.add_argument("--verify-baselines", type=int, default=0,
                     help="also really execute all strategies on this many of the run's patients and compare")
     ap.add_argument("--no-status-changes", action="store_true", help="do not write the status-change table")
+    ap.add_argument("--judge", choices=("none", "stub", "schedule"), default=None,
+                    help="asynchronous judging: 'none' = requests only, never answered; 'stub' = deterministic "
+                         "stub answers (ctm.match.judging); 'schedule' = answers from --answer-schedule "
+                         "(e.g. recorded by the stream). Default: the old synchronous null judge")
+    ap.add_argument("--answer-delay", type=int, default=0,
+                    help="stub: simulated seconds from a request to its answer (0 = right after the step)")
+    ap.add_argument("--answer-schedule", default=None, help="JSONL {patient_id, after_bursts, at, answer}")
+    ap.add_argument("--request-log", choices=("basic", "views"), default=None,
+                    help="write every judge request to <out>/_requests/ ('views' also hashes the readable fact view)")
     ap.add_argument("--run-name", default=None)
     ap.add_argument("--out-root", default=str(REPO / "data/processed/replay"))
     a = ap.parse_args(argv)
@@ -74,14 +83,17 @@ def main(argv=None) -> int:
     tag = rules.parent.name if rules.name == "criteria_rules.jsonl" else rules.stem.replace("_rules", "")
     n = a.sample if a.sample > 0 else None
     name = a.run_name or (f"{tag}_{'all' if n is None else n}p_gate-{a.gate}" + ("_keepdead" if a.keep_dead else "")
-                          + ("_cascade" if a.cascade else "") + ("_notimers" if a.no_timers else ""))
+                          + ("_cascade" if a.cascade else "") + ("_notimers" if a.no_timers else "")
+                          + (f"_judge-{a.judge}{a.answer_delay}" if a.judge else ""))
     out = Path(a.out_root) / name
 
     cfg = ReplayConfig(events_dir=str(a.events), rules=str(rules), trials=str(trials) if trials else None,
                        manifest=str(manifest), gate=a.gate, use_timers=not a.no_timers,
                        lazy_text=a.cascade, untrack_at_death=not a.keep_dead,
                        checkpoint_months=a.checkpoint_months, consistency_fraction=a.consistency_fraction,
-                       replay_months=months, out_dir=str(out), record_status_changes=not a.no_status_changes)
+                       replay_months=months, out_dir=str(out), record_status_changes=not a.no_status_changes,
+                       judge=a.judge, answer_delay=a.answer_delay, answer_schedule=a.answer_schedule,
+                       request_log=a.request_log)
     patients = sample_patients(load_patients(a.patients), n, a.seed)
     print(f"[06] run {name}: {len(patients)} patients, rules {rules} ({rs.info['criteria']} criteria, "
           f"{rs.info['trials_with_criteria']} trials), gate={a.gate}, timers={not a.no_timers}, "

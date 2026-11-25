@@ -11,6 +11,9 @@ Runs in the spark container. Two steps, both under one run name (files in
     #    --trigger "0 seconds"; stop it with Ctrl-C / docker stop, restart with the same command)
     docker compose run --rm spark python3 jobs/08_stream_match.py run --name acc
 
+    # asynchronous judging: add --async-judge to init-state (run follows), and run jobs/11_judge_bridge.py
+    docker compose run --rm spark python3 jobs/08_stream_match.py init-state --name acc --sample 1000 --async-judge
+
     # remove a run's checkpoint and initial state (the database is reset with ctm.store.apply --reset)
     docker compose run --rm spark python3 jobs/08_stream_match.py clean --name acc
 
@@ -51,8 +54,13 @@ def sample_ids(n: int, seed: int) -> list[str] | None:
 
 def proc_cfg(a) -> ProcessorConfig:
     eng = EngineConfig(rules=a.rules, trials=a.trials)
+    async_judge = bool(getattr(a, "async_judge", False))
+    if not async_judge and a.cmd == "run":  # the run follows what init-state chose
+        f = run_dir(a.name) / "run.json"
+        if f.exists():
+            async_judge = bool(json.loads(f.read_text()).get("config", {}).get("async_judge", False))
     return ProcessorConfig(engine=eng, horizon=None if a.horizon == "none" else a.horizon, step_mode=a.step_mode,
-                           judge_hash=not a.no_judge_hash, compress_level=a.compress)
+                           judge_hash=not a.no_judge_hash, compress_level=a.compress, async_judge=async_judge)
 
 
 def cmd_init(a) -> int:
@@ -184,6 +192,9 @@ def main(argv=None) -> int:
         p.add_argument("--no-judge-hash", action="store_true")
         p.add_argument("--compress", type=int, default=1,
                        help="zlib level for stored blobs (0 = none; 1 is faster overall: smaller state transfers)")
+        p.add_argument("--async-judge", action="store_true",
+                       help="text criteria wait for judge answers: requests go to judge_tasks, answers come back "
+                            "on the topic (jobs/11_judge_bridge.py). 'run' follows the choice of 'init-state'")
         if name == "init-state":
             p.add_argument("--sample", type=int, default=1000, help="0 = everyone")
             p.add_argument("--seed", type=int, default=6893)

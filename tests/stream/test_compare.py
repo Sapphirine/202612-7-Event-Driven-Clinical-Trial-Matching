@@ -22,6 +22,19 @@ def test_multiset_and_final_chain_ignore_row_order():
     assert rep["identical"]
 
 
+def test_final_chain_with_a_loop_inside_one_second():
+    """timer: ineligible -> possible, event: possible -> ineligible, answer: ineligible(18) -> ineligible(17),
+    all in one second: whatever the table order, the pair ends ineligible(17)."""
+    import itertools
+
+    rows = [_r("p", "N", 10, None, "ineligible", None, 18, "admission", None),
+            _r("p", "N", 20, "ineligible", "possible", 18, 18, "timer"),
+            _r("p", "N", 20, "possible", "ineligible", 18, 18, "event"),
+            _r("p", "N", 20, "ineligible", "ineligible", 18, 17, "answer")]
+    for perm in itertools.permutations(rows):
+        assert compare.final_pairs(list(perm)) == {("p", "N"): ("ineligible", 17)}
+
+
 def test_numpy_and_float_values_normalised():
     import numpy as np
 

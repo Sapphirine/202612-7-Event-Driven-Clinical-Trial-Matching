@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Any
 
 from ctm.match import DependencyIndex, IncrementalEngine
+from ctm.match.judging import request_id, stub_answer
 from ctm.match.trial import FAIL, PENDING, criterion_outcome
 from ctm.rules.keys import event_key
 from ctm.rules.model import has_opaque
@@ -99,6 +100,16 @@ class ReplayConfig:
     replay_months: tuple[str | None, str | None] = (None, None)
     out_dir: str | None = None
     record_status_changes: bool = True
+    # asynchronous judging: None = no answers (the default judge: every text criterion stays unknown);
+    # "stub" = answers from ctm.match.judging.stub_answer, delivered answer_delay simulated seconds after
+    # the request (0 = right after the step that asked); "schedule" = answers read from answer_schedule
+    # (JSONL rows {patient_id, after_bursts, at, answer}, e.g. recorded by the stream)
+    judge: str | None = None
+    answer_delay: int = 0
+    answer_schedule: str | None = None
+    # write every judge request to out_dir/_requests/ (patient, criterion, time, facts hash, number of facts);
+    # "views" also hashes the readable fact view without patient identity (to count shareable tasks)
+    request_log: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -188,9 +199,19 @@ class Partition:
             self.trial_n[nct] = tuple(sum(1 for c in cids if self.cstat[c] == s) for s in EVAL_STATUSES)
             self.trial_text[nct] = [c for c in cids if self.cstat[c] == "text"]
         self.gate = CandidateGate(ruleset.trials, cfg.gate, (self.w0, self.w1))
+        self.async_judge = cfg.judge is not None
+        self._requests: list[tuple] = []          # (pid, crit, t, facts_hash, trigger) from the per-burst engine
+        self._answer_heap: list[tuple] = []       # (at, seq, pid, after_bursts, answer)
+        self._answer_seq = 0
+        self._deferred: dict[str, list[tuple]] = defaultdict(list)  # answers waiting for the patient's k-th burst
+        self._nb: Counter = Counter()             # bursts started per patient (answer positions)
+        self.answers_delivered = 0
+        self.req_rows: list[tuple] = []
         mk = lambda view: IncrementalEngine(  # noqa: E731
             self.index, gate=_never, use_timers=cfg.use_timers, ignore_after_death=True,
-            lazy_text=cfg.lazy_text, untrack_at_death=cfg.untrack_at_death, on_evaluate=self._hook(view))
+            lazy_text=cfg.lazy_text, untrack_at_death=cfg.untrack_at_death, on_evaluate=self._hook(view),
+            async_judge=self.async_judge,
+            on_request=(lambda *x: self._requests.append(x)) if view == "b" else None)
         self.eng = {"e": mk("e"), "b": mk("b")}
         self.eng_e, self.eng_b = self.eng["e"], self.eng["b"]
         self.records = {p["patient_id"]: p for p in patients}
@@ -249,6 +270,8 @@ class Partition:
         self.timing: dict[str, float] = {}
         self.history_events = 0
         self.history_after_death = 0
+        if cfg.judge == "schedule":
+            self._load_schedule()
 
     # ------------------------------------------------------------ helpers
 
@@ -285,6 +308,10 @@ class Partition:
         def hook(pid, cid, t, trig, old, new):
             s = self.cstat[cid]
             coh = self.coh[pid]
+            if trig == "answer":  # an answer is not an evaluation the strategies pay for
+                if view == "b" and old is not None and old.status != new.status:
+                    self._step[(pid, self.cnct[cid], t)].append(cid)
+                return
             if s != "text":  # rule-like results decide whether a pair is ruled out (null judge)
                 f_new = self._fails(cid, new.status)
                 f_old = old is not None and self._fails(cid, old.status)
@@ -404,6 +431,102 @@ class Partition:
                               ts_now.to_confirm if ts_now is not None else None,
                               trig, "|".join(cids), ev_id, ev_kind, ev_code))
         self._step.clear()
+
+    # ------------------------------------------------ asynchronous judging
+
+    def _load_schedule(self) -> None:
+        """``judge="schedule"``: answers recorded elsewhere (e.g. by the stream), for this partition's patients."""
+        import json
+
+        with open(self.cfg.answer_schedule, encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                if r["patient_id"] in self.records:
+                    self._push_answer(int(r["at"]), r["patient_id"], int(r["after_bursts"]), r["answer"],
+                                      r.get("grp"))
+
+    def _push_answer(self, at: int, pid: str, after_bursts: int, answer: dict, grp=None) -> None:
+        """``grp``: answers of one patient with the same group are applied in one call (the stream applies
+        consecutive answers together); None = everything due for the patient at once."""
+        heapq.heappush(self._answer_heap, (at, self._answer_seq, pid, after_bursts, answer, grp))
+        self._answer_seq += 1
+
+    def _apply_grouped(self, pid: str, items: list[tuple]) -> None:
+        """items: (answer, grp) in order; consecutive equal groups in one call."""
+        i = 0
+        while i < len(items):
+            j = i + 1
+            while j < len(items) and items[j][1] == items[i][1]:
+                j += 1
+            self._apply_answers(pid, [a for a, _ in items[i:j]])
+            i = j
+
+    def _after_step(self, t: int) -> None:
+        """Turn the requests of the last engine call into scheduled stub answers (delay 0: deliver now)."""
+        if not self._requests:
+            return
+        reqs, self._requests = self._requests, []
+        if self.cfg.request_log:
+            self._log_requests(reqs)
+        if self.cfg.judge != "stub":
+            return
+        for pid, crit, tr, h, _trig in reqs:
+            ans = stub_answer({"request_id": request_id(pid, crit.criterion_id, h), "patient_id": pid,
+                               "trial_id": crit.nct_id, "criterion_id": crit.criterion_id, "facts_hash": h},
+                              answered_at=tr + self.cfg.answer_delay)
+            self._push_answer(tr + self.cfg.answer_delay, pid, self._nb[pid], ans)
+        if self.cfg.answer_delay == 0:
+            self._deliver_at(t)
+
+    def _log_requests(self, reqs) -> None:
+        import json as _json
+
+        from ctm.match.facts import fact_view, select_keys
+
+        views = self.cfg.request_log == "views"
+        for pid, crit, t, h, trig in reqs:
+            st = self.eng_b.states[pid]
+            pats = tuple(crit.depends_on)
+            n = 0
+            for k in select_keys(st, pats):
+                fam = k.split(":", 1)[0]
+                store = st.bounds if fam in ("cond", "med") else st.obs if fam == "lab" else st.points
+                n += len(store.get(k, ()))
+            vh = None
+            if views:
+                v = fact_view(st, pats)
+                vh = hashlib.sha1(_json.dumps([v["items"], v["deceased_at"]], separators=(",", ":"),
+                                              sort_keys=True).encode()).hexdigest()
+            self.req_rows.append((pid, crit.criterion_id, t, h, trig, n, vh))
+
+    def _deliver_at(self, t: int) -> None:
+        """Deliver every scheduled answer due at or before ``t`` (the engines' clock is already ``t``)."""
+        due: dict[str, list[tuple]] = defaultdict(list)
+        while self._answer_heap and self._answer_heap[0][0] <= t:
+            at, _, pid, k, ans, grp = heapq.heappop(self._answer_heap)
+            if self._nb[pid] < k:  # its burst (same second) is not processed yet: deliver right after it
+                self._deferred[pid].append((k, ans, grp))
+                continue
+            due[pid].append((ans, grp))
+        for pid in sorted(due):
+            self._apply_grouped(pid, due[pid])
+
+    def _deliver_deferred(self, pid: str) -> None:
+        wait = self._deferred.get(pid)
+        if not wait:
+            return
+        now = [(a, g) for k, a, g in wait if k <= self._nb[pid]]
+        self._deferred[pid] = [x for x in wait if x[0] > self._nb[pid]]
+        if now:
+            self._apply_grouped(pid, now)
+
+    def _apply_answers(self, pid: str, answers: list[dict]) -> None:
+        self._rows_b(self.eng_b.apply_answers(pid, answers))
+        self._count_e(self.eng_e.apply_answers(pid, answers))
+        self.answers_delivered += len(answers)
+        self._after_step(self.eng_b.clock)
 
     # ------------------------------------------------------ B samples
 
@@ -572,6 +695,7 @@ class Partition:
             for w, nct in timers:
                 heapq.heappush(self.gate_heap, (w, pid, nct))
         self.phase = "replay"
+        self._after_step(self.w0)
         self.timing["initial_load_s"] = time.perf_counter() - t0
 
     def replay(self) -> None:
@@ -606,6 +730,9 @@ class Partition:
             if self.gate_heap and self.gate_heap[0][0] <= ts:
                 g = (self.gate_heap[0][0], 2)
                 best = g if best is None or g < best else best
+            if self._answer_heap and self._answer_heap[0][0] <= ts:
+                a = (self._answer_heap[0][0], 3)
+                best = a if best is None or a < best else best
             if best is None:
                 return
             t, kind = best
@@ -615,16 +742,20 @@ class Partition:
             elif kind == 1:
                 self.checkpoint(t)
                 self.ck_i += 1
-            else:
+            elif kind == 2:
                 while self.gate_heap and self.gate_heap[0][0] == t:
                     _, pid, nct = heapq.heappop(self.gate_heap)
                     st = self.eng_b.states[pid]
                     if nct not in self.eng_b.tracked[pid] and self.gate.admits(st, nct, t):
                         self._admit(pid, nct, t, False)
+                self._after_step(t)
+            else:
+                self._deliver_at(t)
 
     def advance(self, t: int) -> None:
         self._count_e(self.eng_e.advance_time(t))
         self._rows_b(self.eng_b.advance_time(t))
+        self._after_step(t)
 
     def close_day(self, mid: int) -> None:
         m = self._m(mid - 1)
@@ -637,6 +768,13 @@ class Partition:
     def burst(self, ts: int, pid: str, evs: list[dict]) -> None:
         if pid not in self.records:
             return
+        self._nb[pid] += 1
+        self._burst(ts, pid, evs)
+        if self.async_judge:
+            self._after_step(ts)
+            self._deliver_deferred(pid)
+
+    def _burst(self, ts: int, pid: str, evs: list[dict]) -> None:
         if self.cur_day is None:
             self.cur_day = ts // DAY
         eng_e = self.eng_e
@@ -822,6 +960,16 @@ class Partition:
         ever_tracked = Counter(self.coh[p] for p in first_admit)
         patients = Counter(self.coh.values())
         self.timing["peak_memory_mb"] = peak_memory_mb()
+        if self.cfg.request_log and self.cfg.out_dir:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            rp = Path(self.cfg.out_dir) / "_requests" / f"requests-{self.part_id:04d}.parquet"
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            cols = list(zip(*self.req_rows)) if self.req_rows else [[] for _ in range(7)]
+            names = ("patient_id", "criterion_id", "ts", "facts_hash", "trigger", "n_facts", "view_hash")
+            types = (pa.string(), pa.string(), pa.int64(), pa.string(), pa.string(), pa.int32(), pa.string())
+            pq.write_table(pa.table({n: pa.array(list(c), type=ty) for n, c, ty in zip(names, cols, types)}), str(rp))
         path = None
         if self.cfg.record_status_changes and self.cfg.out_dir:
             path = write_rows(self.rows, Path(self.cfg.out_dir) / "_parts" / f"status_changes-{self.part_id:04d}.parquet")

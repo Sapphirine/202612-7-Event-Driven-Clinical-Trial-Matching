@@ -60,16 +60,18 @@ class StepContext:
     use_timers: bool = True
     lazy_text: bool = False          # engine cascade: do not judge text criteria of ruled-out pairs
     untrack_at_death: bool = False   # engine: drop a patient's pairs when they die
+    async_judge: bool = False        # engine: text criteria wait for answers (requests + answer book)
 
     @classmethod
     def from_ruleset(cls, rs: RuleSet, gate_mode: str, window: tuple[int, int], use_timers: bool = True,
-                     lazy_text: bool = False, untrack_at_death: bool = False):
+                     lazy_text: bool = False, untrack_at_death: bool = False, async_judge: bool = False):
         return cls(DependencyIndex(rs.criteria), CandidateGate(rs.trials, gate_mode, window), use_timers,
-                   lazy_text, untrack_at_death)
+                   lazy_text, untrack_at_death, async_judge)
 
     def engine(self) -> IncrementalEngine:
         return IncrementalEngine(self.index, gate=_never, use_timers=self.use_timers, ignore_after_death=True,
-                                 lazy_text=self.lazy_text, untrack_at_death=self.untrack_at_death)
+                                 lazy_text=self.lazy_text, untrack_at_death=self.untrack_at_death,
+                                 async_judge=self.async_judge)
 
 
 def _load(ctx: StepContext, blob: Mapping[str, Any]) -> IncrementalEngine:
@@ -142,6 +144,25 @@ def patient_step(ctx: StepContext, blob: Mapping[str, Any], burst: list[Mapping[
         t = to_epoch(until)
         timers = _fire_gate_timers(ctx, eng, pid, timers, t, changes)
         changes += eng.advance_time(t)
+    return _dump(eng, pid, timers), changes
+
+
+def patient_answers(ctx: StepContext, blob: Mapping[str, Any], answers: list[Mapping[str, Any]],
+                    at=None) -> tuple[dict, list[StatusChange]]:
+    """Apply judge answers (``async_judge``) at the patient's clock, or at ``at`` if later.
+
+    Moving the clock first fires every gate and criterion timer due by then (as
+    ``patient_step(..., until=at)`` would), then the answers are applied.
+    """
+    eng = _load(ctx, blob)
+    pid = blob["engine"]["patient_id"]
+    timers = [tuple(x) for x in blob.get("gate_timers", [])]
+    changes: list[StatusChange] = []
+    if at is not None and to_epoch(at) > eng.clock:
+        t = to_epoch(at)
+        timers = _fire_gate_timers(ctx, eng, pid, timers, t, changes)
+        changes += eng.advance_time(t)
+    changes += eng.apply_answers(pid, answers)
     return _dump(eng, pid, timers), changes
 
 

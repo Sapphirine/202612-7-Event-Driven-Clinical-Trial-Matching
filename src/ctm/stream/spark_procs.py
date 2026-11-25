@@ -111,9 +111,10 @@ def pandas_processor_class():
         def handleInputRows(self, key, rows, timerValues):
             events = []
             for pdf in rows:
-                for v, kt in zip(pdf["value"], pdf["kafka_ts"]):
+                for v, kt, off in zip(pdf["value"], pdf["kafka_ts"], pdf["offset"]):
                     e = decode(v)
                     e["_kts"] = int(kt)
+                    e["_off"] = int(off)
                     events.append(e)
             yield self._frame(self._input(key[0], events, timerValues.getCurrentWatermarkInMs()))
 
@@ -154,6 +155,7 @@ def row_processor_class():
             for r in rows:
                 e = decode(r["value"])
                 e["_kts"] = int(r["kafka_ts"])
+                e["_off"] = int(r["offset"])
                 events.append(e)
             yield from self._rows(self._input(key[0], events, timerValues.getCurrentWatermarkInMs()))
 

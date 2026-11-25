@@ -29,7 +29,10 @@ CANON = ("patient_id", "nct_id", "ts", "from_status", "to_status", "from_blockin
 ENGINE_KEYS = ("events_applied", "duplicate_events", "patients_added", "criterion_evaluations",
                "evaluations_changed", "judge_calls", "timers_scheduled", "timers_fired", "trial_status_updates",
                "status_changes", "text_touches", "stale_marks", "deferred_judge_calls", "pairs_dropped_at_death",
-               "unknown_patient_events")
+               "unknown_patient_events",
+               # asynchronous judging (all 0 without it)
+               "judge_requests_repeated", "judge_answers_reused", "answers_received", "answers_applied",
+               "answers_stale", "answers_duplicate", "answers_untracked", "answers_unrequested")
 STATUSES = ("rule", "text", "unobservable", "human")
 
 
@@ -86,12 +89,29 @@ def final_pairs(rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str], tupl
             while j < len(lst) and lst[j][0] == lst[i][0]:
                 j += 1
             same = lst[i:j]
-            while same:  # follow the chain inside one second
-                nxt = next((x for x in same if (x[1], x[2]) == (cur or (None, None))), None)
-                if nxt is None:
-                    nxt = same[0]
-                same.remove(nxt)
-                cur = (nxt[3], nxt[4])
+            # The rows of one second form a path from the current state (from -> to edges); the path may
+            # loop (e.g. timer: ineligible -> possible, event: possible -> ineligible, answer: ineligible ->
+            # ineligible with another count), so following edges in table order can stop early. Whatever the
+            # order, the end of a path that uses every edge is fixed by the degrees: the one state entered
+            # once more than left, or the start if every state is entered as often as left.
+            start = cur or (None, None)
+            bal: Counter = Counter()
+            for x in same:
+                bal[(x[1], x[2])] -= 1
+                bal[(x[3], x[4])] += 1
+            ends = [s for s, d in bal.items() if d == 1]
+            starts = [s for s, d in bal.items() if d == -1]
+            if len(ends) == 1 and starts == [start] and all(d in (-1, 0, 1) for d in bal.values()):
+                cur = ends[0]
+            elif not ends and not starts and any((x[1], x[2]) == start for x in same):
+                cur = start
+            else:  # not one path (should not happen): follow the chain in table order
+                while same:
+                    nxt = next((x for x in same if (x[1], x[2]) == (cur or (None, None))), None)
+                    if nxt is None:
+                        nxt = same[0]
+                    same.remove(nxt)
+                    cur = (nxt[3], nxt[4])
             i = j
         out[k] = cur
     return out
@@ -170,6 +190,8 @@ def stream_counters(c: Mapping[str, int]) -> dict[str, int]:
         out[f"engine_evals_{k}"] = g(f"evals_{k}")
     for k in ("init", "event", "timer"):
         out[f"engine_evals_trigger_{k}"] = g(f"evals_trigger_{k}")
+    if g("evals_trigger_answer"):
+        out["engine_evals_trigger_answer"] = g("evals_trigger_answer")
     # the step drops events after death before the engine sees them; the offline engine counted them
     out["engine_events_received_incl_after_death"] = g("events_received") + g("events_after_death")
     out["events_after_death"] = g("events_after_death")

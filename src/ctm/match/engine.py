@@ -70,6 +70,21 @@ Counters: ``text_touches`` (would-be judge calls), ``judge_calls`` (made),
 ``judge_calls_avoided`` (= touches - calls), ``stale_marks``,
 ``deferred_judge_calls``. ``export_patient`` adds a ``stale`` list (lazy only).
 
+Asynchronous judging (``async_judge=True``, default False)
+---------------------------------------------------------
+No judge is called. A text criterion takes the answer accepted for its current
+facts (``ctm.match.facts``: the hash of the facts behind its ``depends_on``),
+or else is ``unknown`` ("awaiting model") and, if that (criterion, hash) has
+not been asked yet, produces a request (``on_request`` hook; recorded in the
+patient's open requests so it is never asked twice). :meth:`apply_answers`
+delivers answers: accepted only if the answer's ``facts_hash`` is the current
+one (else counted stale and dropped); the result and the pair's status are
+updated at the engine clock with trigger ``"answer"``. :meth:`full_recompute`
+uses the same answer book, so the guarantee below still holds given the same
+accepted answers. ``judge_calls`` keeps its meaning (text evaluations, i.e.
+what a synchronous judge would have been asked); new requests are
+``judge_requests``. Without answers, every number is the same as before.
+
 Bursts and replay hooks (additive, opt-in)
 ------------------------------------------
 * :meth:`process_burst` processes one *burst* (all events of one patient with
@@ -99,7 +114,8 @@ from ctm.rules.model import Criterion
 from ctm.state.patient_state import PatientState
 from ctm.state.timeutil import to_epoch, to_iso
 
-from .evaluation import DEFAULT_POLICY, UNKNOWN, Judge, Policy, Result, evaluate_criterion
+from .evaluation import DEFAULT_POLICY, MET, NOT_MET, UNKNOWN, Judge, Policy, Result, evaluate_criterion
+from .facts import FactHasher
 from .index import DependencyIndex
 from .trial import FAIL, TrialStatus, criterion_outcome, trial_status
 
@@ -110,6 +126,26 @@ DEFERRED = Result(UNKNOWN, ({"atom": "text", "status": UNKNOWN,
 Gate = Callable[[PatientState, str], bool]
 EvalHook = Callable[[str, str, int, str, "Result | None", Result], None]
 """``on_evaluate(patient_id, criterion_id, t, trigger, old_result, new_result)``."""
+RequestHook = Callable[[str, Criterion, int, str, str], None]
+"""``on_request(patient_id, criterion, t, facts_hash, trigger)`` - a new judge request (``async_judge``)."""
+
+ANSWER_VERDICTS = (MET, NOT_MET, UNKNOWN)
+
+
+def awaiting_result(facts_hash: str) -> Result:
+    """``async_judge``: a text criterion whose current facts have no accepted answer yet."""
+    return Result(UNKNOWN, ({"atom": "text", "status": UNKNOWN, "reason": "awaiting model",
+                             "facts_hash": facts_hash},))
+
+
+def answer_result(answer: Mapping[str, Any]) -> Result:
+    """``async_judge``: the result a text criterion takes from an accepted answer."""
+    ev = {"atom": "text", "status": answer["verdict"], "reason": answer.get("evidence"),
+          "facts_hash": answer["facts_hash"]}
+    for k in ("tier", "model", "confidence", "prompt_version", "answered_at", "request_id"):
+        if answer.get(k) is not None:
+            ev[k] = answer[k]
+    return Result(answer["verdict"], (ev,))
 
 
 def all_pairs(state: PatientState, nct_id: str) -> bool:
@@ -146,6 +182,22 @@ class Counters:
     deferred_judge_calls: int = 0
     """lazy_text: judge calls for a criterion that had been left stale in an earlier round."""
     pairs_dropped_at_death: int = 0
+    # asynchronous judging (``async_judge=True``); all 0 otherwise
+    judge_requests: int = 0
+    """New requests: text evaluations whose (criterion, facts hash) had neither an answer nor a request."""
+    judge_requests_repeated: int = 0
+    """Text evaluations whose (criterion, facts hash) was already requested and not answered yet."""
+    judge_answers_reused: int = 0
+    """Text evaluations answered from the patient's answer book (no request)."""
+    answers_received: int = 0
+    answers_applied: int = 0
+    answers_stale: int = 0
+    """Answers dropped because the criterion's facts changed since the request."""
+    answers_duplicate: int = 0
+    answers_untracked: int = 0
+    """Answers for a pair no longer tracked (or a patient the engine does not know)."""
+    answers_unrequested: int = 0
+    """Applied answers that matched the current facts but had no open request (counted, still applied)."""
 
     @property
     def llm_calls_needed(self) -> int:
@@ -219,8 +271,16 @@ class _Engine:
         on_evaluate: EvalHook | None = None,
         lazy_text: bool = False,
         untrack_at_death: bool = False,
+        async_judge: bool = False,
+        on_request: RequestHook | None = None,
     ):
         self.index = criteria if isinstance(criteria, DependencyIndex) else DependencyIndex(criteria)
+        self.async_judge = async_judge
+        self.on_request = on_request
+        self._book: dict[str, dict[str, tuple[str, dict]]] = {}   # pid -> {cid: (facts_hash, answer)}
+        self._asked: dict[str, dict[str, tuple[str, int]]] = {}   # pid -> {cid: (facts_hash, asked at)}
+        self.answer_outcomes: list[str] = []                       # of the last apply_answers call
+        self._hasher = FactHasher() if async_judge else None
         self.policy = policy
         self.judge = judge
         self.gate = gate or all_pairs
@@ -432,7 +492,10 @@ class _Engine:
                 pairs = []
                 for cid in self._criteria_of(nct):
                     crit = self.index.criteria[cid]
-                    r = evaluate_criterion(crit, st, t, self.policy, self.judge)
+                    if self.async_judge and crit.status == "text":
+                        r = self._text_result(pid, crit, t, register=False)
+                    else:
+                        r = evaluate_criterion(crit, st, t, self.policy, self.judge)
                     crit_out[(pid, cid)] = r.status
                     pairs.append((crit, r.status, r))
                 ts = trial_status(pairs, deceased)
@@ -469,6 +532,10 @@ class _Engine:
         }
         if self.lazy_text:  # only then, so blobs of non-lazy engines are unchanged
             blob["stale"] = sorted(self._stale.get(pid, ()))
+        if self._book.get(pid):
+            blob["answers"] = {cid: [h, a] for cid, (h, a) in sorted(self._book[pid].items())}
+        if self._asked.get(pid):
+            blob["asked"] = {cid: [h, t] for cid, (h, t) in sorted(self._asked[pid].items())}
         return blob
 
     def import_patient(self, blob: Mapping[str, Any]) -> None:
@@ -491,13 +558,19 @@ class _Engine:
         stale = blob.get("stale") or ()
         if stale:
             self._stale[pid] = {cid: -1 for cid in stale}  # -1: stale since an earlier step
+        if blob.get("answers"):
+            self._book[pid] = {cid: (h, dict(a)) for cid, (h, a) in blob["answers"].items()}
+        if blob.get("asked"):
+            self._asked[pid] = {cid: (h, int(t)) for cid, (h, t) in blob["asked"].items()}
 
     def drop_patient(self, patient_id: str) -> None:
         """Forget a patient entirely (state, results, timers); counters are kept."""
         pid = patient_id
         for d in (self.states, self.tracked, self._tracked_cids, self.results, self.trial_statuses,
-                  self._stale):
+                  self._stale, self._book, self._asked):
             d.pop(pid, None)
+        if self._hasher is not None:
+            self._hasher.forget(pid)
         for key in [k for k in self._timer_at if k[0] == pid]:
             del self._timer_at[key]  # heap entries become stale and are skipped
 
@@ -510,6 +583,99 @@ class _Engine:
     def stale_text(self, patient_id: str) -> set[str]:
         """lazy_text: text criteria of this patient left un-judged (their pairs are ruled out)."""
         return set(self._stale.get(patient_id, ()))
+
+    # ------------------------------------------------------ asynchronous judging
+
+    def facts_hash(self, patient_id: str, criterion: Criterion) -> str:
+        """The hash of the facts ``criterion`` depends on, for this patient now (``ctm.match.facts``)."""
+        hasher = self._hasher or FactHasher()
+        return hasher(self.states[patient_id], tuple(criterion.depends_on))
+
+    def _text_result(self, pid: str, crit: Criterion, t: int, register: bool, trigger: str = "event") -> Result:
+        """``async_judge``: the answer for the current facts, or "awaiting model" (and a request if new)."""
+        h = self.facts_hash(pid, crit)
+        got = self._book.get(pid, {}).get(crit.criterion_id)
+        if got is not None and got[0] == h:
+            if register:
+                self.counters.judge_answers_reused += 1
+            return answer_result(got[1])
+        if register:
+            asked = self._asked.setdefault(pid, {})
+            prev = asked.get(crit.criterion_id)
+            if prev is not None and prev[0] == h:
+                self.counters.judge_requests_repeated += 1
+            else:
+                asked[crit.criterion_id] = (h, t)
+                self.counters.judge_requests += 1
+                if self.on_request is not None:
+                    self.on_request(pid, crit, t, h, trigger)
+        return awaiting_result(h)
+
+    def open_requests(self, patient_id: str) -> dict[str, tuple[str, int]]:
+        """``async_judge``: {criterion_id: (facts_hash, asked at)} still waiting for an answer."""
+        return dict(self._asked.get(patient_id, {}))
+
+    def answer_book(self, patient_id: str) -> dict[str, tuple[str, dict]]:
+        """``async_judge``: {criterion_id: (facts_hash, answer)} accepted for this patient."""
+        return dict(self._book.get(patient_id, {}))
+
+    def apply_answers(self, patient_id: str, answers: Iterable[Mapping[str, Any]], as_of=None
+                      ) -> list[StatusChange]:
+        """Apply judge answers to one patient at the engine clock (moved to ``as_of`` first if later).
+
+        An answer is accepted only if its ``facts_hash`` equals the hash of the
+        criterion's current facts; otherwise it is stale and dropped. An accepted
+        answer is kept in the patient's answer book (the latest per criterion:
+        facts only grow, so an earlier hash can never be current again), closes
+        the open request, and sets the criterion's result (evidence, tier, model
+        in ``Result.evidence``); the pair's status is updated with trigger
+        ``"answer"``. Answers never re-open a pair, so the cascade needs no extra
+        step: a pair an answer rules out asks nothing more until it reopens.
+        """
+        changes: list[StatusChange] = []
+        if as_of is not None:
+            changes += self._advance_to(to_epoch(as_of))
+        pid = patient_id
+        c = self.counters
+        ncts: set[str] = set()
+        t = self.clock
+        out = self.answer_outcomes = []  # per answer: applied | stale | duplicate | untracked
+        for a in answers:
+            c.answers_received += 1
+            cid = str(a["criterion_id"])
+            if pid not in self.states or cid not in self._tracked_cids.get(pid, ()):
+                c.answers_untracked += 1
+                out.append("untracked")
+                continue
+            if a.get("verdict") not in ANSWER_VERDICTS:
+                raise ValueError(f"answer for {cid}: bad verdict {a.get('verdict')!r}")
+            crit = self.index.criteria[cid]
+            h = self.facts_hash(pid, crit)
+            if a.get("facts_hash") != h:
+                c.answers_stale += 1
+                out.append("stale")
+                continue
+            book = self._book.setdefault(pid, {})
+            if cid in book and book[cid][0] == h:
+                c.answers_duplicate += 1
+                out.append("duplicate")
+                continue
+            out.append("applied")
+            asked = self._asked.get(pid, {})
+            if asked.get(cid, (None,))[0] != h:
+                c.answers_unrequested += 1
+            asked.pop(cid, None)
+            book[cid] = (h, {k: a.get(k) for k in ("request_id", "verdict", "facts_hash", "confidence", "tier",
+                                                     "model", "evidence", "prompt_version", "answered_at")
+                             if a.get(k) is not None})
+            self._stale.get(pid, {}).pop(cid, None)
+            c.answers_applied += 1
+            assert t is not None
+            if self._evaluate(pid, cid, t, "answer"):
+                ncts.add(crit.nct_id)
+        if ncts:
+            changes += self._update_trials(pid, sorted(ncts), t, "answer")
+        return changes
 
     @property
     def pending_timers(self) -> int:
@@ -645,11 +811,15 @@ class _Engine:
         """Stop tracking one pair without reporting; returns its last status."""
         self.tracked[pid].discard(nct)
         stale = self._stale.get(pid, {})
+        book = self._book.get(pid, {})
+        asked = self._asked.get(pid, {})
         for cid in self.index.criteria_of(nct):
             self._tracked_cids[pid].discard(cid)
             self.results[pid].pop(cid, None)
             self._timer_at.pop((pid, cid), None)
             stale.pop(cid, None)
+            book.pop(cid, None)
+            asked.pop(cid, None)
         return self.trial_statuses[pid].pop(nct, None)
 
     def _evaluate(self, pid: str, cid: str, t: int, trigger: str) -> bool:
@@ -659,9 +829,12 @@ class _Engine:
         """
         crit = self.index.criteria[cid]
         c = self.counters
-        if crit.status == "text":
+        if crit.status == "text" and trigger != "answer":
             c.judge_calls += 1
-        res = evaluate_criterion(crit, self.states[pid], t, self.policy, self.judge)
+        if self.async_judge and crit.status == "text":
+            res = self._text_result(pid, crit, t, register=trigger != "answer", trigger=trigger)
+        else:
+            res = evaluate_criterion(crit, self.states[pid], t, self.policy, self.judge)
         c.criterion_evaluations += 1
         c.evaluations_by_status[crit.status] = c.evaluations_by_status.get(crit.status, 0) + 1
         c.evaluations_by_trigger[trigger] = c.evaluations_by_trigger.get(trigger, 0) + 1

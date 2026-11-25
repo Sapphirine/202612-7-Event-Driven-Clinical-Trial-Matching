@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS pair_status (
     breakdown         jsonb,
     failed_criteria   jsonb,
     pending_criteria  jsonb,
+    pending_evidence  jsonb,              -- {criterion_id: [evidence...]} for pending rule items (rule_unknown,
+                                          -- partial_rule): why the rule cannot decide yet (at most 3 each)
     sim_ts            timestamptz,        -- the patient's simulated clock when this row was written
     last_change_ts    timestamptz,        -- simulated time of the last status change
     batch_id          bigint NOT NULL,
@@ -89,10 +91,17 @@ CREATE TABLE IF NOT EXISTS status_changes (
     event_id       text,                  -- the event that touched the first changed criterion
     event_kind     text,
     event_code     text,
+    answer_grp     bigint,                -- trigger answer: the group of answers applied in that call
+                                          -- (judge_answers.grp, with patient_id unique)
+    answer_requests text,                 -- trigger answer: request ids of the applied answers of this
+                                          -- change's criteria, '|'-separated
     PRIMARY KEY (batch_id, patient_id, src, seq)
 );
 CREATE INDEX IF NOT EXISTS status_changes_patient ON status_changes (patient_id, ts);
 CREATE INDEX IF NOT EXISTS status_changes_trial ON status_changes (nct_id, ts);
+CREATE INDEX IF NOT EXISTS status_changes_ts ON status_changes (ts);
+ALTER TABLE status_changes ADD COLUMN IF NOT EXISTS answer_grp bigint;
+ALTER TABLE status_changes ADD COLUMN IF NOT EXISTS answer_requests text;
 
 -- Every judge (LLM) request of a text criterion (append-only) --------------------------------
 
@@ -106,10 +115,88 @@ CREATE TABLE IF NOT EXISTS judge_requests (
     ts            timestamptz NOT NULL,   -- simulated time of the request
     trigger       text,                   -- initial_load | admission | event | timer
     facts_hash    text,                   -- SHA-1 of the patient facts the criterion depends on
+    request_id    text,                   -- async judging: the contract's request id
+    criterion_kind text,                  -- async judging: inclusion | exclusion
     PRIMARY KEY (batch_id, patient_id, src, seq)
 );
 CREATE INDEX IF NOT EXISTS judge_requests_patient ON judge_requests (patient_id, ts);
 CREATE INDEX IF NOT EXISTS judge_requests_criterion ON judge_requests (criterion_id);
+-- schemas created before async judging get the two columns here
+ALTER TABLE judge_requests ADD COLUMN IF NOT EXISTS request_id text;
+ALTER TABLE judge_requests ADD COLUMN IF NOT EXISTS criterion_kind text;
+CREATE INDEX IF NOT EXISTS judge_requests_task ON judge_requests (criterion_id, facts_hash);
+CREATE INDEX IF NOT EXISTS judge_requests_pc ON judge_requests (patient_id, criterion_id);
+
+-- Asynchronous judging ------------------------------------------------------------------------
+-- judge_tasks: one row per distinct (criterion, facts hash) the operator asked about. The sink inserts it
+-- (ON CONFLICT DO NOTHING, in the batch transaction) with the fact view of the first request; the bridge
+-- (jobs/11_judge_bridge.py) judges open tasks and stores the answer here. Every request with the same
+-- (criterion_id, facts_hash) gets this answer (fan-out through judge_requests).
+
+CREATE TABLE IF NOT EXISTS judge_tasks (
+    criterion_id    text NOT NULL,
+    facts_hash      text NOT NULL,
+    nct_id          text,
+    criterion_kind  text,                 -- inclusion | exclusion (polarity, the verdict is about the text)
+    facts_z         bytea,                -- the fact view (zlib-compressed JSON, ctm.match.facts.fact_view)
+    n_facts         int,
+    first_batch     bigint,
+    first_ts        timestamptz,          -- simulated time of the first request
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    status          text NOT NULL DEFAULT 'open',   -- open | answered | superseded (a newer request of the
+                                                    -- same patient and criterion exists: never judged)
+    verdict         text,                 -- met | not_met | unknown
+    confidence      real,
+    tier            text,                 -- local | cloud | cache
+    model           text,
+    evidence        text,
+    prompt_version  text,
+    latency_ms      bigint,
+    cost_usd        double precision,
+    answered_at     timestamptz,          -- wall clock (judging service)
+    stored_at       timestamptz,          -- wall clock (bridge wrote the answer)
+    PRIMARY KEY (criterion_id, facts_hash)
+);
+CREATE INDEX IF NOT EXISTS judge_tasks_open ON judge_tasks (created_at) WHERE status = 'open';
+
+-- judge_deliveries: an answer message produced to Kafka for one request (written by the bridge after the
+-- producer flushed). A restarted bridge sends what is answered and not delivered; a request delivered twice
+-- (crash between flush and insert) is harmless: the engine drops the second copy (answers_duplicate).
+CREATE TABLE IF NOT EXISTS judge_deliveries (
+    request_id    text PRIMARY KEY,
+    patient_id    text NOT NULL,
+    criterion_id  text NOT NULL,
+    facts_hash    text NOT NULL,
+    produced_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- judge_answers: what the operator did with every answer message (append-only, idempotent by batch like
+-- status_changes). outcome: applied | stale | duplicate | untracked. after_bursts / at: where the answer
+-- landed in the patient's history (the schedule an offline replay needs to reproduce the stream).
+CREATE TABLE IF NOT EXISTS judge_answers (
+    batch_id      bigint NOT NULL,
+    patient_id    text NOT NULL,
+    src           char(1) NOT NULL,
+    seq           int NOT NULL,
+    nct_id        text,
+    criterion_id  text NOT NULL,
+    request_id    text,
+    facts_hash    text,
+    outcome       text NOT NULL,
+    at            timestamptz,            -- the patient's simulated clock when applied
+    after_bursts  int,                    -- bursts the operator had applied to the patient before it
+    grp           bigint,                 -- answers applied in one call share it (offset of the first)
+    kafka_offset  bigint,
+    kafka_ts      timestamptz,            -- when the bridge produced it
+    verdict       text,
+    tier          text,
+    model         text,
+    answer        jsonb,
+    PRIMARY KEY (batch_id, patient_id, src, seq)
+);
+CREATE INDEX IF NOT EXISTS judge_answers_request ON judge_answers (request_id);
+CREATE INDEX IF NOT EXISTS judge_answers_patient ON judge_answers (patient_id, criterion_id);
+ALTER TABLE pair_status ADD COLUMN IF NOT EXISTS pending_evidence jsonb;
 
 -- One row per micro-batch (and one for the initial state, batch_id = -1) ---------------------
 
@@ -149,5 +236,10 @@ CREATE TABLE IF NOT EXISTS batch_metrics (
     counters          jsonb,
     progress          jsonb,
     attempts          int NOT NULL DEFAULT 1,  -- > 1: the batch was executed again (after a crash)
-    replaced_rows     bigint NOT NULL DEFAULT 0 -- rows of an earlier attempt that the retry deleted
+    replaced_rows     bigint NOT NULL DEFAULT 0, -- rows of an earlier attempt that the retry deleted
+    answers_applied   bigint,             -- async judging: answer messages accepted in this batch
+    answers_stale     bigint              -- async judging: answer messages dropped as stale
 );
+-- schemas created before these columns existed
+ALTER TABLE batch_metrics ADD COLUMN IF NOT EXISTS answers_applied bigint;
+ALTER TABLE batch_metrics ADD COLUMN IF NOT EXISTS answers_stale bigint

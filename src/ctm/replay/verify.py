@@ -30,6 +30,7 @@ from collections import Counter
 from typing import Any
 
 from ctm.match import DependencyIndex, IncrementalEngine, RecheckAllEngine
+from ctm.match.facts import FactHasher  # noqa: F401  (moved there; re-exported for old imports)
 from ctm.state import PatientState, to_epoch
 from ctm.state.timeutil import DAY
 
@@ -39,87 +40,10 @@ from .rulesets import RuleSet
 from .source import iter_bursts, iter_events
 
 ENGINES = ("B1", "B1c", "B2", "B2c", "B3", "B3c", "ours_event", "ours_burst")
-_FAMILY_STORE = {"cond": "bounds", "med": "bounds", "lab": "obs", "proc": "points", "enc": "points"}
 
 
 def _never(state, nct) -> bool:
     return False
-
-
-class FactHasher:
-    """Hash of the patient facts matching a set of dependency key patterns.
-
-    Per key, an order-independent sum of per-fact SHA-1 digests is kept and
-    updated incrementally (facts only grow); per prefix (``cond:``,
-    ``lab:LOINC:``, ``*``) and per pattern set the result is memoised by the
-    patient's fact count.
-    """
-
-    def __init__(self):
-        self._key: dict[tuple[str, str], tuple[int, int, int, frozenset]] = {}
-        self._prefix: dict[tuple[str, str], tuple[int, str]] = {}
-        self._set: dict[tuple[str, tuple[str, ...]], tuple[int, str]] = {}
-
-    @staticmethod
-    def _fact_digest(f) -> int:
-        return int.from_bytes(hashlib.sha1(repr(f).encode()).digest()[:8], "big")
-
-    def key_hash(self, st: PatientState, key: str) -> int:
-        store = getattr(st, _FAMILY_STORE.get(key.split(":", 1)[0], "points"))
-        facts = store.get(key, ())
-        memo = self._key.get((st.patient_id, key))
-        n = len(facts)
-        if memo is not None and memo[0] == n:
-            return memo[1]
-        if memo is not None and n > memo[0]:
-            old_n, total, mx, at_mx = memo
-            new = [f for f in reversed(facts[-(n - old_n) - len(at_mx):]) if f[0] >= mx and f[1] not in at_mx]
-            if len(new) == n - old_n:
-                for f in new:
-                    total = (total + self._fact_digest(f)) % (1 << 64)
-                mx2 = facts[-1][0]
-                at = frozenset(f[1] for f in facts if f[0] == mx2) if mx2 != mx else at_mx | {f[1] for f in new}
-                self._key[(st.patient_id, key)] = (n, total, mx2, at)
-                return total
-        total = 0
-        for f in facts:
-            total = (total + self._fact_digest(f)) % (1 << 64)
-        mx = facts[-1][0] if facts else 0
-        self._key[(st.patient_id, key)] = (n, total, mx, frozenset(f[1] for f in facts if f[0] == mx))
-        return total
-
-    def prefix_hash(self, st: PatientState, prefix: str) -> str:
-        n = st.n_events
-        memo = self._prefix.get((st.patient_id, prefix))
-        if memo and memo[0] == n:
-            return memo[1]
-        parts = []
-        for store in (st.bounds, st.obs, st.points):
-            for k in store:
-                if k.startswith(prefix):
-                    parts.append((k, self.key_hash(st, k)))
-        parts.sort()
-        h = hashlib.sha1(repr(parts).encode()).hexdigest()
-        self._prefix[(st.patient_id, prefix)] = (n, h)
-        return h
-
-    def __call__(self, st: PatientState, patterns: tuple[str, ...]) -> str:
-        n = st.n_events
-        memo = self._set.get((st.patient_id, patterns))
-        if memo and memo[0] == n:
-            return memo[1]
-        parts = []
-        for p in patterns:
-            if p == "*":
-                parts.append((p, self.prefix_hash(st, "")))
-            elif p.endswith("*"):
-                parts.append((p, self.prefix_hash(st, p[:-1])))
-            else:
-                parts.append((p, self.key_hash(st, p)))
-        parts.append(("death", repr(st.death)))
-        h = hashlib.sha1(repr(parts).encode()).hexdigest()
-        self._set[(st.patient_id, patterns)] = (n, h)
-        return h
 
 
 def execute_strategies(cfg: ReplayConfig, rs: RuleSet, patients: list[dict], end: int | None = None) -> dict:

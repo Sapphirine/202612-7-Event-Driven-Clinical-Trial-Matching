@@ -65,10 +65,26 @@ def encode_tick(ts) -> bytes:
 
 
 def decode(value: bytes | str) -> dict:
-    """Message value -> event dict with integer epoch ``ts`` (what the engine uses)."""
+    """Message value -> event dict with integer epoch ``ts`` (what the engine uses).
+
+    Judge answers (``kind == "judge_answer"``) carry no ``ts``: they are not events and take effect at the
+    patient's clock when they arrive."""
     d = json.loads(value)
-    d["ts"] = to_epoch(d["ts"])
+    if d.get("ts") is not None:
+        d["ts"] = to_epoch(d["ts"])
     return d
+
+
+ANSWER = "judge_answer"
+
+
+def encode_answer(answer: Mapping[str, Any]) -> tuple[bytes, bytes]:
+    """(key, value) bytes of one judge answer message on the patient-events topic (key = patient_id).
+
+    No ``ts``: Spark gives it a null event time, so it neither moves the watermark nor is dropped as late."""
+    v = {"kind": ANSWER, **{k: v for k, v in answer.items() if k != "kind"}}
+    v.pop("ts", None)
+    return str(answer["patient_id"]).encode(), json.dumps(v, separators=(",", ":"), ensure_ascii=False).encode()
 
 
 def is_tick(d: Mapping[str, Any]) -> bool:

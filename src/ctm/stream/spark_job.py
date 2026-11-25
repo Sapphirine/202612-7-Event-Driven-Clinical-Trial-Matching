@@ -179,11 +179,14 @@ def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, in
     if max_offsets:
         src = src.option("maxOffsetsPerTrigger", str(max_offsets))
     raw = src.load()
+    # offset: the processor takes a key's messages in log order (events and judge answers interleaved);
+    # the events topic has one partition, so the offset is a total order
     parsed = (raw.select(F.col("value").cast("string").alias("value"),
-                         F.unix_millis(F.col("timestamp")).alias("kafka_ts"))
+                         F.unix_millis(F.col("timestamp")).alias("kafka_ts"), F.col("offset"))
               .withColumn("j", F.from_json("value", "patient_id string, ts string, kind string"))
-              .select("value", "kafka_ts", F.col("j.patient_id").alias("patient_id"), F.col("j.kind").alias("kind"),
-                      F.to_timestamp(F.col("j.ts")).alias("ts")))
+              .select("value", "kafka_ts", "offset", F.col("j.patient_id").alias("patient_id"),
+                      F.col("j.kind").alias("kind"), F.to_timestamp(F.col("j.ts")).alias("ts")))
+    # judge answers have no ts -> null event time: they do not move the watermark and are never late
     # ticks promise "everything up to ts is written": their event time counts ts + delay
     parsed = parsed.withColumn("event_time", F.when(F.col("kind") == "tick",
                                                     F.timestamp_seconds(F.unix_seconds(F.col("ts")) + F.lit(delay_s)))
@@ -193,7 +196,7 @@ def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, in
     # would then never reach the watermark
     wm = parsed.withWatermark("event_time", f"{delay_s} seconds").filter(
         F.col("kind").isNull() | (F.col("kind") != "tick") | F.col("event_time").isNull())
-    grouped = wm.select("patient_id", "value", "kafka_ts", "event_time").groupBy("patient_id")
+    grouped = wm.select("patient_id", "value", "kafka_ts", "offset", "event_time").groupBy("patient_id")
     init = None
     if init_state:
         init = spark.read.parquet(init_state).groupBy("patient_id")

@@ -24,13 +24,15 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Iterable
 
-from .messages import is_tick
+from .messages import ANSWER, is_tick
 from .processor import Envelope, KeyProcessor
 
 
 class LocalStream:
-    def __init__(self, proc: KeyProcessor, delay_s: int = 0, compress_level: int = 1):
+    def __init__(self, proc: KeyProcessor, delay_s: int = 0, compress_level: int = 1, offsets: bool = True):
         self.proc = proc
+        self.offsets = offsets             # give messages Kafka-like offsets (_off), as the Spark job does
+        self.offset = -1
         self.delay = delay_s
         self.level = compress_level
         self.state: dict[str, tuple] = {}
@@ -56,6 +58,12 @@ class LocalStream:
         by_key: dict[str, list[dict]] = defaultdict(list)
         batch_max = None
         for m in msgs:
+            self.offset += 1
+            if m.get("kind") == ANSWER:  # null event time: no watermark contribution, never late
+                by_key[str(m["patient_id"])].append({**m, "_off": self.offset} if self.offsets else m)
+                continue
+            if self.offsets:
+                m = {**m, "_off": self.offset}
             et = int(m["ts"]) + (self.delay if is_tick(m) else 0)
             batch_max = et if batch_max is None else max(batch_max, et)
             if is_tick(m):

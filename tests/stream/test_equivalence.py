@@ -39,11 +39,11 @@ def _offline(cfg, dataset):
 
 
 def _stream(cfg, dataset, *, step_mode="session", max_per_batch=40, delay_s=400 * 86400, cut_bursts=False,
-            seed=0):
+            seed=0, async_judge=False, stream_cls=LocalStream):
     pcfg = ProcessorConfig(engine=EngineConfig(rules=cfg.rules, trials=cfg.trials, manifest=cfg.manifest,
                                                gate=cfg.gate, lazy_text=cfg.lazy_text,
                                                untrack_at_death=cfg.untrack_at_death),
-                           step_mode=step_mode)
+                           step_mode=step_mode, async_judge=async_judge)
     ctx = build_context(pcfg)
     proc = KeyProcessor(pcfg, ctx)
     patients = load_patients(dataset / "patients")
@@ -85,8 +85,10 @@ def _stream(cfg, dataset, *, step_mode="session", max_per_batch=40, delay_s=400 
             else:
                 out.append(b)
         batches = out
-    ls = LocalStream(proc, delay_s=delay_s)
+    ls = stream_cls(proc, delay_s=delay_s)
     ls.load_initial(envs)
+    if hasattr(ls, "boot_rows"):
+        ls.boot_rows(boot_rows)
     for b in batches:
         ls.run_batch(b)
     # end of the replay: once the stream has read everything, one tick just past the window end

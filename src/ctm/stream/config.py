@@ -80,6 +80,8 @@ class ProcessorConfig:
     step_mode: str = "session"         # "session" (load once per key and batch) or "pure" (patient_step per burst)
     judge_hash: bool = True            # compute the dependency-facts hash of every judge request
     compress_level: int = 1            # zlib level of the stored blob (0 = plain JSON; see docs/results/05)
+    async_judge: bool = False          # text criteria wait for judge answers (requests out, answers in)
+    facts_view: bool = True            # async_judge: attach the readable fact view to every request
 
     def to_dict(self) -> dict:
         d = asdict(self)

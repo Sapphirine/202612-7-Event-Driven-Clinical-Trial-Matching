@@ -36,6 +36,20 @@ Ordering, bursts and time
   the patient's clock passes it (before a later burst, or in
   :meth:`KeyProcessor.on_timer` when the watermark passes it). So *when* a
   timer fires (which micro-batch) changes latency, never results.
+
+Judge answers (``ProcessorConfig.async_judge``)
+-----------------------------------------------
+* A text criterion without an accepted answer is ``unknown`` ("awaiting model"); the engine emits a
+  request once per (criterion, facts hash) (output rows ``kind = "judge"`` with the request id in
+  ``payload`` and the fact view, zlib JSON, in ``data``).
+* Answers come back as messages on the same topic and key (``kind = "judge_answer"``, no ``ts``: a null
+  event time, so they neither move the watermark nor count as late). The processor takes a key's
+  messages in Kafka offset order (``_off``): an answer is applied at the patient's clock when it is
+  reached, i.e. after the bursts before it in the log; behind an incomplete burst it waits in ``pend``.
+  Consecutive answers (nothing between them) are applied in one engine call.
+* Every answer is logged (output rows ``kind = "answer"``): outcome (applied | stale | duplicate |
+  untracked), the number of bursts applied before it (``after_bursts``), the clock (``ts``) and its group.
+  That log is the schedule with which the offline replay reproduces the stream (jobs/06 ``--judge schedule``).
 """
 
 from __future__ import annotations
@@ -52,18 +66,41 @@ from ctm.replay.rulesets import load_ruleset
 from ctm.state import to_epoch
 
 from .config import ProcessorConfig, repo_path
-from .messages import burst_complete, group_bursts
+from .messages import burst_complete
 from .session import (Outputs, TracingStepContext, finish_session, next_wakeup, pair_summaries,
                       start_session)
 
 OUTPUT_COLUMNS = ("kind", "patient_id", "src", "seq", "nct_id", "criterion_id", "ts", "cohort", "from_status",
                   "to_status", "from_blocking", "to_blocking", "to_confirm", "trigger", "criteria", "event_id",
-                  "event_kind", "event_code", "facts_hash", "payload")
+                  "event_kind", "event_code", "facts_hash", "payload", "data")
 OUTPUT_DDL = ("kind string, patient_id string, src string, seq int, nct_id string, criterion_id string, ts long, "
               "cohort string, from_status string, to_status string, from_blocking int, to_blocking int, "
               "to_confirm int, trigger string, criteria string, event_id string, event_kind string, "
-              "event_code string, facts_hash string, payload string")
+              "event_code string, facts_hash string, payload string, data binary")
 STATE_DDL = "blob binary, timer_ms long, pend string, digests string"
+ANSWER_KIND = "judge_answer"
+
+
+def order_items(items: list[dict]) -> list[dict]:
+    """Messages of one key in arrival order: by Kafka offset when known; else events by (ts, event_id), then
+    answers (the order the tests and the offline replay use)."""
+    if items and all(x.get("_off") is not None for x in items):
+        return sorted(items, key=lambda x: int(x["_off"]))
+    ev = sorted((x for x in items if x.get("kind") != ANSWER_KIND), key=lambda e: (int(e["ts"]), str(e["event_id"])))
+    return ev + [x for x in items if x.get("kind") == ANSWER_KIND]
+
+
+def strip_internal(a: Mapping[str, Any]) -> dict:
+    """An answer message without the stream's bookkeeping fields."""
+    return {k: v for k, v in a.items() if not k.startswith("_") and k != "kind"}
+
+
+def pack_facts(facts: Mapping[str, Any] | None) -> bytes | None:
+    return None if facts is None else zlib.compress(json.dumps(facts, separators=(",", ":")).encode(), 6)
+
+
+def unpack_facts(data: bytes | None) -> dict | None:
+    return None if data is None else json.loads(zlib.decompress(bytes(data)))
 
 
 # ------------------------------------------------------------------ envelope
@@ -84,19 +121,36 @@ def unpack_blob(data: bytes) -> dict:
 class Envelope:
     blob: dict
     timer_ms: int | None = None
-    pend: list[dict] = field(default_factory=list)
+    pend: list[dict] = field(default_factory=list)   # waiting messages (an incomplete burst, answers behind it)
     digests: dict[str, str] = field(default_factory=dict)
+    nb: int = 0                                      # bursts applied so far (where answers land, for the log)
 
     def pack(self, level: int = 1) -> tuple:
-        return (pack_blob(self.blob, level), -1 if self.timer_ms is None else int(self.timer_ms),
-                json.dumps(self.pend, separators=(",", ":")) if self.pend else "",
+        if self.nb:
+            pend = json.dumps({"q": self.pend, "nb": self.nb}, separators=(",", ":"))
+        else:
+            pend = json.dumps(self.pend, separators=(",", ":")) if self.pend else ""
+        return (pack_blob(self.blob, level), -1 if self.timer_ms is None else int(self.timer_ms), pend,
                 json.dumps(self.digests, separators=(",", ":")))
 
     @classmethod
     def unpack(cls, t: tuple) -> "Envelope":
         blob, timer_ms, pend, digests = t
+        p = json.loads(pend) if pend else []
+        q, nb = (p["q"], int(p["nb"])) if isinstance(p, dict) else (p, 0)
         return cls(unpack_blob(bytes(blob)), None if timer_ms is None or timer_ms < 0 else int(timer_ms),
-                   json.loads(pend) if pend else [], json.loads(digests) if digests else {})
+                   q, json.loads(digests) if digests else {}, nb)
+
+
+def judge_out_row(r: Mapping[str, Any], src: str, seq: int) -> dict:
+    """A judge-request output row: request id and kind in ``payload``, the fact view (zlib JSON) in ``data``."""
+    row = {"kind": "judge", "src": src, "seq": seq,
+           **{k: r.get(k) for k in ("patient_id", "nct_id", "criterion_id", "ts", "trigger", "facts_hash")}}
+    if r.get("request_id") is not None:
+        row["payload"] = json.dumps({"request_id": r["request_id"], "criterion_kind": r.get("criterion_kind")},
+                                    separators=(",", ":"))
+        row["data"] = pack_facts(r.get("facts"))
+    return row
 
 
 def digest(summary: Mapping[str, Any]) -> str:
@@ -118,7 +172,8 @@ def build_context(cfg: ProcessorConfig) -> TracingStepContext:
         rs = load_ruleset(repo_path(e.rules), repo_path(e.trials) if e.trials else None, repo_path(e.manifest))
         ctx = TracingStepContext.build(rs, e.gate, (to_epoch(e.window_start), to_epoch(e.window_end)),
                                        use_timers=e.use_timers, lazy_text=e.lazy_text,
-                                       untrack_at_death=e.untrack_at_death, judge_hash=cfg.judge_hash)
+                                       untrack_at_death=e.untrack_at_death, judge_hash=cfg.judge_hash,
+                                       async_judge=cfg.async_judge, facts_view=cfg.facts_view)
         _CTX[key] = ctx
     return ctx
 
@@ -142,12 +197,19 @@ class KeyProcessor:
 
     # -- entry points ---------------------------------------------------------
 
-    def on_input(self, pid: str, env: Envelope | None, events: list[dict], watermark_ms: int) -> Result:
-        """New events of one patient in this micro-batch (any order; ``ts`` epoch seconds)."""
+    def on_input(self, pid: str, env: Envelope | None, items: list[dict], watermark_ms: int) -> Result:
+        """New messages of one patient in this micro-batch: events (``ts`` epoch seconds) and judge answers
+        (``kind == "judge_answer"``). With ``_off`` (Kafka offset) they are taken in offset order;
+        without it, events are taken in (ts, event_id) order and answers after them."""
         t0 = time.perf_counter()
         wm_s = self._wm(watermark_ms)
         extra = Counter()
+        events = [x for x in items if x.get("kind") != ANSWER_KIND]
         if env is None:  # a patient the initial state did not know: start empty at its first event
+            if not events:  # only answers for an unknown patient: nothing to apply them to
+                extra["answers_received"] += len(items)
+                extra["answers_untracked"] += len(items)
+                return Result(None, [self._stat_row(pid, "i", 0, None, Counter(extra, keys=1), [])], None)
             from .session import initial_blob
             first = min(int(e["ts"]) for e in events)
             blob, out0 = initial_blob(self.ctx, {"patient_id": pid}, [], first)
@@ -156,29 +218,11 @@ class KeyProcessor:
         else:
             out0 = None
         s = start_session(self.ctx, env.blob, pure=self.pure)
-        fresh = []
-        for e in list(env.pend) + list(events):
-            if s.has_event(str(e["event_id"])):
-                extra["duplicates"] += 1
-            else:
-                fresh.append(e)
-        groups = group_bursts(fresh)
-        extra["duplicates"] += len(fresh) - sum(len(b) for _, b in groups)
-        pend: list[dict] = []
-        kts: list[int] = []
-        for i, (ts, b) in enumerate(groups):
-            if not burst_complete(ts, b, i < len(groups) - 1, wm_s):
-                pend = b
-                break
-            if ts < s.clock():
-                extra["late_bursts"] += 1
-                extra["late_events"] += len(b)
-            s.burst(b)
-            extra["bursts"] += 1
-            extra["events_in"] += len(b)
-            kts += [int(e["_kts"]) for e in b if e.get("_kts") is not None]
+        log: list[dict] = []
+        queue = list(env.pend) + order_items(items)
+        pend, kts, nb = self._drain(s, queue, wm_s, extra, log, env.nb)
         self._advance(s, wm_s, pend)
-        return self._finish(s, env, pend, kts, extra, "i", t0, out0)
+        return self._finish(s, env, pend, kts, extra, "i", t0, out0, log, nb)
 
     def on_timer(self, pid: str, env: Envelope | None, watermark_ms: int) -> Result:
         """The key's event-time timer expired (watermark passed it)."""
@@ -188,19 +232,85 @@ class KeyProcessor:
         wm_s = self._wm(watermark_ms)
         s = start_session(self.ctx, env.blob, pure=self.pure)
         extra = Counter(timer_calls=1)
-        pend = list(env.pend)
-        kts: list[int] = []
-        if pend:
-            ts = int(pend[0]["ts"])
-            if burst_complete(ts, pend, False, wm_s):
-                s.burst(pend)
-                extra["bursts"] += 1
-                extra["events_in"] += len(pend)
-                extra["bursts_completed_by_watermark"] += 1
-                kts += [int(e["_kts"]) for e in pend if e.get("_kts") is not None]
-                pend = []
+        log: list[dict] = []
+        pend, kts, nb = self._drain(s, list(env.pend), wm_s, extra, log, env.nb, by_timer=True)
         self._advance(s, wm_s, pend)
-        return self._finish(s, env, pend, kts, extra, "t", t0, None)
+        return self._finish(s, env, pend, kts, extra, "t", t0, None, log, nb)
+
+    def _drain(self, s, queue: list[dict], wm_s: int | None, extra: Counter, log: list[dict], nb: int,
+               by_timer: bool = False) -> tuple[list[dict], list[int], int]:
+        """Process the queue in order: bursts (when complete) and answers (behind an incomplete burst they wait).
+
+        Returns (what still waits, Kafka timestamps of the events applied, bursts applied so far)."""
+        cur: list[dict] = []        # events of the current, maybe incomplete, burst (one second)
+        waiting: list[dict] = []    # answers that arrived after ``cur`` started
+        grp: list[dict] = []        # consecutive answers with nothing between them: applied in one call
+        kts: list[int] = []
+        seen: set[str] = set()
+
+        def flush():
+            if grp:
+                self._apply_answers(s, list(grp), extra, log, nb)
+                grp.clear()
+
+        def run_burst():
+            nonlocal nb, cur, waiting
+            b = sorted(cur, key=lambda e: str(e["event_id"]))
+            ts = int(b[0]["ts"])
+            if ts < s.clock():
+                extra["late_bursts"] += 1
+                extra["late_events"] += len(b)
+            nb += 1
+            s.burst(b)
+            extra["bursts"] += 1
+            extra["events_in"] += len(b)
+            if by_timer:
+                extra["bursts_completed_by_watermark"] += 1
+            kts.extend(int(e["_kts"]) for e in b if e.get("_kts") is not None)
+            cur, w = [], waiting
+            waiting = []
+            if w:
+                self._apply_answers(s, w, extra, log, nb)
+
+        for x in queue:
+            if x.get("kind") == ANSWER_KIND:
+                if cur:
+                    waiting.append(x)
+                else:
+                    grp.append(x)
+                continue
+            flush()
+            eid = str(x["event_id"])
+            if eid in seen or s.has_event(eid):
+                extra["duplicates"] += 1
+                continue
+            if cur and int(x["ts"]) != int(cur[0]["ts"]):
+                run_burst()  # a later event of the patient: the previous burst is complete
+            seen.add(eid)
+            cur.append(x)
+            if burst_complete(int(x["ts"]), cur, False, None):  # burst_n reached
+                run_burst()
+        if cur and burst_complete(int(cur[0]["ts"]), cur, False, wm_s):
+            run_burst()
+        flush()
+        return cur + waiting, kts, nb
+
+    def _apply_answers(self, s, group: list[dict], extra: Counter, log: list[dict], nb: int) -> None:
+        """Apply consecutive judge answers in one call at the patient's clock; log where, in which group and
+        with what outcome (the schedule an offline replay needs to reproduce this)."""
+        clean = [strip_internal(a) for a in group]
+        n0 = len(s.out.changes)
+        outcomes = s.answers(clean)
+        g = group[0].get("_off")
+        # the status changes of this call point back to their answers (web pages: "changed by which answer")
+        rid = {c.get("criterion_id"): c.get("request_id") for c, o in zip(clean, outcomes) if o == "applied"}
+        for row in s.out.changes[n0:]:
+            reqs = [rid[c] for c in (row.get("criteria") or "").split("|") if rid.get(c)]
+            row["payload"] = json.dumps({"answer_grp": g, "answer_requests": reqs}, separators=(",", ":"))
+        for a, c, o in zip(group, clean, outcomes):
+            extra["answer_outcome_" + o] += 1
+            log.append({"answer": c, "after_bursts": nb, "at": s.clock(), "outcome": o, "kts": a.get("_kts"),
+                        "off": a.get("_off"), "grp": g})
 
     # -- internals ------------------------------------------------------------
 
@@ -222,8 +332,13 @@ class KeyProcessor:
         if target > s.clock():
             s.advance(target)
 
+    @staticmethod
+    def _stat_row(pid, src, seq, ts, c: Counter, kts: list[int]) -> dict:
+        return {"kind": "stat", "patient_id": pid, "src": src, "seq": seq, "ts": ts,
+                "payload": json.dumps({"c": dict(c), "kts": kts}, separators=(",", ":"))}
+
     def _finish(self, s, env: Envelope, pend: list[dict], kts: list[int], extra: Counter, src: str,
-                t0: float, out0: Outputs | None) -> Result:
+                t0: float, out0: Outputs | None, log: list[dict] | None = None, nb: int = 0) -> Result:
         blob = s.blob()
         out = finish_session(s)
         if out0 is not None:  # unknown patient: its (empty) initial load
@@ -238,7 +353,17 @@ class KeyProcessor:
             rows.append({"kind": "change", "src": src, "seq": seq, **r})
             seq += 1
         for r in out.judge:
-            rows.append({"kind": "judge", "src": src, "seq": seq, **r})
+            rows.append(judge_out_row(r, src, seq))
+            seq += 1
+        for a in log or ():
+            ans = a["answer"]
+            rows.append({"kind": "answer", "patient_id": pid, "src": src, "seq": seq, "nct_id": ans.get("trial_id"),
+                         "criterion_id": ans.get("criterion_id"), "ts": a["at"], "facts_hash": ans.get("facts_hash"),
+                         "trigger": a["outcome"],
+                         "payload": json.dumps({"after_bursts": a["after_bursts"], "kts": a["kts"], "off": a["off"],
+                                                "grp": a["grp"], "answer": ans}, separators=(",", ":"))})
+            if a["kts"] is not None:
+                extra["answer_latency_n"] += 1
             seq += 1
         # pair rows: every tracked pair whose summary changed, and pairs dropped (death)
         summ = pair_summaries(self.ctx, blob)
@@ -279,10 +404,8 @@ class KeyProcessor:
         c["keys"] += 1
         c["pending_events"] += len(pend)
         c["step_us"] += int((time.perf_counter() - t0) * 1e6)
-        stat = {"kind": "stat", "patient_id": pid, "src": src, "seq": seq, "ts": blob["clock"],
-                "payload": json.dumps({"c": dict(c), "kts": kts}, separators=(",", ":"))}
-        rows.append(stat)
-        return Result(Envelope(blob, timer_ms, pend, digests), rows, timer_ms)
+        rows.append(self._stat_row(pid, src, seq, blob["clock"], c, kts))
+        return Result(Envelope(blob, timer_ms, pend, digests, nb), rows, timer_ms)
 
     @staticmethod
     def _pair_row(pid, cohort, nct, sm, tracked, clock, lc, src, seq) -> dict:
@@ -311,7 +434,7 @@ def initial_envelope(ctx: TracingStepContext, cfg: ProcessorConfig, record: Mapp
         rows.append({"kind": "change", "src": "b", "seq": seq, **r})
         seq += 1
     for r in out.judge:
-        rows.append({"kind": "judge", "src": "b", "seq": seq, **r})
+        rows.append(judge_out_row(r, "b", seq))
         seq += 1
     digests = {}
     for nct, sm in pair_summaries(ctx, blob).items():

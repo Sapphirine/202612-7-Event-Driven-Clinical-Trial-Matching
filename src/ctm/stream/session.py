@@ -30,33 +30,51 @@ from typing import Any, Mapping
 from ctm.match import IncrementalEngine, StatusChange
 from ctm.match.trial import FAIL, PENDING, criterion_outcome
 from ctm.replay.partition import EVAL_STATUSES, item_kind
-from ctm.replay.step import StepContext, _dump, _fire_gate_timers, _load, new_patient, next_wakeup, patient_step
-from ctm.replay.verify import FactHasher
+from ctm.replay.step import (StepContext, _dump, _fire_gate_timers, _load, new_patient, next_wakeup,
+                             patient_answers, patient_step)
+from ctm.match.facts import FactHasher, fact_view
+from ctm.match.judging import request_id
 from ctm.rules.keys import event_key
 from ctm.state import to_epoch
 
 _COUNTER_KEYS = ("events_applied", "duplicate_events", "criterion_evaluations", "evaluations_changed",
                  "judge_calls", "timers_scheduled", "timers_fired", "trial_status_updates", "status_changes",
                  "events_after_death", "text_touches", "stale_marks", "deferred_judge_calls",
-                 "pairs_dropped_at_death", "patients_added", "events_received", "unknown_patient_events")
+                 "pairs_dropped_at_death", "patients_added", "events_received", "unknown_patient_events",
+                 # asynchronous judging (the engine's judge_requests is the tracer's own count below)
+                 "judge_requests_repeated", "judge_answers_reused", "answers_received", "answers_applied",
+                 "answers_stale", "answers_duplicate", "answers_untracked", "answers_unrequested")
+
+
+def judge_row(item: tuple, trigger: str) -> dict:
+    """A judge-request output row from a tracer item (async items carry the request extras)."""
+    pid, nct, cid, t, trig, h = item[:6]
+    row = {"patient_id": pid, "nct_id": nct, "criterion_id": cid, "ts": t, "trigger": trigger, "facts_hash": h}
+    if len(item) > 6:
+        row.update(item[6])
+    return row
 
 
 def _never(state, nct) -> bool:
     return False
 
 
+
+
 class Tracer:
     """Collects what the engines do during one session (reset with :meth:`begin`)."""
 
-    def __init__(self, judge_hash: bool = True):
+    def __init__(self, judge_hash: bool = True, facts_view: bool = True):
         self.judge_hash = judge_hash
+        self.facts_view = facts_view
         self.begin()
 
     def begin(self) -> None:
         self.engines: list[IncrementalEngine] = []
         self.evals: Counter = Counter()          # (phase, status) -> n; phase init|admit|replay
         self.timer_evals = 0
-        self.judge: list[tuple] = []             # (pid, nct, cid, t, trigger, facts_hash)
+        self.judge: list[tuple] = []             # (pid, nct, cid, t, trigger, facts_hash[, request extras])
+        self.answer_evals = 0
         self.step: dict[tuple[str, str, int], list[str]] = defaultdict(list)
         self.to_confirm: list[int] = []          # aligned with the changes reported by _update_trials
         self.touched: set[str] = set()           # trials with an evaluated criterion
@@ -66,9 +84,23 @@ class Tracer:
     def attach(self, eng: IncrementalEngine) -> None:
         self.engines.append(eng)
 
+    def on_request(self, eng, pid, crit, t, h, trig) -> None:
+        """async_judge: a new (criterion, facts hash) request; carries what the judging service needs."""
+        extra = {"request_id": request_id(pid, crit.criterion_id, h), "criterion_text": crit.text,
+                 "criterion_kind": crit.polarity}
+        if self.facts_view:
+            extra["facts"] = fact_view(eng.states[pid], tuple(crit.depends_on), t)
+        self.judge.append((pid, crit.nct_id, crit.criterion_id, t, trig, h, extra))
+
     def on_evaluate(self, eng, pid, cid, t, trig, old, new) -> None:
         crit = eng.index.criteria[cid]
         s = crit.status
+        if trig == "answer":
+            self.answer_evals += 1
+            self.touched.add(crit.nct_id)
+            if old is not None and old.status != new.status:
+                self.step[(pid, crit.nct_id, t)].append(cid)
+            return
         if trig == "init":
             phase = "init" if self.phase == "init" else "admit"
         else:
@@ -77,7 +109,7 @@ class Tracer:
                 self.timer_evals += 1
         self.evals[(phase, s)] += 1
         self.touched.add(crit.nct_id)
-        if s == "text":
+        if s == "text" and not eng.async_judge:
             h = None
             if self._hasher is not None:
                 h = self._hasher(eng.states[pid], tuple(crit.depends_on))
@@ -103,7 +135,8 @@ class TracingEngine(IncrementalEngine):
 
     def __init__(self, *a, tracer: Tracer, **kw):
         self._tracer = tracer
-        super().__init__(*a, on_evaluate=lambda *x: tracer.on_evaluate(self, *x), **kw)
+        super().__init__(*a, on_evaluate=lambda *x: tracer.on_evaluate(self, *x),
+                         on_request=lambda *x: tracer.on_request(self, *x), **kw)
 
     def _update_trials(self, pid, ncts, t, trigger):
         out = super()._update_trials(pid, ncts, t, trigger)
@@ -121,16 +154,18 @@ class TracingStepContext(StepContext):
 
     def engine(self) -> IncrementalEngine:  # same options as StepContext.engine()
         eng = TracingEngine(self.index, gate=_never, use_timers=self.use_timers, ignore_after_death=True,
-                            lazy_text=self.lazy_text, untrack_at_death=self.untrack_at_death, tracer=self.tracer)
+                            lazy_text=self.lazy_text, untrack_at_death=self.untrack_at_death,
+                            async_judge=self.async_judge, tracer=self.tracer)
         self.tracer.attach(eng)
         return eng
 
     @classmethod
     def build(cls, rs, gate_mode: str, window: tuple[int, int], *, use_timers: bool = True,
-              lazy_text: bool = False, untrack_at_death: bool = False, judge_hash: bool = True):
+              lazy_text: bool = False, untrack_at_death: bool = False, judge_hash: bool = True,
+              async_judge: bool = False, facts_view: bool = True):
         base = StepContext.from_ruleset(rs, gate_mode, window, use_timers, lazy_text, untrack_at_death)
         return cls(base.index, base.gate, base.use_timers, base.lazy_text, base.untrack_at_death,
-                   Tracer(judge_hash))
+                   async_judge=async_judge, tracer=Tracer(judge_hash, facts_view))
 
 
 # ---------------------------------------------------------------- outputs
@@ -243,6 +278,26 @@ class PatientSession:
             changes += self.eng.advance_time(until)
         self._emit(changes, None, "admission")
 
+    def answers(self, answers: list[Mapping[str, Any]], at: int | None = None) -> list[str]:
+        """Apply judge answers (``async_judge``) at the patient's clock, or at ``at`` if later.
+
+        Same calls as :func:`ctm.replay.step.patient_answers`. Returns each answer's outcome
+        (applied | stale | duplicate | untracked)."""
+        self.tr.step.clear()
+        self.tr.to_confirm = []
+        if self.pure:
+            self._blob, changes = patient_answers(self.ctx, self._blob, answers, at)
+            outcomes = list(self.tr.engines[-1].answer_outcomes)
+        else:
+            changes = []
+            if at is not None and at > self.eng.clock:
+                self.gate_timers = _fire_gate_timers(self.ctx, self.eng, self.pid, self.gate_timers, at, changes)
+                changes += self.eng.advance_time(at)
+            changes += self.eng.apply_answers(self.pid, answers)
+            outcomes = list(self.eng.answer_outcomes)
+        self._emit(changes, None, "admission")
+        return outcomes
+
     def blob(self) -> dict:
         if self.pure:
             return self._blob
@@ -272,10 +327,10 @@ def finish_session(s: PatientSession) -> Outputs:
     """Collect judge requests and counters of the session (call once, after the last step)."""
     tr = s.tr
     out = s.out
-    for pid, nct, cid, t, trig, h in tr.judge:
-        out.judge.append({"patient_id": pid, "nct_id": nct, "criterion_id": cid, "ts": t,
-                          "trigger": "admission" if trig == "init" else trig, "facts_hash": h})
+    for item in tr.judge:
+        out.judge.append(judge_row(item, "admission" if item[4] == "init" else item[4]))
     c = tr.counters()
+    c["answer_evals"] += tr.answer_evals
     for (phase, st), n in tr.evals.items():
         c[f"{phase}_evals_{st}"] += n
     c["timer_evals"] += tr.timer_evals
@@ -306,9 +361,8 @@ def initial_blob(ctx: TracingStepContext, record: Mapping[str, Any], history: li
     for c, n in zip(changes, tr.to_confirm):
         out.changes.append(change_row(c, n, [], None, cohort, "initial_load"))
     assert len(tr.to_confirm) == len(changes)
-    for p, nct, cid, t, trig, h in tr.judge:
-        out.judge.append({"patient_id": p, "nct_id": nct, "criterion_id": cid, "ts": t,
-                          "trigger": "initial_load", "facts_hash": h})
+    for item in tr.judge:
+        out.judge.append(judge_row(item, "initial_load"))
     c = tr.counters()
     for (phase, st), n in tr.evals.items():
         c[f"{phase}_evals_{st}"] += n
@@ -335,6 +389,7 @@ def pair_summaries(ctx: StepContext, blob: Mapping[str, Any]) -> dict[str, dict]
     out = {}
     for nct, ts in e["trials"].items():
         failed, pending = [], []
+        pend_ev: dict[str, list] = {}
         kinds: Counter = Counter()
         for cid in ctx.index.criteria_of(nct):
             crit = crits[cid]
@@ -345,17 +400,30 @@ def pair_summaries(ctx: StepContext, blob: Mapping[str, Any]) -> dict[str, dict]
             o = criterion_outcome(crit, st)
             if o == FAIL:
                 ev = (r or {}).get("evidence") or []
-                failed.append([cid, st, ev[:3]])
+                failed.append([cid, st, ev[:FAILED_EVIDENCE_CAP]] + ([len(ev)] if len(ev) > FAILED_EVIDENCE_CAP else []))
             elif o == PENDING:
                 k = item_kind(crit)
                 kinds[k] += 1
                 pending.append([cid, k])
+                if k in PENDING_EVIDENCE_KINDS and cid not in stale:
+                    ev = (r or {}).get("evidence") or []
+                    if ev:
+                        pend_ev[cid] = ev[:PENDING_EVIDENCE_CAP]
         out[nct] = {"status": ts["status"], "failed": ts["failed"], "pending": ts["pending"],
                     "blocking": ts["blocking"], "to_confirm": ts.get("to_confirm", 0),
                     "opaque_pending": ts.get("opaque_pending", 0), "deceased": ts["deceased"],
                     "breakdown": dict(sorted(kinds.items())), "failed_criteria": failed,
                     "pending_criteria": pending}
+        if pend_ev:
+            out[nct]["pending_evidence"] = pend_ev
     return out
+
+
+# pair rows: evidence kept per failed criterion ([cid, status, evidence[:cap]] plus the full count as a 4th
+# element when it was cut) and per pending rule item (pending_evidence: why the rule cannot decide yet)
+FAILED_EVIDENCE_CAP = 10
+PENDING_EVIDENCE_CAP = 3
+PENDING_EVIDENCE_KINDS = ("rule_unknown", "partial_rule")
 
 
 __all__ = ["EVAL_STATUSES", "Outputs", "PatientSession", "Tracer", "TracingStepContext", "attribute_event",
