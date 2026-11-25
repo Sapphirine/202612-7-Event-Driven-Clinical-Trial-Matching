@@ -62,6 +62,7 @@ from .prompt import PROMPT_VERSION
 from .service import AnswerCache, EscalationPolicy, JudgeService
 
 ROOT = Path(__file__).resolve().parents[3]
+PROJECT_JUDGE_CAP_USD = 35.0   # total project cloud cap $60 minus the closed rules ledger ($24.28), rounded down
 PREFIX = "CTM_JUDGE_"
 
 
@@ -88,6 +89,18 @@ class AdapterConfig:
     on_cloud_skip: str = "local"
     shortcut: bool = True
     cache: str = str(ROOT / "data" / "processed" / "judge" / "cache.sqlite")
+    # batch path (judge_batch)
+    allow_over_cap: bool = False
+    batch_model: str = "claude-haiku-5-5"
+    batch_thinking: str = "adaptive"
+    batch_effort: str = "low"
+    batch_max_tokens: int = 2000
+    batch_chunk: int = 10_000
+    batch_poll_s: float = 30.0
+    batch_max_wait_s: float = 3600.0
+    batch_dir: str = str(ROOT / "data" / "processed" / "judge" / "batches")
+    escalate_max_usd: float | None = None
+    explicit: tuple = ()          # option names set explicitly (env / file)
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "AdapterConfig":
@@ -110,6 +123,7 @@ class AdapterConfig:
             else:
                 v = str(v)
             setattr(cfg, name, v)
+        cfg.explicit = tuple(sorted(k for k in vals if vals[k] not in (None, "")))
         cfg.check()
         return cfg
 
@@ -118,6 +132,11 @@ class AdapterConfig:
             raise ConfigError("CTM_JUDGE_LOCAL=0 and CTM_JUDGE_CLOUD=0: no tier left to answer")
         if self.cloud and (self.max_usd is None or self.max_usd <= 0):
             raise ConfigError("CTM_JUDGE_CLOUD=1 needs CTM_JUDGE_MAX_USD (limit on the spend ledger total)")
+        if self.max_usd is not None and self.max_usd > PROJECT_JUDGE_CAP_USD and not self.allow_over_cap:
+            raise ConfigError(f"CTM_JUDGE_MAX_USD={self.max_usd} is above the project cap for the judge ledger "
+                              f"(${PROJECT_JUDGE_CAP_USD:.2f}); set CTM_JUDGE_ALLOW_OVER_CAP=1 only if that is intended")
+        if self.escalate_max_usd is not None and self.max_usd is not None and self.escalate_max_usd > self.max_usd:
+            raise ConfigError("CTM_JUDGE_ESCALATE_MAX_USD cannot be above CTM_JUDGE_MAX_USD")
         if self.escalate not in ("rule_out", "none"):
             raise ConfigError("CTM_JUDGE_ESCALATE must be rule_out or none")
         if self.on_cloud_skip not in ("local", "unknown"):
@@ -234,6 +253,39 @@ def build(cfg: AdapterConfig, *, local=None, cloud=None, clock: Callable[[], flo
     return bj
 
 
+def batch_config(cfg: AdapterConfig) -> "BatchJudgeConfig":
+    """The batch path's configuration. Sonnet re-check only when CTM_JUDGE_ESCALATE=rule_out is set
+    explicitly AND CTM_JUDGE_ESCALATE_MAX_USD > 0 (the per-request default ``rule_out`` does not count)."""
+    from .batch_judge import BatchJudgeConfig
+
+    if not cfg.cloud:
+        raise ConfigError("judge_batch needs CTM_JUDGE_CLOUD=1 and CTM_JUDGE_MAX_USD (it only uses the cloud)")
+    esc = ("escalate" in cfg.explicit and cfg.escalate == "rule_out"
+           and cfg.escalate_max_usd is not None and cfg.escalate_max_usd > 0)
+    return BatchJudgeConfig(max_usd=float(cfg.max_usd), ledger=Path(cfg.ledger), batch_dir=Path(cfg.batch_dir),
+                            cache_path=None if cfg.cache.lower() in ("none", ":memory:") else Path(cfg.cache),
+                            model=cfg.batch_model, thinking=cfg.batch_thinking, effort=cfg.batch_effort,
+                            max_tokens=cfg.batch_max_tokens, chunk=cfg.batch_chunk, escalate=esc,
+                            escalate_max_usd=float(cfg.escalate_max_usd or 0.0), shortcut=cfg.shortcut,
+                            poll_s=cfg.batch_poll_s, max_wait_s=cfg.batch_max_wait_s)
+
+
+_BATCH = None
+
+
+def judge_batch(requests: list[dict]) -> list[dict]:
+    """The bridge's batch entry point (``--judge-batch ctm.judge.bridge_adapter:judge_batch``).
+
+    Off unless CTM_JUDGE_CLOUD=1 and CTM_JUDGE_MAX_USD are set; see :mod:`ctm.judge.batch_judge`."""
+    global _BATCH
+    from .batch_judge import BatchJudge
+
+    with _LOCK:
+        if _BATCH is None:
+            _BATCH = BatchJudge(batch_config(AdapterConfig.from_env()))
+    return _BATCH(requests)
+
+
 _DEFAULT: BridgeJudge | None = None
 _LOCK = threading.Lock()
 
@@ -247,4 +299,4 @@ def judge(requests: list[dict]) -> list[dict]:
     return _DEFAULT(requests)
 
 
-__all__ = ["AdapterConfig", "BridgeJudge", "ConfigError", "HourlyCap", "build", "judge"]
+__all__ = ["AdapterConfig", "BridgeJudge", "ConfigError", "HourlyCap", "batch_config", "build", "judge", "judge_batch"]
