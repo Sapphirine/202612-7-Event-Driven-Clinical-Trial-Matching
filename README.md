@@ -14,7 +14,7 @@ The system keeps every patient's clinical-trial matches up to date. When a patie
 
 ## Status
 
-Work in progress. As of 2026-11-24:
+Work in progress. As of 2026-11-25:
 
 - **Done**
   - Registry pipeline: 613,368 trials split into 7.46M criteria, with registry-wide statistics.
@@ -28,7 +28,8 @@ Work in progress. As of 2026-11-24:
   - Judge answers fed back into the stream asynchronously. Engine with answers equals full recomputation, and the stream equals the offline replay fed the same answers, through four interruptions. These checks used a stub judge, not a model.
   - Full conversion, scope A: 1,795 trials and 27,331 criteria for the five non-cancer diseases. 25.6% became full rules and 10.5% partial rules, for US$20.51.
   - Replay on the full rule set (1,795 trials, 22,901 patients, no model answers): 3.13M patient-trial pairs tracked at the end, 0 mismatches against full recomputation, 90.4M LLM requests over ten simulated years. The fair baseline needs the same number of LLM requests within 0.4%, and throughput fell to about 3,000 events/s because of the larger rule set.
-- **Not done yet**: a real model in the stream, the streaming job on the full rule set, and the trial-update stream.
+  - Streaming on the full rule set for the 1,000-patient sample: identical to the offline replay (684,563 status changes, 156,262 final pairs, 0 differences), about 2,500 events/s. A batch drain for judge requests (budget guard, dry run, resume after a crash, one question per pair per round) is verified with a stub judge only.
+- **Not done yet**: a real model in the stream, the full-population stream on the full rule set, and the trial-update stream.
 
 ## Setup
 
@@ -61,7 +62,7 @@ Data goes under `data/` and is not tracked; see `docs/setup/01_data.md` for the 
 - [docs/roadmap.md](docs/roadmap.md): schedule and checklists (Chinese)
 - [docs/setup/](docs/setup/): environment and data setup notes (Chinese)
 - [docs/design/](docs/design/): rule format specification (Chinese)
-- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming, web, judging, full conversion, full-rule-set replay (Chinese)
+- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming, web, judging, full conversion, full-rule-set replay, full-rule-set streaming (Chinese)
 - [docs/proposal/](docs/proposal/): proposal slides and script presented on 2026-11-13
 
 ## Layout
