@@ -14,7 +14,16 @@ The system keeps every patient's clinical-trial matches up to date. When a patie
 
 ## Status
 
-Work in progress. Layer 0 (setup) is done as of 2026-11-24: the registry snapshot and evaluation data are downloaded, Kafka, PostgreSQL and Spark run in Docker and pass smoke tests, Synthea pilots are measured, and both LLM tiers (local Qwen3 8B via Ollama, cloud Claude Sonnet 5.5) are tested. Layer 1 (small end-to-end run) is next.
+Work in progress. As of 2026-11-24:
+
+- **Done**
+  - Registry pipeline: 613,368 trials split into 7.46M criteria, with registry-wide statistics.
+  - Synthetic patients: 22,901 people, 26.6M events, replayable in time order.
+  - Rule format v1.1 and matching engine (dependency index, timers, cascade). It matches full recomputation exactly.
+  - Converter v2, piloted on 100 trials: 34% of criteria become executable rules.
+  - Local replay over ten simulated years with an ablation and a counted-and-executed comparison against three baselines.
+  - Streaming pipeline (Kafka, Spark Structured Streaming, PostgreSQL). Its output equals the offline replay for all 22,901 patients, at about 29,600 events/s on 16 cores.
+- **Not done yet**: the LLM judging service (text criteria are still "unknown"), the full conversion of the focus diseases, and the web UI.
 
 ## Setup
 
@@ -46,17 +55,29 @@ Data goes under `data/` and is not tracked; see `docs/setup/01_data.md` for the 
 - [docs/research_plan.md](docs/research_plan.md): design, research questions, experiments (Chinese)
 - [docs/roadmap.md](docs/roadmap.md): schedule and checklists (Chinese)
 - [docs/setup/](docs/setup/): environment and data setup notes (Chinese)
+- [docs/design/](docs/design/): rule format specification (Chinese)
+- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming (Chinese)
 - [docs/proposal/](docs/proposal/): proposal slides and script presented on 2026-11-13
 
-## Planned layout
+## Layout
 
 ```
-src/        pipeline code (batch, streaming, rules, LLM service, API)
-web/        dashboard
-tests/      unit tests
-scripts/    download and run scripts
+src/ctm/
+  trials/     registry ingest, criteria splitting
+  patients/   Synthea CSV to patient events, code vocabulary
+  rules/      rule format, schema, validation
+  state/      per-patient state
+  match/      matching engine: dependency index, timers, cascade
+  convert/    LLM conversion of criteria into rules
+  replay/     local replay and baseline counting
+  stream/     Kafka replayer, Spark streaming job
+  store/      PostgreSQL schema and sink
+jobs/       numbered Spark / batch jobs (01 ingest ... 08 stream match)
+scripts/    data download, Synthea generation, smoke tests, streaming experiments
+tests/      unit tests, one folder per package
+docker/     Spark image
+docs/       plan, roadmap, setup notes, design, results, proposal
 data/       local data, not tracked
-docs/       plans, proposal, report
 ```
 
 ## Data sources
