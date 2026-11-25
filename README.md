@@ -28,8 +28,8 @@ Work in progress. As of 2026-11-25:
   - Judge answers fed back into the stream asynchronously. Engine with answers equals full recomputation, and the stream equals the offline replay fed the same answers, through four interruptions. These checks used a stub judge, not a model.
   - Full conversion, scope A: 1,795 trials and 27,331 criteria for the five non-cancer diseases. 25.6% became full rules and 10.5% partial rules, for US$20.51.
   - Replay on the full rule set (1,795 trials, 22,901 patients, no model answers): 3.13M patient-trial pairs tracked at the end, 0 mismatches against full recomputation, 90.4M LLM requests over ten simulated years. The fair baseline needs the same number of LLM requests within 0.4%, and throughput fell to about 3,000 events/s because of the larger rule set.
-  - Streaming on the full rule set for the 1,000-patient sample: identical to the offline replay (684,563 status changes, 156,262 final pairs, 0 differences), about 2,500 events/s. A batch drain for judge requests (budget guard, dry run, resume after a crash, one question per pair per round) is verified with a stub judge only.
-- **Not done yet**: a real model in the stream, the full-population stream on the full rule set, and the trial-update stream.
+  - Streaming on the full rule set for the 1,000-patient sample: identical to the offline replay (684,563 status changes, 156,262 final pairs, 0 differences), about 2,500 events/s. A batch drain for judge requests (budget guard, dry run, resume after a crash, one question per pair per round) is verified with a stub judge for the equivalence checks. One small real-model smoke test also ran: Haiku 5.5 answered 380 tasks through the stream for US$0.0465, and a batch interrupted by a forced kill was resumed without a second submission.
+- **Not done yet**: the bulk judging run with a real model, the full-population stream on the full rule set, and the trial-update stream.
 
 ## Setup
 
