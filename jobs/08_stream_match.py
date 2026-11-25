@@ -1,0 +1,211 @@
+"""Streaming matcher: Kafka -> Spark Structured Streaming (transformWithState, state API v2) -> PostgreSQL.
+
+Runs in the spark container. Two steps, both under one run name (files in
+``/scratch/ctm_stream/<name>/``)::
+
+    # 1. starting state: history phase + initial evaluation at 2016-11-01, per patient (batch job),
+    #    plus the reference tables and the initial rows in PostgreSQL (schema "stream")
+    docker compose run --rm spark python3 jobs/08_stream_match.py init-state --name acc --sample 1000
+
+    # 2. the streaming query (until the topic is drained: --trigger available_now; or keep running:
+    #    --trigger "0 seconds"; stop it with Ctrl-C / docker stop, restart with the same command)
+    docker compose run --rm spark python3 jobs/08_stream_match.py run --name acc
+
+    # remove a run's checkpoint and initial state (the database is reset with ctm.store.apply --reset)
+    docker compose run --rm spark python3 jobs/08_stream_match.py clean --name acc
+
+Defaults are the R4 configuration of the offline replay (rules pilot_v2, gate
+``now``, cascade, untrack at death), RocksDB state store, watermark delay 1 simulated second (the single
+partition is in time order; the second only keeps the rest of a same-second burst from counting as late),
+at most 200,000 Kafka messages per micro-batch.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import signal
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+
+from ctm.stream.config import (EVENTS_DIR, EVENTS_TOPIC, PATIENTS_DIR, RULES_V2, SCRATCH, TRIALS_V2,  # noqa: E402
+                               WINDOW_END, EngineConfig, ProcessorConfig, pg_dsn, repo_path)
+
+
+def run_dir(name: str) -> Path:
+    return SCRATCH / name
+
+
+def sample_ids(n: int, seed: int) -> list[str] | None:
+    from ctm.replay.source import load_patients, sample_patients
+
+    if not n:
+        return None
+    return [p["patient_id"] for p in sample_patients(load_patients(repo_path(PATIENTS_DIR)), n, seed)]
+
+
+def proc_cfg(a) -> ProcessorConfig:
+    eng = EngineConfig(rules=a.rules, trials=a.trials)
+    return ProcessorConfig(engine=eng, horizon=None if a.horizon == "none" else a.horizon, step_mode=a.step_mode,
+                           judge_hash=not a.no_judge_hash, compress_level=a.compress)
+
+
+def cmd_init(a) -> int:
+    import psycopg
+
+    from ctm.replay.rulesets import load_ruleset
+    from ctm.replay.source import load_patients
+    from ctm.store import sink
+    from ctm.store.apply import apply
+    from ctm.stream.spark_job import build_initial_state, spark_session, write_initial_rows
+
+    cfg = proc_cfg(a)
+    d = run_dir(a.name)
+    d.mkdir(parents=True, exist_ok=True)
+    ids = sample_ids(a.sample, a.seed)
+    (d / "run.json").write_text(json.dumps({"name": a.name, "sample": a.sample, "seed": a.seed,
+                                            "config": cfg.to_dict()}, indent=1))
+    with psycopg.connect(pg_dsn()) as conn:
+        apply(conn, a.schema, reset=a.reset_db)
+    spark = spark_session("ctm-init-state", a.master, a.shuffle_partitions, kafka=False)
+    t0 = time.time()
+    info = build_initial_state(spark, cfg, ids, str(d / "init"), EVENTS_DIR, PATIENTS_DIR)
+    print(f"[init] state for {info['patients']} patients in {info['wall_s']} s")
+    rs = load_ruleset(repo_path(cfg.engine.rules), repo_path(cfg.engine.trials), repo_path(cfg.engine.manifest))
+    pats = load_patients(repo_path(PATIENTS_DIR))
+    if ids is not None:
+        keep = set(ids)
+        pats = [p for p in pats if p["patient_id"] in keep]
+    conn = sink.connect(pg_dsn(), a.schema)
+    st = sink.load_static(conn, rs, pats)
+    conn.close()
+    rows = write_initial_rows(spark, str(d / "init" / "rows"), a.schema)
+    out = {"patients": info["patients"], "build_s": info["wall_s"], "total_s": round(time.time() - t0, 1),
+           "static": st, "initial_rows": rows}
+    (d / "init_info.json").write_text(json.dumps(out, indent=1))
+    print(f"[init] {json.dumps(out)}")
+    spark.stop()
+    return 0
+
+
+def cmd_run(a) -> int:
+    from ctm.stream.spark_job import spark_session, start_query
+
+    cfg = proc_cfg(a)
+    d = run_dir(a.name)
+    init = d / "init" / "state"
+    if not init.exists():
+        print(f"[run] no initial state at {init}; run init-state first", file=sys.stderr)
+        return 2
+    ck = Path(a.checkpoint) if a.checkpoint else d / "checkpoint"
+    extra = {}
+    spark = spark_session("ctm-stream-match", a.master, a.shuffle_partitions, kafka=True, extra=extra)
+    q = start_query(spark, cfg, schema=a.schema, checkpoint=str(ck), init_state=str(init), topic=a.topic,
+                    max_offsets=a.max_offsets or None, delay_s=a.delay, trigger=a.trigger, query_name=a.name,
+                    min_partitions=a.min_partitions or a.shuffle_partitions, api=a.api)
+    stop = {"flag": False}
+
+    def on_term(signum, frame):
+        stop["flag"] = True
+
+    signal.signal(signal.SIGTERM, on_term)
+    t0 = time.time()
+    idle_since = None
+    last_input = (None, time.time())  # (batch id of the last batch with input, when it was seen)
+    stop_wm = None
+    if a.stop_at_watermark:
+        from ctm.state.timeutil import to_epoch
+
+        stop_wm = to_epoch(a.stop_at_watermark) * 1000
+    try:
+        while q.isActive:
+            if stop["flag"]:
+                print("[run] SIGTERM: stopping the query")
+                q.stop()
+                break
+            p = q.lastProgress
+            # idle = no new batch with input for max_idle_s (Spark neither runs nor reports batches without data)
+            if p is not None and p.get("numInputRows", 0) > 0 and p["batchId"] != last_input[0]:
+                last_input = (p["batchId"], time.time())
+            idle_since = last_input[1]
+            if p is not None and a.trigger != "available_now":
+                busy = p.get("numInputRows", 0) > 0
+                wm = (p.get("eventTime") or {}).get("watermark")
+                if stop_wm is not None and wm:
+                    from datetime import datetime
+
+                    wm_ms = int(datetime.fromisoformat(wm.replace("Z", "+00:00")).timestamp() * 1000)
+                    if wm_ms >= stop_wm and not busy:
+                        print(f"[run] watermark {wm} reached the stop point; stopping")
+                        q.stop()
+                        break
+                if a.max_idle_s and idle_since and time.time() - idle_since > a.max_idle_s:
+                    print(f"[run] idle for {a.max_idle_s} s; stopping")
+                    q.stop()
+                    break
+            time.sleep(1)
+        q.awaitTermination()
+    except KeyboardInterrupt:
+        q.stop()
+    print(f"[run] finished after {time.time() - t0:.1f} s")
+    spark.stop()
+    return 0
+
+
+def cmd_clean(a) -> int:
+    d = run_dir(a.name)
+    if d.exists():
+        shutil.rmtree(d)
+        print(f"[clean] removed {d}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("init-state", "run", "clean"):
+        p = sub.add_parser(name)
+        p.add_argument("--name", required=True, help="run name (folder under /scratch/ctm_stream)")
+        if name == "clean":
+            continue
+        p.add_argument("--schema", default="stream", help="PostgreSQL schema")
+        p.add_argument("--master", default="local[16]")
+        p.add_argument("--shuffle-partitions", type=int, default=24,
+                       help="partitions of the stateful operator (fixed by the first run of a checkpoint)")
+        p.add_argument("--rules", default=RULES_V2)
+        p.add_argument("--trials", default=TRIALS_V2)
+        p.add_argument("--horizon", default=WINDOW_END, help="never move a patient past this time ('none')")
+        p.add_argument("--step-mode", default="session", choices=("session", "pure"))
+        p.add_argument("--no-judge-hash", action="store_true")
+        p.add_argument("--compress", type=int, default=1,
+                       help="zlib level for stored blobs (0 = none; 1 is faster overall: smaller state transfers)")
+        if name == "init-state":
+            p.add_argument("--sample", type=int, default=1000, help="0 = everyone")
+            p.add_argument("--seed", type=int, default=6893)
+            p.add_argument("--reset-db", action="store_true", help="drop and recreate the schema first")
+        else:
+            p.add_argument("--topic", default=EVENTS_TOPIC)
+            p.add_argument("--checkpoint", default=None)
+            p.add_argument("--max-offsets", type=int, default=200_000, help="max Kafka messages per batch (0 = all)")
+            p.add_argument("--delay", type=int, default=1,
+                           help="watermark delay, simulated seconds. The topic's one partition is in time order, "
+                                "but Spark treats a row with event time <= the (previous batch's) watermark as late, "
+                                "so the rest of a same-second burst could be dropped with 0; 1 s avoids that")
+            p.add_argument("--min-partitions", type=int, default=None,
+                           help="Kafka read tasks per batch (default: the shuffle partitions)")
+            p.add_argument("--trigger", default="available_now", help="'available_now' or e.g. '0 seconds'")
+            p.add_argument("--stop-at-watermark", default=None, help="stop once the watermark reaches this time")
+            p.add_argument("--max-idle-s", type=float, default=0, help="stop after this long without input")
+            p.add_argument("--api", default="row", choices=("row", "pandas"),
+                           help="transformWithState (Row API) or transformWithStateInPandas")
+    a = ap.parse_args(argv)
+    return {"init-state": cmd_init, "run": cmd_run, "clean": cmd_clean}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

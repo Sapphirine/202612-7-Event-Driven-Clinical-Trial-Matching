@@ -9,6 +9,9 @@ numpy==2.3.5
 psycopg[binary]==3.3.9
 psycopg-binary==3.3.9
 confluent-kafka==2.16.2
+# transformWithStateInPandas (streaming state API v2) talks to the JVM with protobuf messages;
+# PySpark 4.2.1's generated code is protobuf 6.33.5, so the runtime must be 6.x >= 6.33.5.
+protobuf==6.33.5
 pytest==9.2.0
 iniconfig==2.3.1
 packaging==26.4

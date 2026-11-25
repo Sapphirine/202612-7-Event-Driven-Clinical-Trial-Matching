@@ -1,0 +1,250 @@
+"""Spark glue: the initial-state batch job, the streaming query, the sink and its metrics.
+
+Runs inside the ``spark`` container (PySpark 4.2.1). The per-key logic lives in
+:mod:`ctm.stream.processor`; this module only wires it to Spark:
+
+* ``ctm.stream.spark_procs`` - the ``StatefulProcessor`` (``transformWithState``, Row API, by default;
+  ``transformWithStateInPandas`` with ``api="pandas"``): event-time mode, one ``ValueState`` and one
+  event-time timer per patient;
+* :func:`build_initial_state` - history phase -> per-patient envelopes (Parquet) and the
+  initial status changes / judge requests / pair rows (PostgreSQL, ``batch_id = -1``);
+* :func:`start_query` - Kafka source -> parse -> watermark -> group by patient -> operator ->
+  ``foreachBatch`` sink (PostgreSQL), plus a listener that stores each batch's progress.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+from .config import EVENTS_TOPIC, IN_CONTAINER, ProcessorConfig, kafka_bootstrap, pg_dsn, repo_path
+from .processor import OUTPUT_COLUMNS, OUTPUT_DDL, build_context
+from .spark_procs import _cfg_from_dict, pandas_processor_class, row_processor_class
+
+ROCKSDB = "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
+BOOT_DDL = OUTPUT_DDL + ", blob binary, timer_ms long, digests string"
+
+
+def spark_session(app: str, master: str = "local[*]", shuffle_partitions: int = 24, kafka: bool = True,
+                  driver_memory: str | None = None, extra: dict | None = None):
+    import pyspark
+    from pyspark.sql import SparkSession
+
+    b = (SparkSession.builder.appName(app).master(master)
+         .config("spark.driver.memory", driver_memory or os.getenv("SPARK_DRIVER_MEMORY", "8g"))
+         .config("spark.sql.session.timeZone", "UTC")
+         .config("spark.sql.shuffle.partitions", str(shuffle_partitions))
+         .config("spark.ui.showConsoleProgress", "false")
+         .config("spark.sql.execution.arrow.pyspark.enabled", "true")
+         .config("spark.sql.streaming.stateStore.providerClass", ROCKSDB)
+         .config("spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled", "true")
+         .config("spark.sql.streaming.stateStore.rocksdb.boundedMemoryUsage", "true")
+         .config("spark.sql.streaming.stateStore.rocksdb.maxMemoryUsageMB", "1024")
+         .config("spark.python.worker.reuse", "true")
+         # keep the checkpoint small: every batch rewrites the blobs of the patients it touched
+         .config("spark.sql.streaming.minBatchesToRetain", "10"))
+    if os.getenv("SPARK_IVY_DIR"):
+        b = b.config("spark.jars.ivy", os.environ["SPARK_IVY_DIR"])
+    if Path("/scratch").is_dir():
+        b = b.config("spark.local.dir", "/scratch/spark-local")
+    if kafka:
+        b = b.config("spark.jars.packages", f"org.apache.spark:spark-sql-kafka-0-10_2.13:{pyspark.__version__}")
+    for k, v in (extra or {}).items():
+        b = b.config(k, str(v))
+    spark = b.getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+    return spark
+
+
+# ------------------------------------------------------------------ operator
+# The StatefulProcessor classes live in ctm.stream.spark_procs (Row API and pandas API variants).
+
+# ------------------------------------------------------------------ initial state
+
+
+def _boot_fn(cfg_d: dict, as_of: int):
+    def fn(left, right):
+        import pandas as pd
+
+        from .messages import decode
+        from .processor import initial_envelope
+
+        cfg = _cfg_from_dict(cfg_d)
+        ctx = build_context(cfg)
+        rec = left.iloc[0].to_dict()
+        rec = {k: (None if (v is None or (isinstance(v, float) and v != v) or v is pd.NaT) else v)
+               for k, v in rec.items()}
+        hist = sorted((decode(v) for v in right["value"]), key=lambda e: (e["ts"], e["event_id"]))
+        env, rows = initial_envelope(ctx, cfg, rec, hist, as_of)
+        packed = env.pack(cfg.compress_level)
+        out = [{k: r.get(k) for k in OUTPUT_COLUMNS} for r in rows]
+        for r in out:
+            r.update(blob=None, timer_ms=None, digests=None)
+        out.append({**{k: None for k in OUTPUT_COLUMNS}, "kind": "state", "patient_id": rec["patient_id"],
+                    "blob": packed[0], "timer_ms": packed[1], "digests": packed[3]})
+        return pd.DataFrame(out)
+
+    return fn
+
+
+def build_initial_state(spark, cfg: ProcessorConfig, patient_ids: list[str] | None, out_dir: str,
+                        events_dir: str, patients_dir: str) -> dict:
+    """History phase -> envelopes (Parquet at ``out_dir/state``) and initial rows (``out_dir/rows``)."""
+    from pyspark.sql import functions as F
+
+    from ctm.state import to_epoch
+
+    t0 = time.perf_counter()
+    as_of = to_epoch(cfg.engine.window_start)
+    pats = spark.read.parquet(repo_path(patients_dir))
+    hist = spark.read.parquet(repo_path(events_dir) + "/phase=history")
+    if patient_ids is not None:
+        ids = spark.createDataFrame([(p,) for p in patient_ids], "patient_id string")
+        pats = pats.join(F.broadcast(ids), "patient_id")
+        hist = hist.join(F.broadcast(ids), "patient_id")
+    cols = ["event_id", "patient_id", "kind", "system", "code", "display", "value_num", "value_text", "unit",
+            "encounter_id"]
+    hist = hist.select("patient_id", F.to_json(F.struct(*[F.col(c) for c in cols],
+                                                        F.unix_seconds("ts").alias("ts"))).alias("value"))
+    pats = pats.select("patient_id", "birth_date", "death_date", "sex", "race", "ethnicity", "cohort")
+    out = (pats.groupBy("patient_id").cogroup(hist.groupBy("patient_id"))
+           .applyInPandas(_boot_fn(cfg.to_dict(), as_of), BOOT_DDL))
+    tmp = out_dir.rstrip("/") + "/_all"
+    out.write.mode("overwrite").parquet(tmp)
+    allr = spark.read.parquet(tmp)
+    allr.filter("kind = 'state'").select("patient_id", "blob", "timer_ms", "digests") \
+        .write.mode("overwrite").parquet(out_dir.rstrip("/") + "/state")
+    allr.filter("kind != 'state'").select(*OUTPUT_COLUMNS).write.mode("overwrite").parquet(
+        out_dir.rstrip("/") + "/rows")
+    n_state = spark.read.parquet(out_dir.rstrip("/") + "/state").count()
+    return {"patients": n_state, "wall_s": round(time.perf_counter() - t0, 1)}
+
+
+# ------------------------------------------------------------------ streaming query
+
+
+class _Progress:
+    """StreamingQueryListener that writes each batch's progress to batch_metrics."""
+
+    def __new__(cls, schema: str, log=print):
+        from pyspark.sql.streaming import StreamingQueryListener
+
+        from ctm.store import sink
+
+        class L(StreamingQueryListener):
+            def __init__(self):
+                self.conn = sink.connect(pg_dsn(), schema)
+                self.last: dict | None = None
+
+            def onQueryStarted(self, event):
+                pass
+
+            def onQueryProgress(self, event):
+                p = json.loads(event.progress.json)
+                self.last = p
+                try:
+                    sink.write_progress(self.conn, p)
+                except Exception as e:  # never kill the query because of metrics
+                    log(f"[stream] progress write failed: {e}")
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+
+            def onQueryIdle(self, event):
+                pass
+
+            def onQueryTerminated(self, event):
+                pass
+
+        return L()
+
+
+def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, init_state: str | None,
+                topic: str = EVENTS_TOPIC, max_offsets: int | None = 200_000, delay_s: int = 1,
+                min_partitions: int | None = None, trigger: str = "available_now", query_name: str = "match",
+                api: str = "row", log=print):
+    from pyspark.sql import functions as F
+
+    from ctm.store import sink
+
+    src = (spark.readStream.format("kafka")
+           .option("kafka.bootstrap.servers", kafka_bootstrap())
+           .option("subscribe", topic)
+           .option("startingOffsets", "earliest"))
+    if min_partitions:  # split the partition's offset range into parallel read tasks
+        src = src.option("minPartitions", str(min_partitions))
+    if max_offsets:
+        src = src.option("maxOffsetsPerTrigger", str(max_offsets))
+    raw = src.load()
+    parsed = (raw.select(F.col("value").cast("string").alias("value"),
+                         F.unix_millis(F.col("timestamp")).alias("kafka_ts"))
+              .withColumn("j", F.from_json("value", "patient_id string, ts string, kind string"))
+              .select("value", "kafka_ts", F.col("j.patient_id").alias("patient_id"), F.col("j.kind").alias("kind"),
+                      F.to_timestamp(F.col("j.ts")).alias("ts")))
+    # ticks promise "everything up to ts is written": their event time counts ts + delay
+    parsed = parsed.withColumn("event_time", F.when(F.col("kind") == "tick",
+                                                    F.timestamp_seconds(F.unix_seconds(F.col("ts")) + F.lit(delay_s)))
+                               .otherwise(F.col("ts")))
+    # drop ticks after the watermark node; the condition mentions event_time on purpose: Spark pushes a
+    # filter below EventTimeWatermark when it does not reference the event-time column, and the ticks
+    # would then never reach the watermark
+    wm = parsed.withWatermark("event_time", f"{delay_s} seconds").filter(
+        F.col("kind").isNull() | (F.col("kind") != "tick") | F.col("event_time").isNull())
+    grouped = wm.select("patient_id", "value", "kafka_ts", "event_time").groupBy("patient_id")
+    init = None
+    if init_state:
+        init = spark.read.parquet(init_state).groupBy("patient_id")
+    if api == "pandas":
+        out = grouped.transformWithStateInPandas(pandas_processor_class()(cfg.to_dict()), OUTPUT_DDL, "append",
+                                                 "EventTime", initialState=init)
+    else:
+        out = grouped.transformWithState(row_processor_class()(cfg.to_dict()), OUTPUT_DDL, "append", "EventTime",
+                                         initialState=init)
+    conn = sink.connect(pg_dsn(), schema)
+
+    def write(df, batch_id):
+        t0 = time.time()
+        p0 = time.perf_counter()
+        tbl = df.toArrow()
+        collect_ms = int((time.perf_counter() - p0) * 1000)
+        rows = tbl.to_pylist()
+        try:
+            m = sink.write_batch(conn, int(batch_id), rows, query_name=query_name, started_at=t0,
+                                 collect_ms=collect_ms)
+        except Exception:
+            conn.rollback()
+            raise
+        log(f"[stream] batch {batch_id}: {len(rows)} rows, events {m['counters'].get('events_in', 0)}, "
+            f"changes {m['status_changes']}, judge {m['judge_requests']}, collect {collect_ms} ms, "
+            f"sink {m['sink_ms']} ms, p50 {m['latency_p50_ms']} ms, sim {m['sim_ts_max']}"
+            + (f", replaced {m['replaced_rows']} rows of an earlier attempt" if m["replaced_rows"] else ""))
+        if os.getenv("CTM_CRASH_AFTER_SINK") == str(batch_id) and not Path(checkpoint, "_crashed").exists():
+            # test hook: die hard after the database commit and before Spark commits the batch
+            Path(checkpoint, "_crashed").write_text(str(batch_id))
+            log(f"[stream] CTM_CRASH_AFTER_SINK: hard exit after batch {batch_id}")
+            os._exit(137)
+
+    spark.streams.addListener(_Progress(schema, log))
+    w = (out.writeStream.foreachBatch(write).option("checkpointLocation", checkpoint).queryName(query_name))
+    if trigger == "available_now":
+        w = w.trigger(availableNow=True)
+    else:
+        w = w.trigger(processingTime=trigger)
+    return w.start()
+
+
+def write_initial_rows(spark, rows_path: str, schema: str) -> dict:
+    """Send the initial-state rows (Parquet) to PostgreSQL as batch -1."""
+    from ctm.store import sink
+
+    rows = spark.read.parquet(rows_path).toArrow().to_pylist()
+    conn = sink.connect(pg_dsn(), schema)
+    m = sink.write_batch(conn, -1, rows, query_name="initial_state")
+    conn.close()
+    return {k: m[k] for k in ("status_changes", "judge_requests", "pair_rows")}
+
+
+__all__ = ["build_initial_state", "spark_session", "start_query", "write_initial_rows", "IN_CONTAINER"]
