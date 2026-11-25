@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trial Matching Dashboard</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<main>
+  <div class="row" style="justify-content:space-between;margin-bottom:8px">
+    <h1 style="margin:0">Live dashboard <span class="muted small" id="runInfo"></span></h1>
+    <span class="live" id="live"><span class="dot"></span><span id="liveText">connecting…</span></span>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi clock"><div class="k">Simulated clock</div><div class="v" id="kClock">–</div><div class="s" id="kClockS">&nbsp;</div></div>
+    <div class="kpi"><div class="k">Events processed</div><div class="v" id="kEvents">–</div><div class="s" id="kEventsS">&nbsp;</div></div>
+    <div class="kpi"><div class="k">Events / s</div><div class="v" id="kRate">–</div><div class="s" id="kRateS">&nbsp;</div></div>
+    <div class="kpi"><div class="k">Batch latency (p50 / p95)</div><div class="v" id="kLat">–</div><div class="s" id="kLatS">&nbsp;</div></div>
+    <div class="kpi"><div class="k">Model requests issued</div><div class="v" id="kJudge">–</div><div class="s" id="kJudgeS">&nbsp;</div></div>
+    <div class="kpi"><div class="k">Status changes</div><div class="v" id="kChanges">–</div><div class="s" id="kChangesS">&nbsp;</div></div>
+  </div>
+
+  <div class="grid g3">
+    <div class="panel">
+      <h2>Patient–trial pairs</h2>
+      <div class="row" style="gap:18px;margin-bottom:8px">
+        <div><div class="muted small">Ruled out</div><div style="font-size:26px;font-weight:650;color:var(--out)" class="num" id="pOut">–</div><div class="muted small" id="pOutS"></div></div>
+        <div><div class="muted small">Candidates</div><div style="font-size:26px;font-weight:650;color:var(--cand)" class="num" id="pCand">–</div><div class="muted small" id="pCandS"></div></div>
+      </div>
+      <div class="small muted" style="margin-bottom:4px">Candidates by items left to confirm</div>
+      <div id="pBuckets"></div>
+      <table class="mt small"><tbody id="pBucketTable"></tbody></table>
+    </div>
+    <div class="panel">
+      <h2>Throughput per micro-batch <span class="muted small" id="tpNote"></span></h2>
+      <div id="chartRate"></div>
+      <h3 style="margin-top:4px">Kafka → PostgreSQL latency per batch (ms)</h3>
+      <div id="chartLat"></div>
+    </div>
+    <div class="panel">
+      <h2>Last simulated month <span class="muted small" id="mRange"></span></h2>
+      <div id="month"></div>
+    </div>
+  </div>
+
+  <div class="panel mt">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Live feed: latest status changes and the record that caused them</h2>
+      <span class="small muted">newest first · <a href="/patient">open a patient</a></span>
+    </div>
+    <div class="tbl-wrap">
+      <table class="feed mt">
+        <thead><tr><th>Sim. time</th><th>Patient</th><th>Trial</th><th>Change</th><th>Caused by</th><th class="hide-narrow">Criteria</th></tr></thead>
+        <tbody id="feed"><tr><td colspan="6" class="empty">loading…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="foot">Updates by polling <code>/api/dashboard</code> every 2 s (paused while the tab is hidden). Source schema: <span id="schema">–</span>.</div>
+</main>
+<script src="/static/common.js"></script>
+<script src="/static/dashboard.js"></script>
+</body>
+</html>

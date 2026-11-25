@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trial Matching Patient</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<main>
+  <div class="grid g-side">
+    <aside>
+      <div class="panel">
+        <h2>Find a patient</h2>
+        <input type="search" id="q" placeholder="Patient id (first characters)…" autocomplete="off" spellcheck="false">
+        <div class="small muted" id="listTitle" style="margin:8px 0 4px">Suggested: candidates that were ruled out by a new record</div>
+        <table class="small"><tbody id="plist"><tr><td class="empty">loading…</td></tr></tbody></table>
+      </div>
+    </aside>
+    <section id="content">
+      <div class="panel"><div class="empty">Pick a patient on the left.</div></div>
+    </section>
+  </div>
+</main>
+<script src="/static/common.js"></script>
+<script src="/static/patient.js"></script>
+</body>
+</html>
