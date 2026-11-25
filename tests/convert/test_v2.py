@@ -150,3 +150,12 @@ def test_v2_run_repair_strips_old_ids(cat2, tmp_path):
         if done[h]["status"] == "text":
             rec["text_depends_on"] = done[h]["text_depends_on"]
         assert validate_criterion(rec) == []
+
+
+def test_opaque_under_not_is_counted():
+    from ctm.convert.checks import _opaque_under_not
+    op = {"type": "opaque", "concept": "x", "why": "data"}
+    c = {"type": "condition", "concept": "c", "codes": ["SNOMED:1"]}
+    assert _opaque_under_not({"type": "not", "item": {"type": "or", "items": [c, op]}}) == 1
+    assert _opaque_under_not({"type": "or", "items": [c, op]}) == 0
+    assert _opaque_under_not({"type": "and", "items": [{"type": "not", "item": op}, op, c]}) == 1

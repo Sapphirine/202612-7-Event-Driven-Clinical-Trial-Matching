@@ -188,3 +188,52 @@ def test_parse_json_takes_the_last_complete_results_object():
     t = ('{"results":[{"id":1,"status":"or_placeholder"}]}\n\nCorrection - here is the complete output:\n\n'
          '{"results":[{"id":1,"status":"human"}]}')
     assert parse_json_object(t) == {"results": [{"id": 1, "status": "human"}]}
+
+
+class MultiBatches:
+    """Fake Batch API with distinct ids; every batch ends at once."""
+
+    def __init__(self, answer_fn):
+        self.answer_fn = answer_fn
+        self.created = {}
+
+    def create(self, requests):
+        bid = f"msgbatch_{len(self.created):03d}"
+        self.created[bid] = requests
+        return SimpleNamespace(id=bid)
+
+    def retrieve(self, bid):
+        return SimpleNamespace(processing_status="ended", ended_at="x",
+                               request_counts=SimpleNamespace(succeeded=len(self.created[bid])))
+
+    def results(self, bid):
+        for r in self.created[bid]:
+            yield SimpleNamespace(custom_id=r["custom_id"],
+                                  result=SimpleNamespace(type="succeeded", message=self.answer_fn(r["params"])))
+
+
+def test_pipelined_batches_respect_guard_and_resume(cat, tmp_path):
+    def answer(params):
+        n = params["messages"][0]["content"].count("\n") - 1
+        return _msg(json.dumps({"results": [{"id": i, "status": "not_patient"} for i in range(1, 12)]}), cr=4000)
+
+    batches = MultiBatches(answer)
+    fake = SimpleNamespace(messages=SimpleNamespace(batches=batches, create=lambda **p: pytest.fail("no ordinary")))
+    items = []
+    for t in range(6):
+        items += [WorkItem(f"h{t}-{i}", f"criterion {t} {i}", "inclusion", f"NCT0000000{t}", "t", [], ["x"])
+                  for i in range(5)]
+    cfg = _cfg(cat)
+    cfg.per_request = 5
+    guard = SpendGuard(tmp_path / "l.jsonl", 0.25)      # room for only a few requests' worst case at a time
+    conv = Converter(cat, cfg, guard, tmp_path / "c.jsonl", lambda: fake, log=lambda m: None)
+    conv.run_batch_pipelined(items, tmp_path / "b.json", poll_s=0, max_requests=2, min_requests=1)
+    done = read_done(tmp_path / "c.jsonl")
+    assert len(done) == 30 and len(batches.created) == 3          # 6 requests, at most 2 per batch
+    assert guard.total() <= 0.25
+    led = [json.loads(x) for x in (tmp_path / "l.jsonl").read_text().splitlines()]
+    assert len(led) == 6
+    # resume: nothing new is submitted or booked
+    conv.run_batch_pipelined(items, tmp_path / "b.json", poll_s=0, max_requests=2, min_requests=1)
+    assert len(batches.created) == 3
+    assert len((tmp_path / "l.jsonl").read_text().splitlines()) == 6

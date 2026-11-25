@@ -154,3 +154,34 @@ INSTRUCTIONS_V2 = _TEXT  # hard-wrapped lines are fine for the model
 
 def system_prompt_v2(catalogue_text: str) -> str:
     return INSTRUCTIONS_V2 + catalogue_text
+
+
+# ===========================================================================
+# Converter v3 (full scope A): v2 plus three fixes found in the v2 pilot
+#   1. "at most N times" = not(the same atom with min_count N+1)
+#   2. "currently hospitalized" cannot be checked (encounters are points without an end)
+#   3. the catalogue's value range is "seen in our data", never a reference range (render style "v3")
+# ===========================================================================
+
+PROMPT_VERSION_V3 = "conv3-v1"
+
+_V3_COUNTS = """  emergency / inpatient encounter groups).
+- "At most N times" / "no more than N" / "fewer than N+1": write not(...) around the same atom with
+  "min_count": N+1. Example: "no more than 2 moderate exacerbations requiring an emergency visit in the past year"
+  -> {"type":"not","item":{"type":"encounter","ref":"<emergency group>","name":"Emergency visit",
+  "lookback_days":365,"min_count":3}}. "Fewer than 3" is the same as "at most 2".
+- Current hospital stay: our encounters are points in time with no end, so "currently hospitalized", "admitted
+  at screening", "inpatient at the time of enrolment" cannot be checked. As the whole criterion -> "unobservable"
+  with missing ["current inpatient status"]; as one item of a list -> {"type":"opaque","concept":"currently
+  hospitalized","why":"data"}. A past admission ("hospitalized in the last 30 days") IS an encounter atom.
+- Lab thresholds: use only numbers written in the criterion (or a fixed-factor conversion). The catalogue's
+  "seen in our data a-b" is NOT a normal range: never use it as LLN / ULN / normal limits. Thresholds relative to
+  ULN / LLN / "normal range" without numbers -> "text" (or an opaque part)."""
+
+assert "  emergency / inpatient encounter groups)." in _TEXT
+INSTRUCTIONS_V3 = _TEXT.replace("  emergency / inpatient encounter groups).", _V3_COUNTS, 1)
+
+
+def system_prompt_v3(catalogue_text: str) -> str:
+    """v3 prompt; ``catalogue_text`` must be ``Catalogue.render("v3")``."""
+    return INSTRUCTIONS_V3 + catalogue_text

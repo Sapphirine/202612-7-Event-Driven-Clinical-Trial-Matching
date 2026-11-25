@@ -441,12 +441,16 @@ def v2_extras(v2_dir: Path, v1_dir: Path) -> dict:
     rules = [r for r in v2.values() if r["status"] == "rule"]
     partial = [r for r in rules if r.get("opaque")]
     why = Counter(o["why"] for r in partial for o in r["opaque"])
+    under_not = [r for r in partial if _opaque_under_not(r["expr"])]
     out["partial_rules"] = {
         "rules": len(rules), "partial": len(partial),
         "partial_pct_of_rules": round(100 * len(partial) / len(rules), 1) if rules else None,
         "pilot_rules": sum(1 for r in rules if r["text_hash"] in pilot_h),
         "pilot_partial": sum(1 for r in partial if r["text_hash"] in pilot_h),
         "opaque_parts_by_why": dict(why),
+        "rules_with_opaque_under_not": len(under_not),
+        "opaque_parts_under_not": sum(_opaque_under_not(r["expr"]) for r in partial),
+        "rules_with_opaque_under_not_by_polarity": dict(Counter(r["polarity_seen"] for r in under_not)),
         "top_opaque_concepts": Counter(_norm_concept(o["concept"]) for r in partial for o in r["opaque"]).most_common(20),
     }
     texts = [r for r in v2.values() if r["status"] == "text"]
@@ -499,3 +503,18 @@ def _codes(e) -> list[str]:
     for n in _iter_nodes(e or {}):
         out.extend(n.get("codes") or [])
     return out
+
+
+def _opaque_under_not(e, negated: bool = False) -> int:
+    """Number of opaque atoms that sit under a ``not`` (they make the whole rule unable to be met when the
+    ``not`` is the root: e.g. "no history of A, B or other serious disease")."""
+    if not isinstance(e, dict):
+        return 0
+    t = e.get("type")
+    if t == "opaque":
+        return 1 if negated else 0
+    if t == "not":
+        return _opaque_under_not(e.get("item"), True)
+    if t in ("and", "or"):
+        return sum(_opaque_under_not(c, negated) for c in e.get("items", []))
+    return 0

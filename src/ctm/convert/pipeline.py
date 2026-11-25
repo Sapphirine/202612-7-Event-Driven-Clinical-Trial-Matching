@@ -135,6 +135,8 @@ class Converter:
         self._lock = threading.Lock()
         self.log = log
         self.stats = {"requests": 0, "repair_requests": 0, "written": 0}
+        self._defer_repairs: list | None = None
+        self._defer_failed: list = []
 
     @property
     def client(self):
@@ -152,12 +154,12 @@ class Converter:
         return worst_case_usd(self.cfg.model, self.cfg.prefix_tokens, len(user_text) // 3 + 50,
                               self.cfg.max_tokens, batch=batch, ttl=ttl or self.cfg.ttl)
 
-    def _call(self, user_text: str, purpose: str) -> tuple[str, dict[str, int], str | None]:
-        worst = self._worst(user_text, batch=False)
+    def _call(self, user_text: str, purpose: str, ttl: str | None = None) -> tuple[str, dict[str, int], str | None]:
+        worst = self._worst(user_text, batch=False, ttl=ttl)
         self.guard.reserve(worst)
         try:
             t0 = time.perf_counter()
-            msg = self.client.messages.create(**self._params(user_text))
+            msg = self.client.messages.create(**self._params(user_text, ttl=ttl))
             dt = time.perf_counter() - t0
         finally:
             self.guard.release(worst)
@@ -231,7 +233,8 @@ class Converter:
                                    else {"status": None}),
                       "errors": info["errors"]} for i, (it, info) in enumerate(chunk, 1)]
             utext = format_repair(items)
-            text, u, _ = self._call(utext, self.cfg.purpose + ":repair")
+            # repairs are ordinary calls: a 1-hour cache write at the standard price costs 1.6x a 5-minute one
+            text, u, _ = self._call(utext, self.cfg.purpose + ":repair", ttl="5m")
             with self._lock:
                 self.stats["repair_requests"] += 1
             obj = parse_json_object(text)
@@ -331,7 +334,113 @@ class Converter:
             binfo["collected"] = True
             state_path.write_text(json.dumps(state, indent=1), encoding="utf-8")
 
-    def _collect_batch(self, binfo: dict, by_hash: dict[str, WorkItem], poll_s: float, max_wait_s: float) -> None:
+    def _ledger_batch_ids(self, bid: str) -> set[str]:
+        out = set()
+        if self.guard.ledger.exists():
+            for line in self.guard.ledger.read_text(encoding="utf-8").splitlines():
+                if bid in line:
+                    r = json.loads(line)
+                    if r.get("batch_id") == bid:
+                        out.add(r.get("custom_id"))
+        return out
+
+    # ------------------------------------------------------------ Batch API, several batches in flight
+    def run_batch_pipelined(self, items: list[WorkItem], state_path: Path, poll_s: float = 60.0,
+                            max_requests: int = 400, min_requests: int = 25, max_inflight: int = 4) -> None:
+        """Submit batches while the spend guard allows, collect them as they end, repeat until done.
+
+        Each batch is sized so that its worst case (every request writes the prompt cache and uses
+        every output token) fits under the limit together with the ledger and the batches in flight.
+        Resumable: batches in ``state_path`` that were submitted but not collected are polled and
+        collected, never resubmitted; items already in the output file are never sent again.
+        """
+        state_path = Path(state_path)
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"batches": []}
+        by_hash = {it.text_hash: it for it in items}
+
+        def save():
+            tmp = state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")
+            tmp.replace(state_path)
+
+        self._defer_repairs, self._defer_failed = [], []  # one repair round at the end (one cache write)
+        for b in state["batches"]:  # batches of an earlier process: hold their worst case again
+            if not b.get("collected"):
+                self.guard._reserved += b.get("worst_usd", 0.0)
+        per_req_worst = self._worst("x" * 6000, batch=True)
+        # A crash loses the in-memory repair queue: items of collected batches that never reached the output
+        # file are taken again from those batches' results (free to re-read; the ledger skips custom_ids it
+        # already booked), so they are not sent - and paid - a second time.
+        done = read_done(self.out_path)
+        for binfo in [b for b in state["batches"] if b.get("collected")]:
+            hs = [h for hl in binfo["requests"].values() for h in hl if h in by_hash]
+            if any(h not in done for h in hs):
+                self.log(f"re-reading collected batch {binfo['id']}: {sum(h not in done for h in hs)} items "
+                         f"never written (repair round lost)")
+                self._collect_batch(binfo, by_hash, poll_s, 60.0, only=set(h for h in hs if h not in done))
+        while True:
+            inflight = [b for b in state["batches"] if not b.get("collected")]
+            done = read_done(self.out_path)
+            busy = {h for b in inflight for hs in b["requests"].values() for h in hs}
+            # items waiting for the deferred repair round are answered already: never send them again
+            busy |= {it.text_hash for it, _ in self._defer_repairs or []}
+            busy |= {it.text_hash for it in self._defer_failed}
+            todo = [it for it in items if it.text_hash not in done and it.text_hash not in busy]
+            if not todo and not inflight:
+                pend, failed = self._defer_repairs, self._defer_failed
+                self._defer_repairs, self._defer_failed = None, []
+                self.log(f"all batches collected; repairing {len(pend)} items, {len(failed)} items of failed requests")
+                self._repair(pend)
+                if failed:
+                    self.run_ordinary(failed)
+                break
+            submitted = False
+            if todo and len(inflight) < max_inflight:
+                free = self.guard.limit_usd - self.guard.total() - self.guard._reserved
+                n_req = min(max_requests, int(free // per_req_worst))
+                if n_req >= min_requests or (n_req >= 1 and len(pack_requests(todo, self.cfg.per_request)) <= n_req):
+                    chunks = pack_requests(todo, self.cfg.per_request)[:n_req]
+                    reqs, mapping, worst = [], {}, 0.0
+                    k0 = sum(len(b["requests"]) for b in state["batches"])
+                    for k, ch in enumerate(chunks):
+                        cid = f"r{k0 + k:06d}"
+                        ut = user_text_for(ch)
+                        reqs.append({"custom_id": cid, "params": self._params(ut)})
+                        mapping[cid] = [it.text_hash for it in ch]
+                        worst += self._worst(ut, batch=True)
+                    self.guard.reserve(worst)
+                    b = self.client.messages.batches.create(requests=reqs)
+                    state["batches"].append({"id": b.id, "submitted": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                             "requests": mapping, "worst_usd": worst, "collected": False})
+                    save()
+                    submitted = True
+                    self.log(f"batch submitted: {b.id}, {len(reqs)} requests, {sum(map(len, chunks))} items, "
+                             f"worst ${worst:.2f}; ledger ${self.guard.total():.2f}, reserved ${self.guard._reserved:.2f}")
+                elif not inflight:
+                    raise BudgetExceeded(f"spend guard: no room for another batch (free ${free:.2f})")
+            if submitted:
+                continue
+            # collect whatever has ended
+            ended_any = False
+            for binfo in [b for b in state["batches"] if not b.get("collected")]:
+                bb = self.client.messages.batches.retrieve(binfo["id"])
+                if bb.processing_status != "ended":
+                    continue
+                self._collect_batch(binfo, by_hash, poll_s, 60.0)
+                binfo["collected"] = True
+                binfo["collected_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                save()
+                ended_any = True
+            if not ended_any:
+                counts = []
+                for binfo in [b for b in state["batches"] if not b.get("collected")]:
+                    bb = self.client.messages.batches.retrieve(binfo["id"])
+                    counts.append(f"{binfo['id'][-6:]}:{bb.request_counts.succeeded}/{len(binfo['requests'])}")
+                self.log("  waiting: " + ", ".join(counts))
+                time.sleep(poll_s)
+
+    def _collect_batch(self, binfo: dict, by_hash: dict[str, WorkItem], poll_s: float, max_wait_s: float,
+                       only: set[str] | None = None) -> None:
         bid = binfo["id"]
         t0 = time.perf_counter()
         while True:
@@ -346,20 +455,30 @@ class Converter:
         binfo["wait_s_this_process"] = round(time.perf_counter() - t0, 1)
         all_pending = []
         failed_items: list[WorkItem] = []
+        already = self._ledger_batch_ids(bid)  # a crash mid-collection must not book a result twice
         for res in self.client.messages.batches.results(bid):
             hashes = binfo["requests"].get(res.custom_id, [])
             chunk = [by_hash[h] for h in hashes if h in by_hash]
+            if only is not None and not any(it.text_hash in only for it in chunk):
+                continue
             if res.result.type != "succeeded":
                 self.log(f"  {res.custom_id}: {res.result.type}")
                 failed_items.extend(chunk)
                 continue
             m = res.result.message
             u = usage_dict(m.usage)
-            self.guard.record(self.cfg.purpose + ":batch", self.cfg.model, u, batch=True, batch_id=bid,
-                              custom_id=res.custom_id, stop_reason=m.stop_reason)
+            if res.custom_id not in already:
+                self.guard.record(self.cfg.purpose + ":batch", self.cfg.model, u, batch=True, batch_id=bid,
+                                  custom_id=res.custom_id, stop_reason=m.stop_reason)
             if chunk:
                 all_pending.extend(self._process_answer(chunk, message_text(m), u, "batch", batch=True))
-        self.guard.release(binfo.get("worst_usd", 0.0))
+        if only is None:  # a re-read of a collected batch holds no reservation
+            self.guard.release(binfo.get("worst_usd", 0.0))
+        if self._defer_repairs is not None:
+            self._defer_repairs.extend(all_pending)
+            self._defer_failed.extend(failed_items)
+            self.log(f"batch {bid} collected; {len(all_pending)} items wait for the repair round at the end")
+            return
         self.log(f"batch {bid} collected; repairing {len(all_pending)} items; {len(failed_items)} items in "
                  f"failed requests go to ordinary calls")
         self._repair(all_pending)

@@ -576,6 +576,9 @@ def _parse(obj: Any) -> tuple[Criterion | None, list[str], list[str]]:
         warnings.append("[text_star_default] text_depends_on: missing, assumed ['*'] "
                         "(re-judged on every event)")
 
+    if expr is not None and not errors:
+        warnings.extend(shifted_bound_warnings(expr))
+
     meta = obj.get("meta")
     if meta is not None and not isinstance(meta, Mapping):
         errors.append("meta: must be an object if present")
@@ -594,6 +597,30 @@ def _parse(obj: Any) -> tuple[Criterion | None, list[str], list[str]]:
         meta=dict(meta) if meta is not None else None,
     )
     return crit, [], warnings
+
+
+def _shifted(v: float) -> bool:
+    """x.99 / x.999 / x.01 / x.001-style numbers >= 1 (at least two decimals, within 0.01 of an integer)."""
+    if v is None or float(v).is_integer() or abs(v) < 1:  # 0.01-style values are real thresholds (troponin)
+        return False
+    s = f"{float(v):.6f}".rstrip("0")
+    decimals = s.split(".")[1] if "." in s else ""
+    return len(decimals) >= 2 and abs(v - round(v)) <= 0.0100001
+
+
+def shifted_bound_warnings(node) -> list[str]:
+    """``[shifted_bound]`` for lab bounds such as 69.99 or 4.01: usually a strict inequality written as a
+    shifted bound instead of ``min_exclusive`` / ``max_exclusive``. A warning only: the rule is valid."""
+    from .model import iter_atoms
+
+    out = []
+    for a in iter_atoms(node):
+        if isinstance(a, Lab):
+            for name, v in (("min", a.min), ("max", a.max)):
+                if _shifted(v):
+                    out.append(f"[shifted_bound] {a.concept}: {name} {v:g} looks like a strict bound written as a "
+                               f"shifted number; use {name} {round(v):g} with {name}_exclusive true")
+    return out
 
 
 def validate_criterion(obj: Any) -> list[str]:

@@ -172,7 +172,7 @@ def _expand_node(node: Any, cat: Catalogue, path: str, errs: list[str], refs: li
 
 
 def _example_id(kind: str) -> str:
-    return {"cond": "C1", "lab": "L1", "med": "M1", "proc": "P1"}[kind]
+    return {"cond": "C1", "lab": "L1", "med": "M1", "proc": "P1", "enc": "E1"}.get(kind, "C1")
 
 
 def expand_text_depends_on(tdo: Any, cat: Catalogue, errs: list[str], strict: bool = False,

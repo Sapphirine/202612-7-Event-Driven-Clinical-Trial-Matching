@@ -35,7 +35,8 @@ from ctm.convert.catalogue import Catalogue, build_catalogue, lab_profile_from_e
 from ctm.convert.llm import DEFAULT_MODEL, SpendGuard, make_client  # noqa: E402
 from ctm.convert.pipeline import Converter, RunConfig, WorkItem, read_done  # noqa: E402
 from ctm.convert.prompt import PROMPT_VERSION, system_prompt  # noqa: E402
-from ctm.convert.prompt_v2 import PROMPT_VERSION_V2, system_prompt_v2  # noqa: E402
+from ctm.convert.prompt_v2 import (PROMPT_VERSION_V2, PROMPT_VERSION_V3, system_prompt_v2,  # noqa: E402
+                                   system_prompt_v3)
 from ctm.convert.select import CANCERS, FIVE, load_criteria, load_recruiting_trials, select_pilot_trials  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,8 +50,11 @@ CAT_TXT = RULES / "catalogue.txt"
 CAT_STATS = RULES / "catalogue_stats.json"
 SEED = 6893
 V2 = False
+V3 = False
+RENDER = "v2"
 SYSTEM_PROMPT = system_prompt
 PROMPT_V = PROMPT_VERSION
+CONTEXT = RULES / "trial_context.json"
 
 
 def use_v2() -> None:
@@ -62,6 +66,21 @@ def use_v2() -> None:
     SYSTEM_PROMPT, PROMPT_V = system_prompt_v2, PROMPT_VERSION_V2
 
 
+def use_v3() -> None:
+    """Converter v3 for the full scope A (five diseases + cancer sample), rule format v1.1.
+
+    Same expansion as v2; prompt conv3-v1; catalogue entries identical to v2 but rendered with style "v3".
+    Output folder ``rules/full_a`` uses the pilot's file names (``pilot_criteria.jsonl`` = the five-disease
+    rows, ``cancer_sample.jsonl`` = the cancer-sample rows) so the stats / sanity code works unchanged."""
+    global V2, V3, RENDER, PILOT, DEV, CAT_JSON, CAT_TXT, CAT_STATS, SYSTEM_PROMPT, PROMPT_V, CONTEXT
+    V2 = V3 = True
+    RENDER = "v3"
+    PILOT, DEV = RULES / "full_a", RULES / "dev_v3"
+    CAT_JSON, CAT_TXT, CAT_STATS = RULES / "catalogue_v3.json", RULES / "catalogue_v3.txt", RULES / "catalogue_stats_v3.json"
+    SYSTEM_PROMPT, PROMPT_V = system_prompt_v3, PROMPT_VERSION_V3
+    CONTEXT = PILOT / "trial_context.json"
+
+
 def log(msg: str) -> None:
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
@@ -70,8 +89,10 @@ def log(msg: str) -> None:
 def cmd_catalogue(args) -> None:
     prof = lab_profile_from_events(PROC / "events")
     cat = build_catalogue(PROC / "vocab", prof, encounters=V2)
+    if V3:
+        cat.version = "cat-v3"  # same entries and ids as cat-v2; rendered with style "v3"
     cat.save(CAT_JSON)
-    text = cat.render()
+    text = cat.render(RENDER)
     CAT_TXT.write_text(text, encoding="utf-8")
     sys_text = SYSTEM_PROMPT(text)
     st = {"entries": Counter(e.kind for e in cat.entries.values()), "catalogue_chars": len(text),
@@ -181,15 +202,111 @@ def cmd_select_v2(args) -> None:
             f.write(json.dumps(pil[h], ensure_ascii=False) + "\n")
     log(f"v2 selection copied; dev {len(hard) + len(extra)} ({len(hard)} hard cases from the pilot); stability 200")
 
+COUNT_RE = (r"(no more than|not more than|at most|fewer than|less than|more than|greater than|>=?|≥|<=?|≤|at least|"
+            r"maximum of|minimum of|up to)\s*(\d+|one|two|three|four|five)\s*(\(\d+\)\s*)?"
+            r"(or more\s*)?(times|episodes?|exacerbations?|hospitali[sz]ations?|admissions?|visits?|"
+            r"courses?|attacks?|events?|bursts?|flares?|infections?)")
+HOSP_RE = (r"currently hospitali[sz]ed|currently (admitted|an inpatient|in hospital)|hospitali[sz]ed at (the time|screening)"
+           r"|admitted (to (the )?hospital )?at (the time of )?(screening|enrol?ment|randomi[sz]ation)|inpatient at"
+           r"|hospitali[sz]ation|hospitali[sz]ed|admission")
+
+
+def cmd_select_a(args) -> None:
+    """Scope A work list: every criterion of the five-disease trials (interventional, recruiting, strict
+    matching of jobs/03) + 50 random trials per cancer; a ~300-criterion check set."""
+    import re
+
+    PILOT.mkdir(parents=True, exist_ok=True)
+    trials = load_recruiting_trials(PROC / "trials")
+    crit_all = load_criteria(PROC / "criteria", trials.nct_id)
+    five = trials[trials.diseases.map(lambda d: any(x in FIVE for x in d))].copy()
+    five["disease"] = five.diseases.map(lambda d: next(x for x in FIVE if x in d))
+    rows5 = crit_all[crit_all.nct_id.isin(five.nct_id)].copy()
+    order = {n: i for i, n in enumerate(sorted(five.nct_id))}
+    pol = {"inclusion": 0, "exclusion": 1, "unknown": 2}
+    rows5["o1"], rows5["o2"] = rows5.nct_id.map(order), rows5.polarity.map(pol)
+    rows5 = rows5.sort_values(["o1", "o2", "seq"]).drop(columns=["o1", "o2"])
+    rows5.to_json(PILOT / "pilot_criteria.jsonl", orient="records", lines=True, force_ascii=False)
+    cols = ["nct_id", "brief_title", "conditions", "diseases", "disease", "sex", "min_age_years", "max_age_years",
+            "min_age_raw", "max_age_raw"]
+    m5 = five[cols].copy()
+    m5["conditions"] = m5.conditions.map(lambda c: [str(x) for x in (c if c is not None else [])])
+    m5["diseases"] = m5.diseases.map(list)
+    m5.to_json(PILOT / "pilot_trials_meta.jsonl", orient="records", lines=True, force_ascii=False)
+    summary = {"five": {}, "cancer_sample": {}}
+    with_rows = set(rows5.nct_id)
+    for d in FIVE:
+        ids = set(five.nct_id[five.diseases.map(lambda x: d in x)])
+        r = rows5[rows5.nct_id.isin(ids)]
+        summary["five"][d] = {"trials": len(ids), "trials_with_criteria": len(ids & with_rows), "rows": len(r),
+                              "distinct": int(r.text_hash.nunique())}
+    summary["five"]["union"] = {"trials": len(five), "trials_with_criteria": len(with_rows), "rows": len(rows5),
+                                "distinct": int(rows5.text_hash.nunique())}
+    # cancer sample: 50 trials per cancer, not in the five-disease set, no trial twice
+    rng = random.Random(SEED)
+    taken = set(five.nct_id)
+    picks = []
+    counts = crit_all.groupby("nct_id").size().to_dict()
+    for c in CANCERS:
+        pool = sorted(n for n, ds_ in zip(trials.nct_id, trials.diseases)
+                      if c in ds_ and n not in taken and counts.get(n, 0) > 0)
+        pick = sorted(rng.sample(pool, 50))
+        picks += [(n, c) for n in pick]
+        taken |= set(pick)
+    tag = dict(picks)
+    canc = trials[trials.nct_id.isin(tag)].copy()
+    canc["disease"] = canc.nct_id.map(tag)
+    rowsc = crit_all[crit_all.nct_id.isin(tag)].sort_values(["nct_id", "polarity", "seq"])
+    rowsc.to_json(PILOT / "cancer_sample.jsonl", orient="records", lines=True, force_ascii=False)
+    mc = canc[cols].copy()
+    mc["conditions"] = mc.conditions.map(lambda c: [str(x) for x in (c if c is not None else [])])
+    mc["diseases"] = mc.diseases.map(list)
+    mc.to_json(PILOT / "cancer_trials_meta.jsonl", orient="records", lines=True, force_ascii=False)
+    h5 = set(rows5.text_hash)
+    for c in CANCERS:
+        r = rowsc[rowsc.nct_id.isin([n for n, cc in picks if cc == c])]
+        summary["cancer_sample"][c] = {"trials": 50, "rows": len(r), "distinct": int(r.text_hash.nunique())}
+    summary["cancer_sample"]["union"] = {"trials": len(tag), "rows": len(rowsc),
+                                         "distinct": int(rowsc.text_hash.nunique()),
+                                         "distinct_not_in_five": int(len(set(rowsc.text_hash) - h5))}
+    allh = h5 | set(rowsc.text_hash)
+    summary["work_list_distinct_texts"] = len(allh)
+    tinfo = trials.set_index("nct_id")
+    ctx = {n: {"title": tinfo.at[n, "brief_title"],
+               "conditions": [str(x) for x in (tinfo.at[n, "conditions"] if tinfo.at[n, "conditions"] is not None else [])],
+               "diseases": list(tinfo.at[n, "diseases"])} for n in set(rows5.nct_id) | set(rowsc.nct_id)}
+    (PILOT / "trial_context.json").write_text(json.dumps(ctx, ensure_ascii=False), encoding="utf-8")
+    # check set: pilot overlap (60) + every count-limit / hospitalisation text + random fill to 300
+    first = rows5.drop_duplicates("text_hash")
+    pv2 = {json.loads(x)["text_hash"]: 1 for x in (RULES / "pilot_v2" / "converted.jsonl").read_text(
+        encoding="utf-8").splitlines() if x.strip()}
+    cre, hre = re.compile(COUNT_RE, re.I), re.compile(HOSP_RE, re.I)
+    special = first[first.text.map(lambda t: bool(cre.search(t) or hre.search(t)))]
+    summary["check_special_matches"] = len(special)
+    over = first[first.text_hash.isin(pv2)]
+    chk = list(rng.sample(sorted(over.text_hash), min(60, len(over))))
+    sp = sorted(special.text_hash)
+    chk += rng.sample(sp, min(args.special_cap, len(sp)))
+    rest = sorted(set(first.text_hash) - set(chk))
+    chk += rng.sample(rest, max(0, args.check_n - len(set(chk))))
+    chk = list(dict.fromkeys(chk))
+    first[first.text_hash.isin(chk)].to_json(PILOT / "check_set.jsonl", orient="records", lines=True,
+                                             force_ascii=False)
+    summary["check_set"] = {"n": len(chk), "pilot_overlap": len(set(chk) & set(pv2)),
+                            "count_or_hospital": len(set(chk) & set(sp))}
+    (PILOT / "selection.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    log(json.dumps(summary, indent=1))
+
 
 def _read_jsonl(p: Path) -> list[dict]:
     return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
 def work_items(which: str) -> list[WorkItem]:
-    ctx = json.loads((RULES / "trial_context.json").read_text(encoding="utf-8"))
+    ctx = json.loads(CONTEXT.read_text(encoding="utf-8"))
     rows = {"pilot": PILOT / "pilot_criteria.jsonl", "cancer": PILOT / "cancer_sample.jsonl",
-            "dev": DEV / "dev_set.jsonl", "stability": PILOT / "stability_set.jsonl"}[which]
+            "dev": DEV / "dev_set.jsonl", "stability": PILOT / "stability_set.jsonl",
+            "check": PILOT / "check_set.jsonl"}[which]
     seen, out = set(), []
     for r in _read_jsonl(rows):
         if r["text_hash"] in seen:
@@ -207,19 +324,20 @@ def run_config(args, sys_text: str) -> RunConfig:
     return RunConfig(model=args.model, system_text=sys_text, prefix_tokens=st.get("system_prompt_tokens", 20000),
                      per_request=args.per_request, max_tokens=args.max_tokens, thinking=args.thinking,
                      effort=args.effort, ttl=args.ttl, workers=args.workers,
-                     purpose=f"convert{'2' if V2 else ''}:{args.set}", v2=V2, prompt_version=PROMPT_V)
+                     purpose=f"convert{'3' if V3 else '2' if V2 else ''}:{args.set}", v2=V2, prompt_version=PROMPT_V)
 
 
 # ---------------------------------------------------------------------------------------------- convert
 def cmd_convert(args) -> None:
     cat = Catalogue.load(CAT_JSON)
-    sys_text = SYSTEM_PROMPT(cat.render())
+    sys_text = SYSTEM_PROMPT(cat.render(RENDER))
     items = work_items(args.set)
     if args.limit:
         items = items[: args.limit]
     out = Path(args.out) if args.out else (
         DEV / f"converted_{PROMPT_V}_{args.thinking}.jsonl" if args.set == "dev" else
-        PILOT / "stability_rerun.jsonl" if args.set == "stability" else PILOT / "converted.jsonl")
+        PILOT / "stability_rerun.jsonl" if args.set == "stability" else
+        PILOT / "check_converted.jsonl" if args.set == "check" else PILOT / "converted.jsonl")
     guard = SpendGuard(LEDGER, args.max_usd)
     log(f"set={args.set} items={len(items)} mode={args.mode} out={out} ledger_total=${guard.total():.4f} "
         f"limit=${args.max_usd}")
@@ -227,6 +345,9 @@ def cmd_convert(args) -> None:
     try:
         if args.mode == "ordinary":
             conv.run_ordinary(items)
+        elif args.mode == "pipelined":
+            conv.run_batch_pipelined(items, PILOT / f"batches_{args.set}.json", poll_s=args.poll,
+                                     max_requests=args.max_requests_per_batch, max_inflight=args.max_inflight)
         else:
             conv.run_batch(items, PILOT / "batches.json" if args.set != "dev" else DEV / "batches.json",
                            poll_s=args.poll)
@@ -243,8 +364,11 @@ def cmd_assemble(args) -> None:
     from ctm.rules import has_opaque, parse_criterion, validate_criterion
 
     conv = read_done(PILOT / "converted.jsonl")
-    crit = _read_jsonl(PILOT / "pilot_criteria.jsonl")
-    meta = {m["nct_id"]: m for m in _read_jsonl(PILOT / "pilot_trials_meta.jsonl")}
+    cancer = getattr(args, "sample", "five") == "cancer"
+    crit = _read_jsonl(PILOT / ("cancer_sample.jsonl" if cancer else "pilot_criteria.jsonl"))
+    meta = {m["nct_id"]: m for m in _read_jsonl(PILOT / ("cancer_trials_meta.jsonl" if cancer else "pilot_trials_meta.jsonl"))}
+    rules_name = "criteria_rules_cancer_sample" if cancer else "criteria_rules"
+    trials_name = "trials_cancer_sample" if cancer else "trials"
     statuses = ("rule", "text", "unobservable", "human", "not_patient")
     n_bad, missing = 0, 0
     by_trial: dict[str, Counter] = defaultdict(Counter)
@@ -279,8 +403,8 @@ def cmd_assemble(args) -> None:
     if missing or n_bad:
         log(f"NOT written: {missing} rows not converted, {n_bad} invalid")
         raise SystemExit(1)
-    out = PILOT / "criteria_rules.jsonl"
-    tmp = PILOT / "criteria_rules.jsonl.tmp"
+    out = PILOT / f"{rules_name}.jsonl"
+    tmp = PILOT / f"{rules_name}.jsonl.tmp"
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.replace(tmp, out)
     trials = []
@@ -293,16 +417,21 @@ def cmd_assemble(args) -> None:
                        "n_by_status": {s: cnt.get(s, 0) for s in statuses if V2 or s != "human"},
                        **({"n_partial_rules": cnt.get("partial_rule", 0)} if V2 else {})})
     trials.sort(key=lambda t: (t["disease"], t["nct_id"]))
-    tmp = PILOT / "trials.json.tmp"
+    tmp = PILOT / f"{trials_name}.json.tmp"
     tmp.write_text(json.dumps(trials, indent=1, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, PILOT / "trials.json")
-    log(f"criteria_rules.jsonl written atomically: {len(lines)} records, all valid; trials.json {len(trials)} trials")
+    os.replace(tmp, PILOT / f"{trials_name}.json")
+    log(f"{rules_name}.jsonl written atomically: {len(lines)} records, all valid; {trials_name}.json {len(trials)} trials")
 
 
 # ---------------------------------------------------------------------------------------------- stats
 def cmd_stats(args) -> None:
     from ctm.convert.checks import conversion_stats, v2_extras
-    if V2:
+    if V3:
+        cs = json.loads(CAT_STATS.read_text(encoding="utf-8"))
+        st = conversion_stats(PILOT, LEDGER, since=args.since, prefix="convert3:",
+                              prefix_tokens=cs.get("system_prompt_tokens", 21901))
+        st["v2"] = v2_extras(PILOT, RULES / "pilot_v2")
+    elif V2:
         cs = json.loads(CAT_STATS.read_text(encoding="utf-8"))
         st = conversion_stats(PILOT, LEDGER, since=args.since, prefix="convert2:",
                               prefix_tokens=cs.get("system_prompt_tokens", 20000))
@@ -339,14 +468,20 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--v2", action="store_true", help="converter v2 / rule format v1.1 (writes rules/pilot_v2)")
+    ap.add_argument("--v3", action="store_true", help="converter v3, full scope A (writes rules/full_a)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("catalogue")
     p.add_argument("--no-count", action="store_true", help="skip the (free) count_tokens call")
     sub.add_parser("select")
     sub.add_parser("select-v2")
+    p = sub.add_parser("select-a")
+    p.add_argument("--check-n", type=int, default=300)
+    p.add_argument("--special-cap", type=int, default=150)
     p = sub.add_parser("convert")
-    p.add_argument("--set", choices=["dev", "pilot", "cancer", "stability"], required=True)
-    p.add_argument("--mode", choices=["ordinary", "batch"], default="ordinary")
+    p.add_argument("--set", choices=["dev", "pilot", "cancer", "stability", "check"], required=True)
+    p.add_argument("--mode", choices=["ordinary", "batch", "pipelined"], default="ordinary")
+    p.add_argument("--max-requests-per-batch", type=int, default=400)
+    p.add_argument("--max-inflight", type=int, default=4)
     p.add_argument("--max-usd", type=float, required=True)
     p.add_argument("--per-request", type=int, default=10)
     p.add_argument("--max-tokens", type=int, default=8000)
@@ -357,7 +492,9 @@ def main() -> None:
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--poll", type=float, default=30.0)
     p.add_argument("--out", default=None)
-    sub.add_parser("assemble")
+    pa = sub.add_parser("assemble")
+    pa.add_argument("--sample", choices=("five", "cancer"), default="five",
+                    help="v3: five-disease rows (default) or the cancer sample (separate files)")
     p = sub.add_parser("stats")
     p.add_argument("--since", default="2026-11-24T17:10:30", help="ledger rows of the final prompt start here")
     p = sub.add_parser("sanity")
@@ -373,7 +510,9 @@ def main() -> None:
     args = ap.parse_args()
     if args.v2:
         use_v2()
-    {"catalogue": cmd_catalogue, "select": cmd_select, "select-v2": cmd_select_v2, "convert": cmd_convert, "assemble": cmd_assemble,
+    if args.v3:
+        use_v3()
+    {"catalogue": cmd_catalogue, "select": cmd_select, "select-v2": cmd_select_v2, "select-a": cmd_select_a, "convert": cmd_convert, "assemble": cmd_assemble,
      "stats": cmd_stats, "sanity": cmd_sanity, "second-look": cmd_second_look,
      "local-status": cmd_local_status}[args.cmd](args)
 

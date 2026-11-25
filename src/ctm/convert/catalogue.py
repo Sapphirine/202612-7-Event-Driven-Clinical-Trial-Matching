@@ -57,7 +57,7 @@ class Entry:
     # medication classes only
     members: tuple[str, ...] = ()
 
-    def line(self) -> str:
+    def line(self, style: str = "v2") -> str:
         """The one-line form shown to the LLM."""
         if self.kind == "lab":
             if self.value_type == "text":
@@ -66,7 +66,8 @@ class Entry:
             else:
                 rng = ""
                 if self.p1 is not None and self.p99 is not None:
-                    rng = f" range {_fmt(self.p1)}-{_fmt(self.p99)}"
+                    word = "range" if style == "v2" else "seen in our data"
+                    rng = f" {word} {_fmt(self.p1)}-{_fmt(self.p99)}"
                 s = f"{self.id} {self.name} [{self.units[0] if self.units else '-'}]{rng}"
         elif self.kind == "med" and self.members:
             s = f"{self.id} {self.name}: {', '.join(self.members)}"
@@ -108,11 +109,18 @@ class Catalogue:
     def by_kind(self, kind: str) -> list[Entry]:
         return [e for e in self.entries.values() if e.kind == kind]
 
-    def render(self) -> str:
-        """The catalogue text that goes into the cached prompt prefix."""
+    def render(self, style: str = "v2") -> str:
+        """The catalogue text that goes into the cached prompt prefix.
+
+        ``style="v3"`` (converter v3) labels the p1-p99 value range "seen in our data" and says in the
+        lab heading that it is not a clinical reference range (v2 wrote "range", which the model read as
+        a normal range three times in the v2 pilot). ``"v2"`` reproduces the earlier prompts exactly."""
+        lab_note = ("" if style == "v2" else
+                    "; 'seen in our data a-b' = 1st-99th percentile of the values in OUR synthetic patients, NOT a "
+                    "clinical reference range: never use it as a normal limit, LLN or ULN")
         heads = {
             "cond": "CONDITIONS (use with type \"condition\")",
-            "lab": "LABS AND OBSERVATIONS (use with type \"lab\"; [unit] is the unit of min/max; [text] entries take text_in with the exact values listed)",
+            "lab": "LABS AND OBSERVATIONS (use with type \"lab\"; [unit] is the unit of min/max; [text] entries take text_in with the exact values listed" + lab_note + ")",
             "med": "MEDICATIONS (use with type \"medication\"; an ingredient entry covers every product containing it; CLASS entries list their members present in our data)",
             "proc": "PROCEDURES (use with type \"procedure\")",
             "enc": "ENCOUNTERS / VISIT TYPES (use with type \"encounter\"; one record per visit)",
@@ -122,7 +130,7 @@ class Catalogue:
             if not self.by_kind(kind):
                 continue
             out.append(f"## {heads[kind]}")
-            out.extend(e.line() for e in self.by_kind(kind))
+            out.extend(e.line(style) for e in self.by_kind(kind))
             out.append("")
         return "\n".join(out).rstrip() + "\n"
 
