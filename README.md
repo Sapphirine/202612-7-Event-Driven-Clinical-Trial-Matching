@@ -24,7 +24,9 @@ Work in progress. As of 2026-11-24:
   - Local replay over ten simulated years with an ablation and a counted-and-executed comparison against three baselines.
   - Streaming pipeline (Kafka, Spark Structured Streaming, PostgreSQL). Its output equals the offline replay for all 22,901 patients, at about 29,600 events/s on 16 cores.
   - Web layer: a read-only FastAPI service on 127.0.0.1:8893 with a dashboard, a patient page and a query page. The model answers shown come from a stub, and the dashboard's auto-refresh has not yet been watched during a live replay.
-- **Not done yet**: the LLM judging service (text criteria are still "unknown"), the full conversion of the focus diseases (scope A: five non-cancer diseases plus a cancer sample), and the trial-update stream.
+  - Judging service for text criteria: local model first, and answers that would rule a patient out are re-checked by the cloud model. On TrialGPT's expert annotations (545-criterion test split) it scores 72.1% local-only and 84.2% cloud-only. Re-checking only rule-out answers gives 1.3% wrong rule-outs at 11.4% escalation.
+  - Judge answers fed back into the stream asynchronously. Engine with answers equals full recomputation, and the stream equals the offline replay fed the same answers, through four interruptions. These checks used a stub judge, not a model.
+- **Not done yet**: the full conversion of the focus diseases (scope A, running), a real model in the stream, and the trial-update stream.
 
 ## Setup
 
