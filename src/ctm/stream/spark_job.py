@@ -165,7 +165,7 @@ class _Progress:
 def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, init_state: str | None,
                 topic: str = EVENTS_TOPIC, max_offsets: int | None = 200_000, delay_s: int = 1,
                 min_partitions: int | None = None, trigger: str = "available_now", query_name: str = "match",
-                api: str = "row", log=print, request_rows: bool = True):
+                api: str = "row", log=print, request_rows: bool = True, sink_mode: str = "parallel"):
     from pyspark.sql import functions as F
 
     from ctm.store import sink
@@ -208,6 +208,45 @@ def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, in
                                          initialState=init)
     conn = sink.connect(pg_dsn(), schema)
 
+    def crash_hook(var: str, batch_id) -> None:
+        # test hooks: die hard at a given point of a given batch (once per checkpoint)
+        mark = Path(checkpoint, f"_crashed_{var}")
+        if os.getenv(var) == str(batch_id) and not mark.exists():
+            mark.write_text(str(batch_id))
+            log(f"[stream] {var}: hard exit in batch {batch_id}")
+            os._exit(137)
+
+    def write_parallel(df, batch_id):
+        """Executors stage their rows; the driver merges once (``ctm.store.staging``)."""
+        from ctm.store import staging
+
+        t0 = time.time()
+        b = int(batch_id)
+        if staging.is_merged(conn, b):
+            df.foreachPartition(staging.consume)  # the state store needs the run; nothing is written
+            staging.note_rerun(conn, b)
+            log(f"[stream] batch {b}: merged before (re-run after a crash); not written again")
+            return
+        staging.clear(conn)                   # leftovers of an attempt that was not merged
+        p0 = time.perf_counter()
+        df.foreachPartition(staging.partition_writer(pg_dsn(), schema, b))
+        collect_ms = int((time.perf_counter() - p0) * 1000)
+        crash_hook("CTM_CRASH_AFTER_STAGING", b)
+        try:
+            m = staging.merge_batch(conn, b, request_rows=request_rows, query_name=query_name, started_at=t0,
+                                    collect_ms=collect_ms)
+        except Exception:
+            conn.rollback()
+            raise
+        staging.clear(conn)
+        if m is None:
+            log(f"[stream] batch {b}: merged before; not written again")
+        else:
+            log(f"[stream] batch {b}: {m['staged_rows']} rows, events {m['counters'].get('events_in', 0)}, "
+                f"changes {m['status_changes']}, judge {m['judge_requests']}, stage {collect_ms} ms, "
+                f"merge {m['sink_ms']} ms, p50 {m['latency_p50_ms']} ms, sim {m['sim_ts_max']}")
+        crash_hook("CTM_CRASH_AFTER_SINK", b)
+
     def write(df, batch_id):
         t0 = time.time()
         p0 = time.perf_counter()
@@ -231,7 +270,8 @@ def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, in
             os._exit(137)
 
     spark.streams.addListener(_Progress(schema, log))
-    w = (out.writeStream.foreachBatch(write).option("checkpointLocation", checkpoint).queryName(query_name))
+    fn = write_parallel if sink_mode == "parallel" else write
+    w = (out.writeStream.foreachBatch(fn).option("checkpointLocation", checkpoint).queryName(query_name))
     if trigger == "available_now":
         w = w.trigger(availableNow=True)
     else:

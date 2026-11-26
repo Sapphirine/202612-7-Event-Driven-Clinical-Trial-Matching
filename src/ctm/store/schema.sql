@@ -290,4 +290,53 @@ CREATE TABLE IF NOT EXISTS batch_metrics (
 );
 -- schemas created before these columns existed
 ALTER TABLE batch_metrics ADD COLUMN IF NOT EXISTS answers_applied bigint;
-ALTER TABLE batch_metrics ADD COLUMN IF NOT EXISTS answers_stale bigint
+ALTER TABLE batch_metrics ADD COLUMN IF NOT EXISTS answers_stale bigint;
+
+-- Parallel sink (ctm.store.staging) ----------------------------------------------------------------
+-- Every Spark task writes its partition's output rows into these UNLOGGED staging tables (one transaction per
+-- task, keyed by batch and partition, so a retried task replaces its own rows); the driver then merges the
+-- batch into the real tables in ONE transaction that also inserts the batch into sink_batches. A batch already
+-- in sink_batches is not merged again (its staging rows are discarded): a batch Spark re-runs after a crash
+-- between that commit and its own checkpoint commit changes nothing.
+
+CREATE TABLE IF NOT EXISTS sink_batches (
+    batch_id      bigint PRIMARY KEY,
+    merged_at     timestamptz NOT NULL DEFAULT now(),
+    staged_rows   bigint,
+    skipped_reruns int NOT NULL DEFAULT 0  -- times Spark ran the batch again after it was merged
+);
+
+CREATE UNLOGGED TABLE IF NOT EXISTS stg_changes (LIKE status_changes INCLUDING DEFAULTS);
+ALTER TABLE stg_changes ADD COLUMN IF NOT EXISTS part int;
+CREATE UNLOGGED TABLE IF NOT EXISTS stg_judge (LIKE judge_requests INCLUDING DEFAULTS);
+ALTER TABLE stg_judge ADD COLUMN IF NOT EXISTS data bytea;
+ALTER TABLE stg_judge ADD COLUMN IF NOT EXISTS part int;
+ALTER TABLE stg_judge ADD COLUMN IF NOT EXISTS n_facts int;
+ALTER TABLE stg_judge ADD COLUMN IF NOT EXISTS ord int;
+CREATE UNLOGGED TABLE IF NOT EXISTS stg_answers (LIKE judge_answers INCLUDING DEFAULTS);
+ALTER TABLE stg_answers ADD COLUMN IF NOT EXISTS part int;
+CREATE UNLOGGED TABLE IF NOT EXISTS stg_pairs (LIKE pair_status INCLUDING DEFAULTS);
+ALTER TABLE stg_pairs ADD COLUMN IF NOT EXISTS src char(1);
+ALTER TABLE stg_pairs ADD COLUMN IF NOT EXISTS seq int;
+ALTER TABLE stg_pairs ADD COLUMN IF NOT EXISTS part int;
+CREATE UNLOGGED TABLE IF NOT EXISTS stg_views (
+    batch_id     bigint,
+    part         int,
+    criterion_id text,
+    facts_hash   text,
+    facts_z      bytea,
+    view_status  text,
+    n_facts      int,
+    ord          int
+);
+CREATE UNLOGGED TABLE IF NOT EXISTS stg_stats (
+    batch_id     bigint,
+    part         int,
+    counters     jsonb,
+    kts          bigint[],
+    sim_max      bigint,
+    n_rows       bigint,
+    n_changes    bigint,
+    n_judge      bigint,
+    n_pairs      bigint
+)

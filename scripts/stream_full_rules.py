@@ -88,15 +88,32 @@ def cmd_run(a) -> int:
     t = time.time()
     with MemSampler("ctm-init-full") as ms:
         r = sh(spark(["init-state", *common, "--sample", str(a.sample), "--async-judge", "--no-facts-view",
-                      "--judge-rows", a.judge_rows], name="ctm-init-full"))
-    rep["init"] = {"wall_s": round(time.time() - t, 1), "memory": ms.summary(),
-                   "info": json.loads([ln for ln in r.stdout.splitlines() if ln.startswith("[init] {")][-1][7:])}
+                      "--judge-rows", a.judge_rows], name="ctm-init-full"), check=False)
+    done = [ln for ln in r.stdout.splitlines() if ln.startswith("[init] {")]
+    if not done:  # the summary line comes after the state and the initial rows are written
+        print(r.stdout[-4000:], r.stderr[-4000:])
+        raise SystemExit("init-state failed")
+    rep["init"] = {"wall_s": round(time.time() - t, 1), "memory": ms.summary(), "exit_code": r.returncode,
+                   "info": json.loads(done[-1][7:])}
     run = spark(["run", *common, "--topic", a.topic, "--max-offsets", str(a.max_offsets),
-                 "--judge-rows", a.judge_rows], name="ctm-stream-full")
+                 "--judge-rows", a.judge_rows, "--sink", a.sink], name="ctm-stream-full")
+    rep["sink"] = a.sink
     t = time.time()
+    crashes = []
+    for var, b in (("CTM_CRASH_AFTER_STAGING", a.crash_after_staging), ("CTM_CRASH_AFTER_SINK", a.crash_after_sink)):
+        if not b:
+            continue  # hard exit (os._exit) inside batch b, then the next run resumes from the checkpoint
+        r = sh(run[:4] + ["-e", f"{var}={b}"] + run[4:], check=False)
+        subprocess.run(["docker", "rm", "-f", "ctm-stream-full"], capture_output=True)
+        crashes.append({"var": var, "batch": b, "exit_code": r.returncode, "wall_s": round(time.time() - t, 1)})
+        print(f"   {var}={b}: exit code {r.returncode}", flush=True)
+    rep["crashes"] = crashes
     with MemSampler("ctm-stream-full") as ms:
-        sh(run)
+        r = sh(run + (["--bulk-indexes"] if a.bulk_indexes else []))
     rep["stream"] = {"wall_s": round(time.time() - t, 1), "memory": ms.summary()}
+    rebuilt = [ln for ln in r.stdout.splitlines() if "indexes rebuilt in" in ln]
+    if rebuilt:
+        rep["stream"]["index_rebuild"] = rebuilt[-1]
     sh([PY, "jobs/07_replay_to_kafka.py", "tick", "--topic", a.topic, "--at", "2026-11-01T00:00:01Z"])
     t = time.time()
     with MemSampler("ctm-stream-full") as ms:
@@ -170,6 +187,13 @@ def main(argv=None) -> int:
         p.add_argument("--shuffle", type=int, default=24)
         p.add_argument("--judge-rows", choices=("all", "latest"), default="all")
         p.add_argument("--reference", default=None, help="offline run directory (default: R5 1,000 patients)")
+        p.add_argument("--sink", default="parallel", choices=("parallel", "driver"), help="jobs/08 run --sink")
+        p.add_argument("--bulk-indexes", action="store_true",
+                       help="main stream run: drop the secondary indexes, rebuild them at its end (timed)")
+        p.add_argument("--crash-after-staging", type=int, default=0,
+                       help="first: a run that dies in this batch after the staging writes, before the merge")
+        p.add_argument("--crash-after-sink", type=int, default=0,
+                       help="then: a run that dies in this batch after the merge commit, before Spark's checkpoint")
     a = ap.parse_args(argv)
     return {"run": cmd_run, "measure": cmd_measure}[a.cmd](a)
 

@@ -131,11 +131,23 @@ def cmd_run(a) -> int:
     extra = {}
     if a.max_result_size:  # large batches: the batch's output rows are collected to the driver (foreachBatch)
         extra["spark.driver.maxResultSize"] = a.max_result_size
+    import psycopg
+
+    from ctm.store import sink, staging
+    from ctm.store.apply import apply
+
+    with psycopg.connect(pg_dsn()) as conn:  # a schema made by older code: add the staging tables
+        if conn.execute("SELECT to_regclass(%s)", (f"{a.schema}.sink_batches",)).fetchone()[0] is None:
+            apply(conn, a.schema)
+    if a.bulk_indexes:  # the stream itself needs none of the secondary indexes; rebuilt once at the end
+        conn = sink.connect(pg_dsn(), a.schema)
+        print(f"[run] bulk: dropped indexes {', '.join(staging.drop_secondary_indexes(conn))}")
+        conn.close()
     spark = spark_session("ctm-stream-match", a.master, a.shuffle_partitions, kafka=True, extra=extra)
     q = start_query(spark, cfg, schema=a.schema, checkpoint=str(ck), init_state=str(init), topic=a.topic,
                     max_offsets=a.max_offsets or None, delay_s=a.delay, trigger=a.trigger, query_name=a.name,
                     min_partitions=a.min_partitions or a.shuffle_partitions, api=a.api,
-                    request_rows=a.judge_rows == "all")
+                    request_rows=a.judge_rows == "all", sink_mode=a.sink)
     stop = {"flag": False}
 
     def on_term(signum, frame):
@@ -182,6 +194,11 @@ def cmd_run(a) -> int:
         q.stop()
     print(f"[run] finished after {time.time() - t0:.1f} s")
     spark.stop()
+    if a.bulk_indexes:
+        t1 = time.time()
+        with psycopg.connect(pg_dsn()) as conn:
+            apply(conn, a.schema)  # CREATE INDEX IF NOT EXISTS for the dropped ones
+        print(f"[run] bulk: indexes rebuilt in {time.time() - t1:.1f} s")
     return 0
 
 
@@ -241,6 +258,11 @@ def main(argv=None) -> int:
                            help="spark.driver.maxResultSize (default 1g); raise it for very large batches")
             p.add_argument("--api", default="row", choices=("row", "pandas"),
                            help="transformWithState (Row API) or transformWithStateInPandas")
+            p.add_argument("--sink", default="parallel", choices=("parallel", "driver"),
+                           help="parallel: Spark tasks COPY into staging tables, the driver merges once per batch "
+                                "(ctm.store.staging); driver: the old sink (all rows collected to the driver)")
+            p.add_argument("--bulk-indexes", action="store_true",
+                           help="drop the secondary indexes for the run and rebuild them at the end (bulk loads)")
     a = ap.parse_args(argv)
     return {"init-state": cmd_init, "run": cmd_run, "clean": cmd_clean}[a.cmd](a)
 
