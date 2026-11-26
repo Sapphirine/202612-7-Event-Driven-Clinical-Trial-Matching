@@ -30,7 +30,7 @@ Work in progress. As of 2026-11-26:
   - Replay on the full rule set (1,795 trials, 22,901 patients, no model answers): 3.13M patient-trial pairs tracked at the end, 0 mismatches against full recomputation, 90.4M LLM requests over ten simulated years. The fair baseline needs the same number of LLM requests within 0.4%, and throughput fell to about 3,000 events/s because of the larger rule set.
   - Streaming on the full rule set for the 1,000-patient sample: identical to the offline replay (684,563 status changes, 156,262 final pairs, 0 differences), about 2,500 events/s. A batch drain for judge requests (budget guard, dry run, resume after a crash, one question per pair per round) is verified with a stub judge for the equivalence checks. One small real-model smoke test also ran: Haiku 5.5 answered 380 tasks through the stream for US$0.0465, and a batch interrupted by a forced kill was resumed without a second submission.
   - Bulk judging of the 1,000-patient sample with Haiku 5.5 (every pending text criterion on candidate pairs). It used 112,979 paid requests and cost US$12.07. Text answers ruled out 21,403 of 50,014 pairs, and the stream equals the offline replay fed the same real answers. Synthetic patients have no gold labels, so this measures workload and outcomes, not accuracy.
-- **Not done yet**: the full-population stream on the full rule set, the TREC 2021 ranking run, and the trial-update stream.
+- **Not done yet**: the full-population stream on the full rule set (an attempt stopped at 17% because the single-process database writes are too slow; the write path has to be redesigned first), the TREC 2021 ranking run, and the trial-update stream.
 
 ## Setup
 
@@ -63,7 +63,7 @@ Data goes under `data/` and is not tracked; see `docs/setup/01_data.md` for the 
 - [docs/roadmap.md](docs/roadmap.md): schedule and checklists (Chinese)
 - [docs/setup/](docs/setup/): environment and data setup notes (Chinese)
 - [docs/design/](docs/design/): rule format specification (Chinese)
-- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming, web, judging, full conversion, full-rule-set replay, full-rule-set streaming, sample judging (Chinese)
+- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming, web, judging, full conversion, full-rule-set replay, full-rule-set streaming, sample judging, full-population stream attempt (Chinese)
 - [docs/proposal/](docs/proposal/): proposal slides and script presented on 2026-11-13
 
 ## Layout
