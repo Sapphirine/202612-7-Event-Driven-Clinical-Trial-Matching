@@ -129,6 +129,8 @@ def cmd_run(a) -> int:
         return 2
     ck = Path(a.checkpoint) if a.checkpoint else d / "checkpoint"
     extra = {}
+    if a.max_result_size:  # large batches: the batch's output rows are collected to the driver (foreachBatch)
+        extra["spark.driver.maxResultSize"] = a.max_result_size
     spark = spark_session("ctm-stream-match", a.master, a.shuffle_partitions, kafka=True, extra=extra)
     q = start_query(spark, cfg, schema=a.schema, checkpoint=str(ck), init_state=str(init), topic=a.topic,
                     max_offsets=a.max_offsets or None, delay_s=a.delay, trigger=a.trigger, query_name=a.name,
@@ -235,6 +237,8 @@ def main(argv=None) -> int:
             p.add_argument("--trigger", default="available_now", help="'available_now' or e.g. '0 seconds'")
             p.add_argument("--stop-at-watermark", default=None, help="stop once the watermark reaches this time")
             p.add_argument("--max-idle-s", type=float, default=0, help="stop after this long without input")
+            p.add_argument("--max-result-size", default=None,
+                           help="spark.driver.maxResultSize (default 1g); raise it for very large batches")
             p.add_argument("--api", default="row", choices=("row", "pandas"),
                            help="transformWithState (Row API) or transformWithStateInPandas")
     a = ap.parse_args(argv)

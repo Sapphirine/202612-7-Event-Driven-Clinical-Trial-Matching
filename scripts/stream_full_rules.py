@@ -110,26 +110,33 @@ def cmd_run(a) -> int:
 def cmd_measure(a) -> int:
     f = OUT / f"{a.name}.json"
     rep = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {"name": a.name, "schema": a.schema}
-    out = OUT / f"{a.name}_compare.json"
-    sh([PY, "scripts/stream_compare.py", "--schema", a.schema, "--reference", str(REF), "--out", str(out)],
-       check=False)
-    cmp_ = json.loads(out.read_text(encoding="utf-8"))
-    rep["identical"] = cmp_["identical"]
-    rep["compare"] = {
-        "status_changes": {k: cmp_["status_changes"][k] for k in ("offline", "stream", "only_offline", "only_stream")},
-        "final_pairs": {k: cmp_["final_pairs"][k] for k in ("offline", "stream", "different")},
-        "to_confirm": {k: v for k, v in cmp_["to_confirm"].items() if k != "unexplained_examples"},
-        "counters_different": cmp_.get("counters", {}).get("different"),
-        "candidate_picture_different": cmp_["candidate_picture"]["different"],
-        "pair_status_table": cmp_.get("pair_status_table")}
-    m = json.loads((REF / "metrics.json").read_text(encoding="utf-8"))
+    ref = Path(a.reference) if a.reference else REF
+    if (ref / "status_changes.parquet").is_file():  # row-level comparison needs the offline status-change table
+        out = OUT / f"{a.name}_compare.json"
+        sh([PY, "scripts/stream_compare.py", "--schema", a.schema, "--reference", str(ref), "--out", str(out)],
+           check=False)
+        cmp_ = json.loads(out.read_text(encoding="utf-8"))
+        rep["identical"] = cmp_["identical"]
+        rep["compare"] = {
+            "status_changes": {k: cmp_["status_changes"][k] for k in ("offline", "stream", "only_offline",
+                                                                      "only_stream")},
+            "final_pairs": {k: cmp_["final_pairs"][k] for k in ("offline", "stream", "different")},
+            "to_confirm": {k: v for k, v in cmp_["to_confirm"].items() if k != "unexplained_examples"},
+            "counters_different": cmp_.get("counters", {}).get("different"),
+            "candidate_picture_different": cmp_["candidate_picture"]["different"],
+            "pair_status_table": cmp_.get("pair_status_table")}
+    else:
+        rep["identical"] = None
+        rep["compare"] = f"{ref} has no status_changes.parquet: use scripts/stream_compare_aggregate.py"
+    m = json.loads((ref / "metrics.json").read_text(encoding="utf-8"))
     off_judge = m["engines"]["ours_burst"]["judge_calls"]
     st_judge = q(a.schema, "SELECT count(*) FROM judge_requests")[0][0]
     latest_st = q(a.schema, "SELECT count(*) FROM judge_latest")[0][0]
     latest_distinct = q(a.schema, "SELECT count(DISTINCT (patient_id, criterion_id)) FROM judge_requests")[0][0]
     rep["judge_requests"] = {"offline_judge_calls": off_judge, "stream_requests": st_judge,
                              "stream_latest_rows": latest_st, "stream_distinct_patient_criterion": latest_distinct,
-                             "offline_latest_reported": 266160}
+                             "offline_latest_reported": (m.get("full_rule_set", {}).get("overall", {})
+                                                         .get("latest_requests", {}).get("all"))}
     rep["summary"] = summarize(a.schema)
     rep["tables"] = table_sizes(a.schema)
     ck = f"/scratch/ctm_stream/{a.name}/checkpoint"
@@ -145,7 +152,7 @@ def cmd_measure(a) -> int:
     f.write_text(json.dumps(rep, indent=1, default=str), encoding="utf-8")
     print(json.dumps({k: rep.get(k) for k in ("identical", "compare", "judge_requests", "state_blobs_end",
                                               "checkpoint_state_bytes")}, indent=1, default=str))
-    return 0 if rep["identical"] else 1
+    return 0 if rep["identical"] in (True, None) else 1
 
 
 def main(argv=None) -> int:
@@ -162,6 +169,7 @@ def main(argv=None) -> int:
         p.add_argument("--master", default="local[16]")
         p.add_argument("--shuffle", type=int, default=24)
         p.add_argument("--judge-rows", choices=("all", "latest"), default="all")
+        p.add_argument("--reference", default=None, help="offline run directory (default: R5 1,000 patients)")
     a = ap.parse_args(argv)
     return {"run": cmd_run, "measure": cmd_measure}[a.cmd](a)
 
