@@ -13,7 +13,11 @@ What it compares (everything the offline run kept):
 * per trial: ``trial_status_final.csv`` (eligible / possible / ineligible at the end) and ``trials_detail.csv``
   (pairs ever tracked, candidates by items left, latest requests);
 * per month: ``trial_status_counts_monthly.csv`` (pairs by status at the end of each month), rebuilt from the
-  stream's status-change rows (+1 for the new status, -1 for the old one, cumulated over months).
+  stream's status-change rows (+1 for the new status, -1 for the old one, cumulated over months). Pairs dropped
+  at death have no status-change row; they are taken out in the month of the patient's death event (event data,
+  kind = death). ``per_month_row_clock`` shows the same with ``pair_status.sim_ts`` instead, which is the
+  patient's clock when the row was last written and can be later than the death (events after the death in
+  the same batch).
 
 It cannot compare individual status-change rows (the offline run did not write them).
 """
@@ -42,6 +46,57 @@ def bucket(n) -> str:
     return "3+" if n is None or n >= 3 else str(int(n))
 
 
+# month of a time, the window end (2026-11-01T00:00) counting as the last month
+MONTH = "to_char(least({}, timestamptz '2026-10-31 23:59:59+00'), 'YYYY-MM')"
+STATUSES = ("eligible", "possible", "ineligible")
+
+
+def monthly_counts(change_rows, drop_rows) -> dict:
+    """Pairs by status at the end of each month.
+
+    ``change_rows``: (month, status, +n / -n) from the status changes (new status +1, old status -1);
+    ``drop_rows``: (month, status, n) pairs dropped at death in that month with that last status (they leave
+    no status-change row). Returns {month: {status: count}}, cumulated over the months in order."""
+    delta = defaultdict(Counter)
+    for mon, s, d in change_rows:
+        delta[mon][s] += int(d)
+    for mon, s, n in drop_rows:
+        delta[mon][s] -= int(n)
+    cum: Counter = Counter()
+    out = {}
+    for mon in sorted(delta):
+        cum.update(delta[mon])
+        out[mon] = dict(cum)
+    return out
+
+
+def month_compare(ref_rows, mine: dict) -> dict:
+    """Compare with ``trial_status_counts_monthly.csv`` rows (cohort "all"); months the stream lacks are skipped."""
+    diffs, compared = [], 0
+    for r in ref_rows:
+        if r["cohort"] != "all" or r["month"] not in mine:
+            continue
+        for s in STATUSES:
+            compared += 1
+            if int(float(r[s])) != mine[r["month"]].get(s, 0):
+                diffs.append([r["month"], s, int(float(r[s])), mine[r["month"]].get(s, 0)])
+    return {"cells_compared": compared, "different": len(diffs), "cells": diffs}
+
+
+def death_times(events_dir: Path) -> dict:
+    """Patient -> time of the death event (kind = death; the earliest if several) from the event Parquet files."""
+    import pyarrow.compute as pc
+    import pyarrow.dataset as ds
+
+    t = ds.dataset(str(events_dir), format="parquet", partitioning="hive").to_table(
+        columns=["patient_id", "ts"], filter=pc.field("kind") == "death")
+    out: dict = {}
+    for pid, ts in zip(t.column("patient_id").to_pylist(), t.column("ts").to_pylist()):
+        if pid not in out or ts < out[pid]:
+            out[pid] = ts
+    return out
+
+
 def main(argv=None) -> int:
     import psycopg
 
@@ -51,6 +106,9 @@ def main(argv=None) -> int:
     ap.add_argument("--schema", required=True)
     ap.add_argument("--reference", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--events", default=str(REPO / "data/processed/events"),
+                    help="event Parquet files (death times for the monthly counts); without them the monthly "
+                         "counts use pair_status.sim_ts, which can be later than the death")
     a = ap.parse_args(argv)
     ref = Path(a.reference)
     m = json.loads((ref / "metrics.json").read_text(encoding="utf-8"))
@@ -130,42 +188,44 @@ def main(argv=None) -> int:
                         d2.append([nct, k, int(float(r[k])), v])
         rep["per_trial_detail"] = {"cells_compared": cols, "different": len(d2), "examples": d2[:5]}
         # 4. per month, rebuilt from status changes (the window end, 2026-11-01T00:00, counts as the last month)
-        rows = q(f"""select to_char(least(ts, timestamptz '2026-10-31 23:59:59+00'), 'YYYY-MM') m, s, sum(d) from (
+        rows = q(f"""select {MONTH.format('ts')} m, s, sum(d) from (
                        select ts, to_status s, 1 d from {S}.status_changes where to_status is not null
                        union all
                        select ts, from_status s, -1 d from {S}.status_changes where from_status is not null) x
                      group by 1, 2 order by 1, 2""")
-        delta = defaultdict(Counter)
-        for mon, s, d in rows:
-            delta[mon][s] += int(d)
-        # pairs dropped at death leave no status-change row: take them out in the month of the drop
-        # (pair_status.sim_ts of the untracked row = the patient's clock when the drop was written)
-        for mon, s, n in q(f"select to_char(least(sim_ts, timestamptz '2026-10-31 23:59:59+00'), 'YYYY-MM'), status, count(*) from {S}.pair_status "
-                           f"where not tracked group by 1, 2"):
-            delta[mon][s] -= int(n)
-        months = sorted(delta)
-        cum: Counter = Counter()
-        mine_m = {}
-        for mon in months:
-            cum.update(delta[mon])
-            mine_m[mon] = dict(cum)
-        d3, compared = [], 0
         with open(ref / "trial_status_counts_monthly.csv", encoding="utf-8") as fh:
-            for r in csv.DictReader(fh):
-                if r["cohort"] != "all":
-                    continue
-                mm = mine_m.get(r["month"])
-                if mm is None:
-                    continue
-                for s in ("eligible", "possible", "ineligible"):
-                    compared += 1
-                    if int(float(r[s])) != mm.get(s, 0):
-                        d3.append([r["month"], s, int(float(r[s])), mm.get(s, 0)])
-        rep["per_month"] = {"cells_compared": compared, "different": len(d3), "examples": d3[:6],
-                            "status_change_rows": q(f"select count(*) from {S}.status_changes")[0][0]}
+            ref_rows = [r for r in csv.DictReader(fh)]
+        # pairs dropped at death leave no status-change row; they leave the counts in the month of the death
+        # event. pair_status.sim_ts is NOT the drop time: it is the patient's clock when the row was last written,
+        # later than the death when the same batch also held events after the death (counted, not applied).
+        drops_clock = q(f"select {MONTH.format('sim_ts')}, status, count(*) from {S}.pair_status "
+                        f"where not tracked group by 1, 2")
+        deaths = death_times(Path(a.events)) if a.events and Path(a.events).is_dir() else None
+        n_changes = q(f"select count(*) from {S}.status_changes")[0][0]
+        if deaths is not None:
+            c.execute("CREATE TEMP TABLE _death (patient_id text PRIMARY KEY, ts timestamptz)")
+            with c.cursor().copy("COPY _death FROM STDIN") as cp:
+                for pid, t in deaths.items():
+                    cp.write_row((pid, t))
+            drops_death = q(f"select {MONTH.format('d.ts')}, p.status, count(*) from {S}.pair_status p "
+                            f"join _death d using (patient_id) where not p.tracked group by 1, 2")
+            missing = q(f"select count(*) from {S}.pair_status p left join _death d using (patient_id) "
+                        f"where not p.tracked and d.ts is null")[0][0]
+            rep["per_month"] = {**month_compare(ref_rows, monthly_counts(rows, drops_death)),
+                                "drop_month": "death event (events with kind = death)",
+                                "dropped_pairs_without_death_event": missing, "status_change_rows": n_changes}
+        rep["per_month_row_clock"] = {**month_compare(ref_rows, monthly_counts(rows, drops_clock)),
+                                      "drop_month": "pair_status.sim_ts (the patient's clock when the row was written)"}
+        if deaths is None:  # no event data here: only the approximate placement
+            rep["per_month"] = {**rep["per_month_row_clock"], "status_change_rows": n_changes}
     ok = (not rep["counters"]["different"] and all(not v["different"] for v in rep["end_of_window"].values())
           and not rep["per_trial_final"]["different"] and not rep["per_trial_detail"]["different"])
     rep["identical_on_everything_compared"] = ok and not rep["per_month"]["different"]
+    pm, pc_ = rep["per_month"], rep["per_month_row_clock"]
+    rep["per_month_summary"] = (f"{pm['cells_compared'] - pm['different']} of {pm['cells_compared']} monthly cells "
+                                f"identical with {pm['drop_month']}; {pc_['different']} cells differ with the row's "
+                                f"clock (pair_status.sim_ts)")
+    print(rep["per_month_summary"])
     Path(a.out).write_text(json.dumps(rep, indent=1, default=str), encoding="utf-8")
     print(json.dumps(rep, indent=1, default=str)[:6000])
     return 0
