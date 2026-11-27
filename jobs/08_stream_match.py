@@ -165,7 +165,14 @@ def cmd_run(a) -> int:
     try:
         while q.isActive:
             if stop["flag"]:
-                print("[run] SIGTERM: stopping the query")
+                # stop after the running batch (its merge commits first), at most 10 minutes later
+                b0 = (q.lastProgress or {}).get("batchId")
+                t_sig = time.time()
+                while (q.isActive and q.status.get("isTriggerActive")
+                       and (q.lastProgress or {}).get("batchId") == b0 and time.time() - t_sig < 600):
+                    time.sleep(0.2)
+                print(f"[run] SIGTERM: stopping the query (last finished batch "
+                      f"{(q.lastProgress or {}).get('batchId')})", flush=True)
                 q.stop()
                 break
             p = q.lastProgress

@@ -24,6 +24,7 @@ commit and before Spark's checkpoint commit: Spark runs the batch again, :func:`
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -46,9 +47,15 @@ def _copy(cur, table: str, cols, tuples) -> None:
             cp.write_row(t)
 
 
-def stage_rows(conn, batch_id: int, part: int, rows: Iterable[dict], retry: bool = True) -> dict:
+CHUNK_ROWS = 5000
+
+
+def stage_rows(conn, batch_id: int, part: int, rows: Iterable[dict], retry: bool = True,
+               chunk_rows: int = CHUNK_ROWS) -> dict:
     """Write one partition's output rows into the staging tables (one transaction). Returns row counts.
 
+    The rows are converted and COPYed in chunks of ``chunk_rows`` (a partition of a full-population batch has
+    tens of thousands of rows; only one chunk is held in memory at a time).
     ``retry``: delete this partition's earlier rows first (a retried task; the staging tables are emptied
     before every batch, so a first attempt has nothing to delete)."""
     changes, judges, answers, pairs, views = [], [], [], [], []
@@ -56,6 +63,8 @@ def stage_rows(conn, batch_id: int, part: int, rows: Iterable[dict], retry: bool
     kts: list[int] = []
     sim_max = None
     n = 0
+    totals = Counter()
+    pair_keys: set = set()
     import zlib
 
     def n_facts(data):
@@ -64,7 +73,23 @@ def stage_rows(conn, batch_id: int, part: int, rows: Iterable[dict], retry: bool
         except Exception:  # noqa: BLE001 - only a convenience column
             return None
 
+    cur = conn.cursor()
+    if retry:
+        for t in STAGING_TABLES:
+            cur.execute(f"DELETE FROM {t} WHERE batch_id = %s AND part = %s", (batch_id, part))
+
+    def flush():
+        for name, cols, buf in (("stg_changes", CHANGE_COLS + ("part",), changes), ("stg_judge", STG_JUDGE_COLS, judges),
+                                ("stg_answers", ANSWER_COLS + ("part",), answers), ("stg_pairs", STG_PAIR_COLS, pairs),
+                                ("stg_views", STG_VIEW_COLS, views)):
+            if buf:
+                _copy(cur, name, cols, buf)
+                totals[name] += len(buf)
+                buf.clear()
+
     for r in rows:
+        if n and n % chunk_rows == 0:
+            flush()
         n += 1
         k = r["kind"]
         if k == "change":
@@ -78,6 +103,7 @@ def stage_rows(conn, batch_id: int, part: int, rows: Iterable[dict], retry: bool
                 judges.append(judge_tuple(batch_id, r) + (None, part, None, n))
         elif k == "pair":
             pairs.append(pair_tuple(batch_id, r) + (r["src"], int(r["seq"]), part))
+            pair_keys.add((r["patient_id"], r["nct_id"]))
         elif k == "answer":
             answers.append(answer_tuple(batch_id, r) + (part,))
         elif k == "view":
@@ -90,25 +116,13 @@ def stage_rows(conn, batch_id: int, part: int, rows: Iterable[dict], retry: bool
             kts += p["kts"]
             if r.get("ts") is not None:
                 sim_max = r["ts"] if sim_max is None else max(sim_max, r["ts"])
-    with conn.cursor() as cur:
-        if retry:
-            for t in STAGING_TABLES:
-                cur.execute(f"DELETE FROM {t} WHERE batch_id = %s AND part = %s", (batch_id, part))
-        if changes:
-            _copy(cur, "stg_changes", CHANGE_COLS + ("part",), changes)
-        if judges:
-            _copy(cur, "stg_judge", STG_JUDGE_COLS, judges)
-        if answers:
-            _copy(cur, "stg_answers", ANSWER_COLS + ("part",), answers)
-        if pairs:
-            _copy(cur, "stg_pairs", STG_PAIR_COLS, pairs)
-        if views:
-            _copy(cur, "stg_views", STG_VIEW_COLS, views)
-        _copy(cur, "stg_stats", STG_STAT_COLS, [(batch_id, part, json.dumps(dict(c), separators=(",", ":")), kts,
-                                                sim_max, n, len(changes), len(judges),
-                                                len({(p[0], p[1]) for p in pairs}))])  # pairs: per key (old sink)
+    flush()
+    # pairs: counted per key, as the old sink did
+    _copy(cur, "stg_stats", STG_STAT_COLS, [(batch_id, part, json.dumps(dict(c), separators=(",", ":")), kts,
+                                            sim_max, n, totals["stg_changes"], totals["stg_judge"], len(pair_keys))])
+    cur.close()
     conn.commit()
-    return {"rows": n, "changes": len(changes), "judge": len(judges), "pairs": len(pairs)}
+    return {"rows": n, "changes": totals["stg_changes"], "judge": totals["stg_judge"], "pairs": totals["stg_pairs"]}
 
 
 def partition_writer(dsn: str, schema: str, batch_id: int):
@@ -118,6 +132,10 @@ def partition_writer(dsn: str, schema: str, batch_id: int):
 
         tc = TaskContext.get()
         part = tc.partitionId()
+        mark = os.environ.get("CTM_SINK_PID_DIR")
+        if mark:  # memory measurements: tell the sampler which Python workers are sink workers
+            os.makedirs(mark, exist_ok=True)
+            open(os.path.join(mark, str(os.getpid())), "w").close()
         conn = connect(dsn, schema)
         try:
             stage_rows(conn, int(batch_id), int(part), (r.asDict() for r in rows), retry=tc.attemptNumber() > 0)

@@ -202,6 +202,18 @@ def test_retried_task_replaces_its_rows(schemas):
     assert dump(a) == dump(b)
 
 
+def test_small_chunks_same_tables(schemas):
+    a, b = schemas
+    for bid in (0, 1):
+        staged_write(a, bid)
+        staging.clear(b)
+        for i, part in enumerate(batch_rows(bid)):
+            staging.stage_rows(b, bid, i, part, retry=False, chunk_rows=2)  # many COPYs per table
+        assert staging.merge_batch(b, bid, query_name="q") is not None
+        staging.clear(b)
+    assert dump(a) == dump(b)
+
+
 def test_drop_and_rebuild_indexes(schemas):
     _, b = schemas
     staging.drop_secondary_indexes(b)

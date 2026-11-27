@@ -220,17 +220,31 @@ def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, in
         """Executors stage their rows; the driver merges once (``ctm.store.staging``)."""
         from ctm.store import staging
 
+        from pyspark import StorageLevel
+
         t0 = time.time()
         b = int(batch_id)
         if staging.is_merged(conn, b):
-            df.foreachPartition(staging.consume)  # the state store needs the run; nothing is written
+            df.count()  # the state store needs the run (in the JVM: no extra Python worker); nothing is written
             staging.note_rerun(conn, b)
             log(f"[stream] batch {b}: merged before (re-run after a crash); not written again")
             return
         staging.clear(conn)                   # leftovers of an attempt that was not merged
         p0 = time.perf_counter()
-        df.foreachPartition(staging.partition_writer(pg_dsn(), schema, b))
+        # Two jobs, not one: run the stateful step first (its output rows go to local disk), then stage them.
+        # In one job each task would need two Python workers at the same time (the transformWithState worker
+        # and the foreachPartition worker); with worker reuse both end up holding the rule set: 32 workers
+        # instead of 16 on local[16].
+        df.persist(StorageLevel.DISK_ONLY)
+        try:
+            df.count()
+            p1 = time.perf_counter()
+            df.foreachPartition(staging.partition_writer(pg_dsn(), schema, b))
+        finally:
+            df.unpersist()
         collect_ms = int((time.perf_counter() - p0) * 1000)
+        log(f"[stream] batch {b}: stateful step {int((p1 - p0) * 1000)} ms, staging "
+            f"{int((time.perf_counter() - p1) * 1000)} ms")
         crash_hook("CTM_CRASH_AFTER_STAGING", b)
         try:
             m = staging.merge_batch(conn, b, request_rows=request_rows, query_name=query_name, started_at=t0,

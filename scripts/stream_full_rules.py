@@ -97,6 +97,8 @@ def cmd_run(a) -> int:
                    "info": json.loads(done[-1][7:])}
     run = spark(["run", *common, "--topic", a.topic, "--max-offsets", str(a.max_offsets),
                  "--judge-rows", a.judge_rows, "--sink", a.sink], name="ctm-stream-full")
+    for kv in a.run_env or []:  # e.g. CTM_SINK_PID_DIR=/tmp/ctm_sink_pids (memory measurements)
+        run[4:4] = ["-e", kv]
     rep["sink"] = a.sink
     t = time.time()
     crashes = []
@@ -188,6 +190,7 @@ def main(argv=None) -> int:
         p.add_argument("--judge-rows", choices=("all", "latest"), default="all")
         p.add_argument("--reference", default=None, help="offline run directory (default: R5 1,000 patients)")
         p.add_argument("--sink", default="parallel", choices=("parallel", "driver"), help="jobs/08 run --sink")
+        p.add_argument("--run-env", nargs="*", default=None, help="KEY=VALUE for the stream container")
         p.add_argument("--bulk-indexes", action="store_true",
                        help="main stream run: drop the secondary indexes, rebuild them at its end (timed)")
         p.add_argument("--crash-after-staging", type=int, default=0,
