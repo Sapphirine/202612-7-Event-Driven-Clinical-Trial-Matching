@@ -67,7 +67,7 @@ services:
       - -c
       - shared_buffers=256MB
       - -c
-      - max_wal_size=16GB
+      - max_wal_size=4GB
       - -c
       - min_wal_size=1GB
       - -c
