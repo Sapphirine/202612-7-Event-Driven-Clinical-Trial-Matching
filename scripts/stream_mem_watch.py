@@ -13,7 +13,9 @@ Every sample (one JSON line):
 
 ``--stop``: send SIGTERM to the container (jobs/08 then stops the query after the running batch) when
 available VM memory stays under ``--min-avail-gib`` for ``--min-avail-s`` seconds, D: free drops under
-``--min-disk-gb``, or the projected total wall time passes ``--max-hours``.
+``--min-disk-gb``, the projected total wall time passes ``--max-hours`` (or the projected remaining time
+``--max-remaining-hours``), or Docker's virtual disk file (``--vhdx``) grew by more than
+``--max-vhdx-growth-gb`` since the watch started.
 """
 
 from __future__ import annotations
@@ -119,13 +121,18 @@ def main(argv=None) -> int:
     ap.add_argument("--min-avail-gib", type=float, default=0.5)
     ap.add_argument("--min-avail-s", type=float, default=60)
     ap.add_argument("--min-disk-gb", type=float, default=60)
-    ap.add_argument("--max-hours", type=float, default=3.5)
+    ap.add_argument("--max-hours", type=float, default=3.5, help="projected total wall time (incl. --elapsed-before-s)")
+    ap.add_argument("--max-remaining-hours", type=float, default=None, help="projected remaining time")
+    ap.add_argument("--vhdx", default=None, help="Docker's virtual disk file: size logged with every sample")
+    ap.add_argument("--max-vhdx-growth-gb", type=float, default=None,
+                    help="stop when the virtual disk file grew more than this since the watch started")
     ap.add_argument("--wait-start-s", type=float, default=900, help="give up if the container never appears")
     a = ap.parse_args(argv)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     seen = False
+    vhdx0 = None
     low_since = None
     stopped = None
     while True:
@@ -147,16 +154,29 @@ def main(argv=None) -> int:
         except Exception as e:  # noqa: BLE001
             rec["sample_error"] = repr(e)
         rec["d_free_gb"] = round(shutil.disk_usage("D:\\").free / 1e9, 1)
+        if a.vhdx:
+            try:
+                rec["vhdx_gb"] = round(Path(a.vhdx).stat().st_size / 1e9, 2)
+                vhdx0 = vhdx0 if vhdx0 is not None else rec["vhdx_gb"]
+                rec["vhdx_growth_gb"] = round(rec["vhdx_gb"] - vhdx0, 2)
+            except OSError as e:
+                rec["vhdx_error"] = repr(e)
         rec["progress"] = progress(a.schema, a.total_events)
         pr = rec["progress"]
         reason = None
         if a.total_events and pr.get("events", 0) > a.events_done_before:
             done = pr["events"] - a.events_done_before
             rate = done / max(rec["elapsed_s"], 1)
-            proj = a.elapsed_before_s + (a.total_events - a.events_done_before) / rate
+            remaining = (a.total_events - pr["events"]) / rate
+            proj = a.elapsed_before_s + rec["elapsed_s"] + remaining
             rec["projected_total_h"] = round(proj / 3600, 2)
+            rec["projected_remaining_h"] = round(remaining / 3600, 2)
             if rec["elapsed_s"] > 1200 and proj > a.max_hours * 3600:
                 reason = f"projected {proj / 3600:.2f} h > {a.max_hours} h"
+            if a.max_remaining_hours and rec["elapsed_s"] > 600 and remaining > a.max_remaining_hours * 3600:
+                reason = f"projected remaining {remaining / 3600:.2f} h > {a.max_remaining_hours} h"
+        if a.max_vhdx_growth_gb and rec.get("vhdx_growth_gb", 0) > a.max_vhdx_growth_gb:
+            reason = f"virtual disk grew {rec['vhdx_growth_gb']} GB > {a.max_vhdx_growth_gb} GB"
         avail = rec.get("vm", {}).get("available_mib")
         if avail is not None and avail < a.min_avail_gib * 1024:
             low_since = low_since or time.time()
@@ -174,6 +194,7 @@ def main(argv=None) -> int:
         print(f"[{rec['elapsed_s'] / 60:.1f} min] avail {avail} MiB swap {rec.get('swap', {}).get('used_mib')} "
               f"| " + " ".join(f"{k}:{v['n']}x{v['pss_mib']}" for k, v in sorted(g.items()))
               + f" | batch {pr.get('batch')} events {pr.get('events')} proj {rec.get('projected_total_h')} h"
+              + f" rem {rec.get('projected_remaining_h')} h | D {rec['d_free_gb']} GB vhdx {rec.get('vhdx_gb')} GB"
               + (f" | STOP: {reason}" if reason else ""), flush=True)
         if reason and a.stop and not stopped:
             subprocess.run(["docker", "kill", "--signal", "TERM", a.container], capture_output=True)

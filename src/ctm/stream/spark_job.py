@@ -44,7 +44,10 @@ def spark_session(app: str, master: str = "local[*]", shuffle_partitions: int = 
          .config("spark.sql.streaming.stateStore.rocksdb.maxMemoryUsageMB", "1024")
          .config("spark.python.worker.reuse", "true")
          # keep the checkpoint small: every batch rewrites the blobs of the patients it touched
-         .config("spark.sql.streaming.minBatchesToRetain", "10"))
+         .config("spark.sql.streaming.minBatchesToRetain", os.getenv("CTM_MIN_BATCHES_TO_RETAIN", "10"))
+         # RocksDB changelog checkpointing: a snapshot every N versions; the changelogs since the oldest snapshot
+         # that is still needed are kept (on the full population each batch's changelogs are ~1.3 GB)
+         .config("spark.sql.streaming.stateStore.minDeltasForSnapshot", os.getenv("CTM_MIN_DELTAS_FOR_SNAPSHOT", "10")))
     if os.getenv("SPARK_IVY_DIR"):
         b = b.config("spark.jars.ivy", os.environ["SPARK_IVY_DIR"])
     if Path("/scratch").is_dir():
