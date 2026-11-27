@@ -58,13 +58,14 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ctm_dev}
       POSTGRES_DB: ${POSTGRES_DB:-ctm}
     # Bulk-write settings for the full-population stream (docs/results/13_stream_full_population.md):
-    # fewer checkpoints during large merges (max_wal_size, checkpoint_timeout), a larger buffer cache, more
-    # memory for the merge sorts and the index rebuild. synchronous_commit stays on (the stream's checkpoint
-    # relies on a committed merge being durable).
+    # fewer checkpoints during large merges (max_wal_size, checkpoint_timeout), more memory for the merge
+    # sorts and the index rebuild. shared_buffers stays small (256MB): the Docker VM has 15.3 GiB for
+    # everything, and Spark's Python workers need most of it. synchronous_commit stays on (the stream's
+    # checkpoint relies on a committed merge being durable).
     command:
       - postgres
       - -c
-      - shared_buffers=1GB
+      - shared_buffers=256MB
       - -c
       - max_wal_size=16GB
       - -c
