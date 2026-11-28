@@ -1,0 +1,215 @@
+"""A hard memory cap for host-side scripts, so a runaway script dies instead of the machine.
+
+On Windows a process tree is put in a Job Object with a job memory limit (committed memory of all processes
+in the job together). Two ways to use it:
+
+* ``run_capped(cmd, max_gb)`` (CLI: ``scripts/run_capped.py --max-gb 8 -- <command ...>``): starts the command
+  suspended, puts it in a job, resumes it and waits. When the job reaches the limit, the whole tree is
+  terminated and a clear message is printed; the caller survives. Returns exit code, peak memory and wall time.
+* ``cap_self(max_gb)``: puts the calling process (and every child it starts later) in a job with that limit.
+  An allocation past the limit fails inside the process (Python raises ``MemoryError``), it cannot grow further.
+
+Elsewhere (Linux, macOS) ``RLIMIT_AS`` is used where available. Only the standard library (ctypes).
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+
+GB = 1024 ** 3
+KILLED_EXIT_CODE = 0xC0DE  # exit code of a tree terminated at the cap (49374)
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll")
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in ("ReadOperationCount", "WriteOperationCount",
+                                                       "OtherOperationCount", "ReadTransferCount",
+                                                       "WriteTransferCount", "OtherTransferCount")]
+
+    class _BASIC_LIMIT(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class _EXT_LIMIT(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _BASIC_LIMIT), ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    class _PORT(ctypes.Structure):
+        _fields_ = [("CompletionKey", ctypes.c_void_p), ("CompletionPort", wintypes.HANDLE)]
+
+    _JobObjectExtendedLimitInformation = 9
+    _JobObjectAssociateCompletionPortInformation = 7
+    _LIMIT_JOB_MEMORY = 0x200
+    _LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _MSG_JOB_MEMORY_LIMIT = 10
+    _MSG_ACTIVE_PROCESS_ZERO = 4
+    _CREATE_SUSPENDED = 0x4
+    _INFINITE = 0xFFFFFFFF
+
+    _k32.CreateJobObjectW.restype = wintypes.HANDLE
+    _k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    _k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                               ctypes.c_void_p]
+    _k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _k32.CreateIoCompletionPort.restype = wintypes.HANDLE
+    _k32.CreateIoCompletionPort.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+    _k32.GetQueuedCompletionStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+                                               ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+                                               wintypes.DWORD]
+    _k32.PostQueuedCompletionStatus.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+                                                ctypes.c_void_p]
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.GetCurrentProcess.restype = wintypes.HANDLE
+    _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+
+    def _check(ok, what):
+        if not ok:
+            raise OSError(ctypes.get_last_error(), f"{what} failed: {ctypes.FormatError(ctypes.get_last_error())}")
+        return ok
+
+    def _new_job(max_bytes: int, kill_on_close: bool) -> int:
+        job = _check(_k32.CreateJobObjectW(None, None), "CreateJobObject")
+        info = _EXT_LIMIT()
+        info.BasicLimitInformation.LimitFlags = _LIMIT_JOB_MEMORY | (_LIMIT_KILL_ON_JOB_CLOSE if kill_on_close else 0)
+        info.JobMemoryLimit = max_bytes
+        _check(_k32.SetInformationJobObject(job, _JobObjectExtendedLimitInformation, ctypes.byref(info),
+                                            ctypes.sizeof(info)), "SetInformationJobObject")
+        return job
+
+    def _peak(job) -> int:
+        info = _EXT_LIMIT()
+        _check(_k32.QueryInformationJobObject(job, _JobObjectExtendedLimitInformation, ctypes.byref(info),
+                                              ctypes.sizeof(info), None), "QueryInformationJobObject")
+        return int(info.PeakJobMemoryUsed)
+
+
+@dataclass
+class CappedResult:
+    returncode: int
+    killed_at_cap: bool
+    peak_bytes: int | None  # peak committed memory of the whole job (Windows); None where not measured
+    wall_s: float
+    max_bytes: int
+
+    def summary(self) -> str:
+        peak = f"{self.peak_bytes / GB:.2f} GB" if self.peak_bytes is not None else "not measured"
+        return (f"run_capped: exit {self.returncode}, peak job memory {peak} of cap {self.max_bytes / GB:.2f} GB, "
+                f"wall {self.wall_s:.1f} s" + (", KILLED AT THE MEMORY CAP" if self.killed_at_cap else ""))
+
+
+def _max_bytes(max_gb: float) -> int:
+    if not max_gb or max_gb <= 0:
+        raise ValueError("max_gb must be > 0")
+    return int(max_gb * GB)
+
+
+def run_capped(cmd: list[str], max_gb: float, *, stream=None) -> CappedResult:
+    """Run ``cmd`` with its whole process tree capped at ``max_gb`` GB of committed memory."""
+    max_bytes = _max_bytes(max_gb)
+    out = stream or sys.stderr
+    t0 = time.monotonic()
+    if sys.platform != "win32":
+        def _pre():  # pragma: no cover - not exercised on the Windows host
+            import resource
+            resource.setrlimit(resource.RLIMIT_AS, (max_bytes, max_bytes))
+        rc = subprocess.call(cmd, preexec_fn=_pre)
+        return CappedResult(rc, False, None, time.monotonic() - t0, max_bytes)
+
+    job = _new_job(max_bytes, kill_on_close=True)
+    port = _check(_k32.CreateIoCompletionPort(wintypes.HANDLE(-1), None, None, 1), "CreateIoCompletionPort")
+    assoc = _PORT(ctypes.c_void_p(1), port)
+    _check(_k32.SetInformationJobObject(job, _JobObjectAssociateCompletionPortInformation, ctypes.byref(assoc),
+                                        ctypes.sizeof(assoc)), "SetInformationJobObject(port)")
+    killed = threading.Event()
+
+    def watch():
+        code, key, ov = wintypes.DWORD(), ctypes.c_void_p(), ctypes.c_void_p()
+        while _k32.GetQueuedCompletionStatus(port, ctypes.byref(code), ctypes.byref(key), ctypes.byref(ov),
+                                             _INFINITE):
+            if code.value == _MSG_JOB_MEMORY_LIMIT:
+                killed.set()
+                _k32.TerminateJobObject(job, KILLED_EXIT_CODE)
+                print(f"\nrun_capped: the process tree reached the memory cap of {max_gb:g} GB and was KILLED "
+                      f"(exit code {KILLED_EXIT_CODE}). Lower the chunk size / input; do not raise the cap.",
+                      file=out, flush=True)
+            elif code.value in (_MSG_ACTIVE_PROCESS_ZERO, 0xFFFFFFFF):
+                return
+
+    th = threading.Thread(target=watch, daemon=True)
+    th.start()
+    try:
+        p = subprocess.Popen(cmd, creationflags=_CREATE_SUSPENDED)
+        try:
+            _check(_k32.AssignProcessToJobObject(job, int(p._handle)), "AssignProcessToJobObject")
+        except OSError:
+            p.kill()
+            raise
+        if _ntdll.NtResumeProcess(int(p._handle)) != 0:
+            p.kill()
+            raise OSError("NtResumeProcess failed")
+        rc = p.wait()
+        peak = _peak(job)
+        # the job may report the limit a moment after the process died of it
+        if not killed.is_set() and rc == KILLED_EXIT_CODE:
+            killed.set()
+    finally:
+        _k32.PostQueuedCompletionStatus(port, 0xFFFFFFFF, None, None)
+        th.join(timeout=5)
+        _k32.CloseHandle(job)  # kill-on-close: anything left in the tree dies with the job
+        _k32.CloseHandle(port)
+    return CappedResult(rc, killed.is_set(), peak, time.monotonic() - t0, max_bytes)
+
+
+_SELF_JOB = None
+
+
+def cap_self(max_gb: float) -> bool:
+    """Cap the calling process (and children it starts afterwards) at ``max_gb`` GB. Returns True if applied.
+
+    Past the cap, allocations fail inside the process (``MemoryError``) instead of exhausting the machine.
+    Nests inside a ``run_capped`` job (Windows 8+); the lower of the two limits applies.
+    """
+    global _SELF_JOB
+    max_bytes = _max_bytes(max_gb)
+    if sys.platform != "win32":  # pragma: no cover
+        try:
+            import resource
+            resource.setrlimit(resource.RLIMIT_AS, (max_bytes, max_bytes))
+            return True
+        except (ImportError, ValueError, OSError):
+            return False
+    job = _new_job(max_bytes, kill_on_close=False)
+    _check(_k32.AssignProcessToJobObject(job, _k32.GetCurrentProcess()), "AssignProcessToJobObject(self)")
+    _SELF_JOB = job  # keep the handle for the life of the process
+    return True
+
+
+def self_peak_bytes() -> int | None:
+    """Peak committed memory of the job made by :func:`cap_self` (None if there is none)."""
+    if sys.platform != "win32" or _SELF_JOB is None:
+        return None
+    return _peak(_SELF_JOB)
+
+
+def env_cap_gb(default: float = 8.0) -> float:
+    """The cap for host scripts: ``CTM_MAX_GB`` if set, else ``default``."""
+    try:
+        return float(os.environ.get("CTM_MAX_GB", default))
+    except ValueError:
+        return default
