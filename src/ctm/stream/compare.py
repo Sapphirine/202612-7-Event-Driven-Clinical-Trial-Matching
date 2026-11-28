@@ -198,6 +198,75 @@ def stream_counters(c: Mapping[str, int]) -> dict[str, int]:
     return out
 
 
+class ChunkedCompare:
+    """:func:`compare_all` fed chunk by chunk, so only one chunk of rows is in memory at a time.
+
+    Every chunk must hold *all* rows (both sides) of its patients and no patient may appear in two chunks:
+    every comparison above is per patient (the multiset key, the pair chains and the same-day test of
+    ``to_confirm`` all start with the patient id), so the per-chunk counts add up to the counts of one call
+    over all rows. Examples are the first five found, chunk by chunk (sorted within a chunk).
+    """
+
+    N_EX = 5
+
+    def __init__(self) -> None:
+        self.n_off = self.n_st = self.only_off = self.only_st = 0
+        self.ex_off: list = []
+        self.ex_st: list = []
+        self.tc = {"rows_with_other_to_confirm": 0, "explained_by_same_day_changes": 0, "unexplained_examples": []}
+        self.pairs_off = self.pairs_st = self.pairs_diff = 0
+        self.fin_off: Counter = Counter()
+        self.fin_st: Counter = Counter()
+        self.ex_pairs: list = []
+        self.chunks = 0
+
+    def add(self, offline_rows: list[Mapping], stream_rows: list[Mapping]) -> dict:
+        """Add one chunk; returns its final pairs of the stream side ({(pid, nct): (status, blocking)})."""
+        self.chunks += 1
+        a, b = change_multiset(offline_rows), change_multiset(stream_rows)
+        only_off, only_st = a - b, b - a
+        self.n_off += sum(a.values())
+        self.n_st += sum(b.values())
+        self.only_off += sum(only_off.values())
+        self.only_st += sum(only_st.values())
+        self.ex_off += [list(k) for k in list(only_off)[:self.N_EX - len(self.ex_off)]]
+        self.ex_st += [list(k) for k in list(only_st)[:self.N_EX - len(self.ex_st)]]
+        del a, b
+        t = to_confirm_explained(offline_rows, stream_rows)
+        self.tc["rows_with_other_to_confirm"] += t["rows_with_other_to_confirm"]
+        self.tc["explained_by_same_day_changes"] += t["explained_by_same_day_changes"]
+        ex = self.tc["unexplained_examples"]
+        ex += t["unexplained_examples"][:self.N_EX - len(ex)]
+        fa, fb = final_pairs(offline_rows), final_pairs(stream_rows)
+        diff = sorted(k for k in set(fa) | set(fb) if fa.get(k) != fb.get(k))
+        self.pairs_off += len(fa)
+        self.pairs_st += len(fb)
+        self.pairs_diff += len(diff)
+        self.fin_off.update(v[0] for v in fa.values())
+        self.fin_st.update(v[0] for v in fb.values())
+        self.ex_pairs += [[*k, fa.get(k), fb.get(k)] for k in diff[:self.N_EX - len(self.ex_pairs)]]
+        return fb
+
+    def report(self, offline_metrics: Mapping | None, stream_counter: Mapping[str, int] | None) -> dict:
+        sc_same = not self.only_off and not self.only_st
+        rep: dict[str, Any] = {
+            "status_changes": {"offline": self.n_off, "stream": self.n_st, "only_offline": self.only_off,
+                               "only_stream": self.only_st, "identical": sc_same,
+                               "examples_only_offline": self.ex_off, "examples_only_stream": self.ex_st},
+            "to_confirm": self.tc,
+            "final_pairs": {"offline": self.pairs_off, "stream": self.pairs_st, "different": self.pairs_diff,
+                            "identical": not self.pairs_diff,
+                            "final_status_counts_offline": dict(self.fin_off),
+                            "final_status_counts_stream": dict(self.fin_st), "examples": self.ex_pairs},
+        }
+        if offline_metrics is not None and stream_counter is not None:
+            o, s = offline_counters(offline_metrics), stream_counters(stream_counter)
+            diff = {k: {"offline": o[k], "stream": s.get(k)} for k in o if o[k] != s.get(k)}
+            rep["counters"] = {"offline": o, "stream": s, "different": diff, "identical": not diff}
+        rep["identical"] = (sc_same and not self.pairs_diff and rep.get("counters", {}).get("identical", True))
+        return rep
+
+
 def compare_all(offline_rows: list[Mapping], stream_rows: list[Mapping], offline_metrics: Mapping | None,
                 stream_counter: Mapping[str, int] | None) -> dict:
     a, b = change_multiset(offline_rows), change_multiset(stream_rows)
