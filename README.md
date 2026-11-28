@@ -14,7 +14,7 @@ The system keeps every patient's clinical-trial matches up to date. When a patie
 
 ## Status
 
-Work in progress. As of 2026-11-27:
+Work in progress. As of 2026-11-28:
 
 - **Done**
   - Registry pipeline: 613,368 trials split into 7.46M criteria, with registry-wide statistics.
@@ -30,8 +30,13 @@ Work in progress. As of 2026-11-27:
   - Replay on the full rule set (1,795 trials, 22,901 patients, no model answers): 3.13M patient-trial pairs tracked at the end, 0 mismatches against full recomputation, 90.4M LLM requests over ten simulated years. The fair baseline needs the same number of LLM requests within 0.4%, and throughput fell to about 3,000 events/s because of the larger rule set.
   - Streaming on the full rule set for the 1,000-patient sample: identical to the offline replay (684,563 status changes, 156,262 final pairs, 0 differences), about 2,500 events/s. A batch drain for judge requests (budget guard, dry run, resume after a crash, one question per pair per round) is verified with a stub judge for the equivalence checks. One small real-model smoke test also ran: Haiku 5.5 answered 380 tasks through the stream for US$0.0465, and a batch interrupted by a forced kill was resumed without a second submission.
   - Bulk judging of the 1,000-patient sample with Haiku 5.5 (every pending text criterion on candidate pairs). It used 112,979 paid requests and cost US$12.07. Text answers ruled out 21,403 of 50,014 pairs, and the stream equals the offline replay fed the same real answers. Synthetic patients have no gold labels, so this measures workload and outcomes, not accuracy.
-  - Full-population stream on the full rule set (22,901 patients, 19.19M events): equal to the offline replay (16,314,423 status changes, all counters, end-of-window and per-trial tables identical). It finished over several resumes with setting changes in between (about 2.8 h measured in total), after fixes for memory (parallel staged sink, fewer Python workers) and disk growth. A no-cost estimate for judging all pairs with at most 2 items left is US$6.42 (pessimistic US$9.64).
-- **Not done yet**: all-patient judging of pairs with at most 2 items left (awaiting the go-ahead), the TREC 2021 ranking run, and the trial-update stream.
+  - Full-population stream on the full rule set (22,901 patients, 19.19M events): equal to the offline replay (16,314,423 status changes, all counters, end-of-window and per-trial tables identical). It finished over several resumes with setting changes in between (about 2.8 h measured in total), after fixes for memory (parallel staged sink, fewer Python workers) and disk growth. It finished on the evening of 2026-11-26 (local time).
+  - All-patient judging of pairs with at most 2 items left (Haiku 5.5 only, no Sonnet audit): 45,143 pairs, 58,624 paid requests, US$7.78 against an estimate of US$6.42. The measured price per paid request (US$0.000133) was 24% above the one used for the estimate. Of the 45,143 pairs, 27,468 were ruled out and 1,473 have no items left. With the same answers, the stream and the offline replay give identical final pairs on the 7,078 patients that received an answer (3,472,899 pairs, 0 differences); of 15,416,652 status-change rows on each side, 2 differ, only in which criteria the row lists (a timer and an event in the same second are recorded in one call by the stream and in two by the offline engine). Status and items left were not affected in these rows; this is shown on this data, not proved in general. No row-level comparison over all 22,901 patients exists. Synthetic patients have no gold labels, so there is no accuracy figure.
+  - Bounded host memory: an earlier comparison script loaded about 32M rows into memory, reached 61 GB and exhausted the host. The comparison now runs in chunks (2.78 GB peak on the same input), and heavy host commands run under a hard memory cap (a Windows Job Object, 8 GB).
+  - Cloud spend so far: US$46.71 of the US$60 cap (judging US$22.44, rule conversion US$24.28), about US$13.29 left.
+- **Not done yet**: the TREC 2021 ranking run (waiting for the choice of 12 or 20 topics; estimated US$1.71 or US$3.40, likely about 24% higher at the measured price), a Sonnet audit of about 1,000 rule-outs, pre-judging the demo patients, the trial-update stream consumer, experiments 4 to 6, the workshop slides (12-11), and the report and video (12-18).
+
+The code is kept in a private GitHub repository.
 
 ## Setup
 
@@ -64,7 +69,7 @@ Data goes under `data/` and is not tracked; see `docs/setup/01_data.md` for the 
 - [docs/roadmap.md](docs/roadmap.md): schedule and checklists (Chinese)
 - [docs/setup/](docs/setup/): environment and data setup notes (Chinese)
 - [docs/design/](docs/design/): rule format specification (Chinese)
-- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming, web, judging, full conversion, full-rule-set replay, full-rule-set streaming, sample judging, full-population stream attempt (Chinese)
+- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming, web, judging, full conversion, full-rule-set replay, full-rule-set streaming, sample judging, full-population stream, all-patient judging (Chinese)
 - [docs/proposal/](docs/proposal/): proposal slides and script presented on 2026-11-13
 
 ## Layout
