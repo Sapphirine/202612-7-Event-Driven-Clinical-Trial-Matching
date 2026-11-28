@@ -29,8 +29,15 @@ def money(run: str) -> dict:
         if st.get("run") == run:
             states.append(st)
     ids = {st["batch_id"] for st in states}
-    rows = [json.loads(l) for l in LEDGER.read_text(encoding="utf-8").splitlines() if l.strip()]
-    mine = [r for r in rows if r.get("batch_id") in ids]
+    total = 0.0
+    mine = []
+    with LEDGER.open(encoding="utf-8") as fh:  # line by line: the ledger keeps growing
+        for line in fh:
+            if line.strip():
+                r = json.loads(line)
+                total += r.get("usd", 0)
+                if r.get("batch_id") in ids:
+                    mine.append(r)
     tok = Counter()
     for r in mine:
         for k, v in (r.get("usage") or {}).items():
@@ -39,7 +46,7 @@ def money(run: str) -> dict:
     n = len(mine)
     failed = Counter(v for st in states for v in st.get("failed", {}).values())
     booked = Counter((r["batch_id"], r.get("custom_id")) for r in mine)
-    return {"ledger_total_now": round(sum(r.get("usd", 0) for r in rows), 6),
+    return {"ledger_total_now": round(total, 6),
             "batches": len(states), "batch_requests": sum(len(st["requests"]) for st in states),
             "batch_answers": sum(len(st.get("answers", {})) for st in states),
             "failed_results": dict(failed), "ledger_rows": n, "ledger_rows_booked_twice": sum(1 for v in booked.values() if v > 1),
@@ -87,30 +94,24 @@ def stream(schema: str, twin: str) -> dict:
         out["pairs_made_eligible_by_answer"] = q(
             f"select count(distinct (patient_id, nct_id)) from {S}.status_changes where trigger = 'answer' "
             f"and to_status = 'eligible' and from_status <> 'eligible'")[0][0]
-        # pending items on candidates after, by kind
-        kinds = Counter()
-        for (bd,) in q(f"select breakdown from {S}.pair_status where tracked and status <> 'ineligible'"):
-            kinds.update(bd or {})
-        out["pending_items_on_candidates_by_kind"] = dict(kinds)
-        # pending text items: why still pending
-        rows = q(f"""
-          select x->>0 as cid, l.facts_hash, t.status, t.verdict, t.view_status
+        # pending items on candidates after, by kind (summed in PostgreSQL: millions of rows for all patients)
+        out["pending_items_on_candidates_by_kind"] = {k: int(n) for k, n in q(
+            f"select b.key, sum(b.value::bigint) from {S}.pair_status p cross join lateral jsonb_each_text(p.breakdown) b "
+            f"where p.tracked and p.status <> 'ineligible' group by 1 order by 2 desc")}
+        # pending text items: why still pending (counted in PostgreSQL, same categories as before)
+        out["pending_text_items_why"] = {k: int(n) for k, n in q(f"""
+          select case when l.facts_hash is null then 'no request recorded'
+                      when t.status is null then 'never selected (no task)'
+                      when t.status = 'answered' then 'answered ' || coalesce(t.verdict, 'None')
+                      else 'task ' || t.status || ' (view ' || coalesce(t.view_status, 'None') || ')' end, count(*)
           from {S}.pair_status p cross join lateral jsonb_array_elements(p.pending_criteria) x
           left join {S}.judge_latest l on l.patient_id = p.patient_id and l.criterion_id = x->>0
           left join {S}.judge_tasks t on t.criterion_id = l.criterion_id and t.facts_hash = l.facts_hash
-          where p.tracked and p.status <> 'ineligible' and x->>1 = 'text'""")
-        why = Counter()
-        for cid, h, st, verdict, vs in rows:
-            if h is None:
-                why["no request recorded"] += 1
-            elif st is None:
-                why["never selected (no task)"] += 1
-            elif st == "answered":
-                why[f"answered {verdict}"] += 1
-            else:
-                why[f"task {st} (view {vs})"] += 1
-        out["pending_text_items_why"] = dict(why)
-        out["twin_candidates_before"] = q(f"select count(*) from {twin}.judge_drain_pairs")[0][0]
+          where p.tracked and p.status <> 'ineligible' and x->>1 = 'text' group by 1 order by 2 desc""")}
+        if twin and twin != "none":
+            out["twin_candidates_before"] = q(f"select count(*) from {twin}.judge_drain_pairs")[0][0]
+        else:
+            out.pop("split_before_twin_end_of_replay")
     return out
 
 
@@ -118,7 +119,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--schema", default="stream_judge_1000")
     ap.add_argument("--run", default="stream_judge_1000", help="CTM_JUDGE_RUN of the batches")
-    ap.add_argument("--twin", default="stream_full_1000r")
+    ap.add_argument("--twin", default="stream_full_1000r", help="drain-free twin schema ('none': no twin)")
     ap.add_argument("--out", default=str(REPO / "data/processed/stream/full_rules/sample_report.json"))
     a = ap.parse_args(argv)
     rep = {"money": money(a.run), "stream": stream(a.schema, a.twin)}
