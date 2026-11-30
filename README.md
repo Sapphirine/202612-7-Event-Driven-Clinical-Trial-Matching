@@ -41,7 +41,7 @@ The code is kept in a private GitHub repository.
 
 ## Setup
 
-Everything runs on one Windows 11 laptop. Details, measured numbers and pitfalls are in [docs/setup/](docs/setup/) (Chinese):
+Everything runs on one Windows 11 laptop. Details, measured numbers and pitfalls are in [docs/setup/](docs/setup/):
 
 | Note | Covers |
 |---|---|
@@ -66,11 +66,11 @@ Data goes under `data/` and is not tracked; see `docs/setup/01_data.md` for the 
 
 ## Documents
 
-- [docs/research_plan.md](docs/research_plan.md): design, research questions, experiments (Chinese)
-- [docs/roadmap.md](docs/roadmap.md): schedule and checklists (Chinese)
-- [docs/setup/](docs/setup/): environment and data setup notes (Chinese)
-- [docs/design/](docs/design/): rule format specification (Chinese)
-- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming, web, judging, full conversion, full-rule-set replay, full-rule-set streaming, sample judging, full-population stream, all-patient judging (Chinese)
+- [docs/research_plan.md](docs/research_plan.md): design, research questions, experiments
+- [docs/roadmap.md](docs/roadmap.md): schedule and checklists
+- [docs/setup/](docs/setup/): environment and data setup notes
+- [docs/design/](docs/design/): rule format specification
+- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming, web, judging, full conversion, full-rule-set replay, full-rule-set streaming, sample judging, full-population stream, all-patient judging
 - [docs/proposal/](docs/proposal/): proposal slides and script presented on 2026-11-13
 
 ## Layout
