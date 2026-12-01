@@ -2,7 +2,7 @@
 
 Course project for EECS E6893 Big Data Analytics (Columbia University, Fall 2026).
 
-Team: Zihan Deng, Yuxi Luo, Wentao Li
+Team: Zihan Deng, Yuxi Luo, Wentao Li (division of work in [docs/roadmap.md](docs/roadmap.md#division-of-work))
 
 ## What it does
 
@@ -14,7 +14,7 @@ The system keeps every patient's clinical-trial matches up to date. When a patie
 
 ## Status
 
-Work in progress. As of 2026-11-29:
+Work in progress. As of 2026-12-01:
 
 - **Done**
   - Registry pipeline: 613,368 trials split into 7.46M criteria, with registry-wide statistics.
@@ -34,8 +34,12 @@ Work in progress. As of 2026-11-29:
   - All-patient judging of pairs with at most 2 items left (Haiku 5.5 only, no Sonnet audit): 45,143 pairs, 58,624 paid requests, US$7.78 against an estimate of US$6.42. The measured price per paid request (US$0.000133) was 24% above the one used for the estimate. Of the 45,143 pairs, 27,468 were ruled out and 1,473 have no items left. With the same answers, the stream and the offline replay give identical final pairs on the 7,078 patients that received an answer (3,472,899 pairs, 0 differences); of 15,416,652 status-change rows on each side, 2 differ, only in which criteria the row lists (a timer and an event in the same second are recorded in one call by the stream and in two by the offline engine). Status and items left were not affected in these rows; this is shown on this data, not proved in general. No row-level comparison over all 22,901 patients exists. Synthetic patients have no gold labels, so there is no accuracy figure.
   - Bounded host memory: an earlier comparison script loaded about 32M rows into memory, reached 61 GB and exhausted the host. The comparison now runs in chunks (2.78 GB peak on the same input), and heavy host commands run under a hard memory cap (a Windows Job Object, 8 GB).
   - TREC 2021 ranking on 20 of the 75 topics (random, seed 6893), Haiku 5.5 only, Batch API, run on 2026-11-29: 51,004 paid requests, US$3.63 against an estimate of US$3.40 (the mean price per request was 6.8% above the estimate). No request errored; 64 answers could not be parsed (0.13%) and were not re-asked, so 69 of 3,958 pairs are left out and 3,889 are scored. NDCG@10 is 0.6698 [0.5604, 0.7658] with our scoring, 0.6785 [0.5588, 0.7873] with TrialGPT-style linear scoring of the same answers, and 0.3897 for random order (95% intervals by resampling topics). AUROC eligible vs excluded (topic mean) is 0.6947 with our scoring and 0.7495 with linear scoring. There is no paired significance test and no comparison with TrialGPT's published numbers; with 20 topics the intervals are wide. Details in [docs/results/15_trec2021_ranking.md](docs/results/15_trec2021_ranking.md).
+  - Registry-wide statistics (Experiment 6), run on the host without Spark: among 438,588 adult interventional trials, the share with an upper age limit rose from 39.4% (1999-2005) to 50.1% (2006-2010) and has stayed at 53.7-55.4% since, with the clearest rise in the three cancers. Of 447,877 interventional trials with exclusion criteria, keyword rules find exclusions of pregnant or breastfeeding women in 44.9%, mental illness 26.2%, renal impairment 19.6%, hepatic impairment 17.1% and HIV 16.0%; rule precision 87-97% per population on 30 sampled rows each (checked internally, not by clinical experts), recall not measured. Numeric lab limits in the converted rules: 954 of 1,795 trials have one. All trends are descriptive. Details in [docs/results/16_registry_statistics.md](docs/results/16_registry_statistics.md).
+  - Share of criteria the converter would turn into rules (Experiment 4): a TF-IDF and logistic-regression classifier trained on our converter's labels (30,143 rows) and run over all 7,464,625 registry criteria estimates 25.7% (95% 25.1-26.4%), 18.2% full rules. A domain-shift check gives 29.4% (26.9-31.7%), so the plausible range is about 25-32%. The labels are our converter's output, not ground truth, and the intervals exclude converter error and domain shift. The 30,000-criterion model-labelled validation sample was not run (optional; counted cost US$0.35-1.96). Details in [docs/results/17_translatable_share.md](docs/results/17_translatable_share.md).
+  - Consistency on the full rule set (experiment 2), run on the host on a 5% stratified sample (1,145 patients, seed 6893) with every patient compared against full recomputation at 20 checkpoints: with timers on, 35,668,662 criterion results and 2,725,597 trial statuses compared, 0 different. With timers off, 304,299 criterion results are wrong, all on time-dependent rules (time window 159,434, age boundary 93,805, minimum days 44,428, mixed 6,632), and 240,072 trial statuses; the wrong share of time-dependent results grows from 1.33% after 6 months to 8.83% after 10 years. All 22,901 patients with every patient compared were not run (about 6 hours per run under the memory cap). Details in [docs/results/18_consistency_full_rules.md](docs/results/18_consistency_full_rules.md).
+  - Trial-update consumer, logic done and checked on the host; the streaming path is not yet run. New and changed trials from the daily registry updates are classified (new, changed, same as the base rule set, unchanged, left scope, out of scope), their criteria reuse existing rules (base rule set, then conversion cache, else "not yet converted"), and they are matched against every patient's state at one simulated time (2026-11-01). On the real updates of 2026-11-25 to 11-30 (3,561 trials), 35 versions are in scope; of their 552 criteria, 104 have no conversion yet (counted cost to convert about US$0.09, not run). Against a from-scratch evaluation the consumer's pairs show 0 differences at 1,000 and at 22,901 patients, and replaying a day or re-running a committed batch changes nothing. All results come from an in-memory store on the host: Kafka, Spark Structured Streaming and PostgreSQL for this stream are written but not yet run, so throughput and latency are not measured. Updated trials are not part of the per-patient stateful operator, so later time-driven changes for them are not followed. Details in [docs/results/19_trial_updates.md](docs/results/19_trial_updates.md).
   - Cloud spend so far: US$50.35 of the US$60 cap (judging US$26.07, rule conversion US$24.28), about US$9.65 left.
-- **Not done yet**: a Sonnet audit of about 1,000 rule-outs (about US$1.4), pre-judging the demo patients (about US$3, a rough estimate with no measured basis at the current price), the trial-update stream consumer, experiments 4 to 6, the workshop slides (12-11), and the report and video (12-18).
+- **Not done yet**: a Sonnet audit of about 1,000 rule-outs (about US$1.4) and pre-judging the demo patients (about US$3, a rough estimate with no measured basis at the current price), both Wentao Li; running the trial-update stream through Kafka, Spark and PostgreSQL (Yuxi Luo); the experiment 1 segment with real model calls (not run: counted at US$0.37-1.84 expected, and it would add little because the counts per arm are already exact); experiment 5 (Yuxi Luo); the workshop slides (12-11), and the report and video (12-18), each member for their own part.
 
 The code is kept in a private GitHub repository.
 
@@ -70,7 +74,7 @@ Data goes under `data/` and is not tracked; see `docs/setup/01_data.md` for the 
 - [docs/roadmap.md](docs/roadmap.md): schedule and checklists
 - [docs/setup/](docs/setup/): environment and data setup notes
 - [docs/design/](docs/design/): rule format specification
-- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming, web, judging, full conversion, full-rule-set replay, full-rule-set streaming, sample judging, full-population stream, all-patient judging
+- [docs/results/](docs/results/): measured results of each stage: registry, patients, conversion pilot, local replay, streaming, web, judging, full conversion, full-rule-set replay, full-rule-set streaming, sample judging, full-population stream, all-patient judging, registry-wide statistics, share of translatable criteria, consistency on the full rule set (experiment 2), trial updates
 - [docs/proposal/](docs/proposal/): proposal slides and script presented on 2026-11-13
 
 ## Layout
@@ -85,10 +89,12 @@ src/ctm/
   convert/    LLM conversion of criteria into rules
   replay/     local replay and baseline counting
   stream/     Kafka replayer, Spark streaming job
+  trialupd/   trial-update consumer: update messages, trial versions, matching against patient snapshots
   store/      PostgreSQL schema and sink
   api/        read-only FastAPI service for the web pages
+  analysis/   registry-wide statistics (experiments 4 and 6)
 web/        dashboard, patient and query pages (plain HTML/CSS/JS)
-jobs/       numbered Spark / batch jobs (01 ingest ... 12 serve)
+jobs/       numbered Spark / batch jobs (01 ingest ... 13 trial updates)
 scripts/    data download, Synthea generation, smoke tests, streaming experiments
 tests/      unit tests, one folder per package
 docker/     Spark image
