@@ -9,7 +9,14 @@ in the job together). Two ways to use it:
 * ``cap_self(max_gb)``: puts the calling process (and every child it starts later) in a job with that limit.
   An allocation past the limit fails inside the process (Python raises ``MemoryError``), it cannot grow further.
 
-Elsewhere (Linux, macOS) ``RLIMIT_AS`` is used where available. Only the standard library (ctypes).
+Elsewhere the cap is best effort (see :func:`cap_mode`):
+
+* Linux: ``RLIMIT_AS`` (address space) is set on the started command. It applies per process, not to the whole
+  tree, and an allocation past it fails inside that process (``MemoryError`` in Python) instead of a kill.
+* macOS and other systems: the kernel does not enforce ``RLIMIT_AS``, so no hard cap is applied; the command
+  runs unlimited and one warning line says so. The peak resident memory of the largest child is still reported.
+
+Only the standard library (ctypes, resource).
 """
 
 from __future__ import annotations
@@ -99,17 +106,27 @@ if sys.platform == "win32":
         return int(info.PeakJobMemoryUsed)
 
 
+MODE_JOB = "job"              # Windows Job Object: hard cap on the whole tree
+MODE_RLIMIT = "rlimit_as"     # Linux RLIMIT_AS: per-process address-space limit, allocations fail past it
+MODE_NONE = "none"            # no hard cap (macOS and others): warn and run unlimited
+
+
 @dataclass
 class CappedResult:
     returncode: int
     killed_at_cap: bool
-    peak_bytes: int | None  # peak committed memory of the whole job (Windows); None where not measured
+    peak_bytes: int | None  # Windows: peak committed memory of the whole job; POSIX: peak RSS of the largest child
     wall_s: float
     max_bytes: int
+    mode: str = MODE_JOB
 
     def summary(self) -> str:
         peak = f"{self.peak_bytes / GB:.2f} GB" if self.peak_bytes is not None else "not measured"
-        return (f"run_capped: exit {self.returncode}, peak job memory {peak} of cap {self.max_bytes / GB:.2f} GB, "
+        what = {MODE_JOB: "peak job memory", MODE_RLIMIT: "peak RSS (largest process)",
+                MODE_NONE: "peak RSS (largest process)"}.get(self.mode, "peak memory")
+        cap = f"cap {self.max_bytes / GB:.2f} GB" + ("" if self.mode == MODE_JOB else
+                                                    " per process" if self.mode == MODE_RLIMIT else " NOT ENFORCED")
+        return (f"run_capped: exit {self.returncode}, {what} {peak} of {cap}, "
                 f"wall {self.wall_s:.1f} s" + (", KILLED AT THE MEMORY CAP" if self.killed_at_cap else ""))
 
 
@@ -119,17 +136,80 @@ def _max_bytes(max_gb: float) -> int:
     return int(max_gb * GB)
 
 
+def cap_mode(platform: str | None = None) -> str:
+    """How the cap is applied on ``platform`` (default ``sys.platform``): one of the ``MODE_*`` values."""
+    p = platform if platform is not None else sys.platform
+    if p == "win32":
+        return MODE_JOB
+    if p.startswith("linux"):
+        return MODE_RLIMIT
+    return MODE_NONE  # darwin and the rest: RLIMIT_AS exists but is not enforced by the kernel
+
+
+def _rlimit_allows(max_bytes: int) -> bool:
+    """True if this process may lower ``RLIMIT_AS`` to ``max_bytes`` (the hard limit is not below it)."""
+    try:
+        import resource
+        _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    except (ImportError, AttributeError, OSError, ValueError):
+        return False
+    return hard == resource.RLIM_INFINITY or max_bytes <= hard
+
+
+def _set_rlimit_as(max_bytes: int) -> bool:
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (max_bytes, max_bytes))
+        return True
+    except (ImportError, AttributeError, OSError, ValueError):
+        return False
+
+
+def posix_mode(max_bytes: int, platform: str | None = None) -> str:
+    """The mode actually used on a POSIX system: ``rlimit_as`` only where enforced and allowed, else ``none``."""
+    m = cap_mode(platform)
+    if m == MODE_RLIMIT and not _rlimit_allows(max_bytes):
+        return MODE_NONE
+    return m
+
+
+def no_cap_warning(max_gb: float, platform: str | None = None) -> str:
+    p = platform if platform is not None else sys.platform
+    return (f"run_capped: WARNING: no hard memory cap is enforced on {p} (the {max_gb:g} GB cap applies on "
+            f"Windows and Linux only); the command runs unlimited, watch its memory.")
+
+
+def _children_peak_rss(platform: str | None = None) -> int | None:
+    """Peak RSS of the largest waited-for child (``ru_maxrss``: KiB on Linux, bytes on macOS)."""
+    try:
+        import resource
+        r = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    except (ImportError, AttributeError, OSError):
+        return None
+    p = platform if platform is not None else sys.platform
+    return int(r) if p == "darwin" else int(r) * 1024
+
+
+def _run_posix(cmd: list[str], max_gb: float, max_bytes: int, out, t0: float,
+               platform: str | None = None) -> CappedResult:
+    mode = posix_mode(max_bytes, platform)
+    if mode == MODE_RLIMIT:
+        def _pre():  # runs in the child between fork and exec; a failure there must not stop the command
+            _set_rlimit_as(max_bytes)
+        rc = subprocess.call(cmd, preexec_fn=_pre)
+    else:
+        print(no_cap_warning(max_gb, platform), file=out, flush=True)
+        rc = subprocess.call(cmd)
+    return CappedResult(rc, False, _children_peak_rss(platform), time.monotonic() - t0, max_bytes, mode)
+
+
 def run_capped(cmd: list[str], max_gb: float, *, stream=None) -> CappedResult:
-    """Run ``cmd`` with its whole process tree capped at ``max_gb`` GB of committed memory."""
+    """Run ``cmd`` with its memory capped at ``max_gb`` GB (whole tree on Windows; best effort elsewhere)."""
     max_bytes = _max_bytes(max_gb)
     out = stream or sys.stderr
     t0 = time.monotonic()
-    if sys.platform != "win32":
-        def _pre():  # pragma: no cover - not exercised on the Windows host
-            import resource
-            resource.setrlimit(resource.RLIMIT_AS, (max_bytes, max_bytes))
-        rc = subprocess.call(cmd, preexec_fn=_pre)
-        return CappedResult(rc, False, None, time.monotonic() - t0, max_bytes)
+    if cap_mode() != MODE_JOB:
+        return _run_posix(cmd, max_gb, max_bytes, out, t0)
 
     job = _new_job(max_bytes, kill_on_close=True)
     port = _check(_k32.CreateIoCompletionPort(wintypes.HANDLE(-1), None, None, 1), "CreateIoCompletionPort")
@@ -187,13 +267,13 @@ def cap_self(max_gb: float) -> bool:
     """
     global _SELF_JOB
     max_bytes = _max_bytes(max_gb)
-    if sys.platform != "win32":  # pragma: no cover
-        try:
-            import resource
-            resource.setrlimit(resource.RLIMIT_AS, (max_bytes, max_bytes))
+    mode = cap_mode()
+    if mode != MODE_JOB:
+        if mode == MODE_RLIMIT and _rlimit_allows(max_bytes) and _set_rlimit_as(max_bytes):
             return True
-        except (ImportError, ValueError, OSError):
-            return False
+        print(no_cap_warning(max_gb).replace("run_capped", "cap_self").replace("the command runs", "this process runs"),
+              file=sys.stderr, flush=True)
+        return False
     job = _new_job(max_bytes, kill_on_close=False)
     _check(_k32.AssignProcessToJobObject(job, _k32.GetCurrentProcess()), "AssignProcessToJobObject(self)")
     _SELF_JOB = job  # keep the handle for the life of the process
