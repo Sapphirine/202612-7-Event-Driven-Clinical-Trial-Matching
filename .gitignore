@@ -10,6 +10,7 @@ derby.log
 *.jsonl.gz
 *.zip
 *.jar
+docs/figures/*.svg
 
 # Old brainstorming notes and drafts, kept locally only
 _archive/
