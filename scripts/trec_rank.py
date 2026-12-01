@@ -4,6 +4,8 @@
     python scripts/trec_rank.py dry-run [--option all|topics:15:6893|strat:10:6893]   # counts + cost, no API
     python scripts/trec_rank.py run --option topics:15:6893 --max-usd <ledger cap> --i-accept-spend   # PAID
     python scripts/trec_rank.py score --option topics:15:6893         # metrics from the stored answers
+    python scripts/trec_rank.py score --option topics:20:6893 --scorings ours,ours_then_linear   # other scorings,
+                                                                      # written to their own score file
 
 Data (TrialGPT's prepared TREC 2021 files, see docs/setup/01_data.md):
   data/raw/eval/trialgpt_github/dataset/trec_2021/retrieved_trials.json  - per topic: the note and the trials
@@ -43,6 +45,7 @@ HAIKU = "claude-haiku-5-5"
 PRICE = {"in": 0.10, "out": 0.50, "cr": 0.01, "cw5m": 0.125}
 BATCH = 0.5
 PREFIX_TOKENS = 766   # cached system prompt (measured: cache_read_input_tokens per call)
+DEFAULT_SCORINGS = "trialgpt_linear,ours"   # what ``score`` has always reported
 
 
 def split_criteria(text: str, kind: str) -> list[str]:
@@ -230,8 +233,12 @@ def cmd_run(args) -> None:
 
 
 def cmd_score(args) -> None:
-    from ctm.judge.ranking import bootstrap_ci, evaluate, ours_score, per_topic, trialgpt_linear_score
+    from ctm.judge.ranking import SCORINGS, bootstrap_ci, evaluate, per_topic
 
+    names = [s.strip() for s in args.scorings.split(",") if s.strip()]
+    unknown = [n for n in names if n not in SCORINGS]
+    if unknown:
+        raise SystemExit(f"unknown scoring(s) {unknown}; choose from {sorted(SCORINGS)}")
     topics = load_topics()
     pairs = pairs_for(args.option, topics)
     reqs, _ = requests_for(pairs)
@@ -250,7 +257,8 @@ def cmd_score(args) -> None:
         qrels[t["patient_id"]][tr["NCTID"]] = lab
     rep = {"option": args.option, "pairs": len(pairs), "pairs_with_missing_answers": len(missing),
            "requests_missing": sum(missing.values())}
-    for name, fn in (("trialgpt_linear", trialgpt_linear_score), ("ours", ours_score)):
+    for name in names:
+        fn = SCORINGS[name]
         sc = defaultdict(dict)
         for t, tr, _ in pairs:
             k = (t["patient_id"], tr["NCTID"])
@@ -261,7 +269,10 @@ def cmd_score(args) -> None:
         rep[name]["ci95_bootstrap_topics"] = bootstrap_ci(per_topic(sc, qrels), n_boot=args.n_boot, seed=args.seed)
     # reference at no cost: random order (every trial tied -> the tie-aware expected value of a random ranking)
     rep["random_order"] = evaluate({t: {x: 0.0 for x in q} for t, q in qrels.items()}, qrels)
-    (OUT / f"score_{args.option.replace(':', '_')}.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
+    # the default scorings write score_<option>.json; any other selection writes its own file next to it
+    tag = "" if names == DEFAULT_SCORINGS.split(",") and not args.allow_partial else \
+        "__" + "+".join(names) + ("__partial" if args.allow_partial else "")
+    (OUT / f"score_{args.option.replace(':', '_')}{tag}.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
     print(json.dumps(rep, indent=1))
 
 
@@ -280,6 +291,9 @@ def main() -> None:
     p = sub.add_parser("score")
     p.add_argument("--option", required=True)
     p.add_argument("--allow-partial", action="store_true")
+    p.add_argument("--scorings", default=DEFAULT_SCORINGS,
+                   help="comma-separated names from ctm.judge.ranking.SCORINGS; a non-default list (or "
+                        "--allow-partial) writes score_<option>__<names>.json instead of the default file")
     p.add_argument("--n-boot", type=int, default=2000)
     p.add_argument("--seed", type=int, default=6893)
     a = ap.parse_args()

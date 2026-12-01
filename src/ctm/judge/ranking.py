@@ -19,6 +19,8 @@ Aggregations (criterion verdicts are ours: met / not_met / unknown, on the crite
   so this is TrialGPT's linear part only, not its full ranking.
 * :func:`ours_score` - ours: a trial that any answer rules out (inclusion not_met or exclusion met) gets -1;
   otherwise the share of inclusion criteria answered met (unknown counts as not met).
+* :func:`ours_then_linear_score` - ours as the primary key, ties broken by the linear score (selectable by name
+  in ``SCORINGS``; see docs/results/15_trec2021_ranking.md section 7 for why).
 
 Metrics, per topic, then averaged over topics:
 
@@ -64,6 +66,23 @@ def ours_score(verdicts: Iterable[tuple[str, str]]) -> float:
         return -1.0
     inc = [v for k, v in vs if k == "inclusion"]
     return sum(v == "met" for v in inc) / len(inc) if inc else 0.0
+
+
+def ours_then_linear_score(verdicts: Iterable[tuple[str, str]]) -> float:
+    """Ours as the primary key, ties broken by the TrialGPT linear score (lexicographic, as one float).
+
+    Every pair our score rules out stays below every pair it does not. The linear score alone gives the same
+    order, but only by a margin of about 1e-9 in one case: a pair ruled out only by an exclusion, with all
+    inclusions met, scores 1 / (1 + 1e-9) - 1 there, just below a candidate with no inclusion met (0). Within
+    the ruled-out block and within equal fractions the linear score decides. A not-ruled-out pair's linear
+    score is its inclusion fraction (>= 0); a ruled-out pair's linear score is < 0, so shifting it down by 1
+    keeps the blocks apart by a full unit without any scaling."""
+    vs = list(verdicts)
+    lin = trialgpt_linear_score(vs)
+    return lin - 1.0 if ours_score(vs) == -1.0 else lin
+
+
+SCORINGS = {"ours": ours_score, "trialgpt_linear": trialgpt_linear_score, "ours_then_linear": ours_then_linear_score}
 
 
 def _tied_blocks(scored: Sequence[tuple[float, float]]) -> list[list[float]]:
@@ -190,5 +209,5 @@ def bootstrap_ci(per: dict[str, dict], k: int = 10, n_boot: int = 2000, seed: in
     return out
 
 
-__all__ = ["METRICS", "auroc", "bootstrap_ci", "evaluate", "ndcg_at_k", "ours_score", "per_topic",
-           "precision_at_k", "trialgpt_linear_score"]
+__all__ = ["METRICS", "SCORINGS", "auroc", "bootstrap_ci", "evaluate", "ndcg_at_k", "ours_score",
+           "ours_then_linear_score", "per_topic", "precision_at_k", "trialgpt_linear_score"]
