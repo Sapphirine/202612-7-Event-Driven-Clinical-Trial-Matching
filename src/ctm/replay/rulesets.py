@@ -141,6 +141,22 @@ def _sex(v) -> str:
     return {"F": "FEMALE", "FEMALE": "FEMALE", "M": "MALE", "MALE": "MALE"}.get(s, "ALL")
 
 
+def trial_meta(rec: dict, code_sets: dict[str, frozenset[str]]) -> TrialMeta:
+    """One trial record (the fields listed in the module docstring) -> :class:`TrialMeta`."""
+    dis = tuple(d for d in _focus_of(rec) if d in code_sets)
+    keys = frozenset().union(*(code_sets[d] for d in dis)) if dis else frozenset()
+    return TrialMeta(
+        nct_id=rec["nct_id"],
+        min_age=_age(_first(rec, "min_age_years", "min_age", "minimum_age")),
+        max_age=_age(_first(rec, "max_age_years", "max_age", "maximum_age")),
+        sex=_sex(_first(rec, "sex", "gender")),
+        diseases=dis,
+        primary=(FOCUS_ALIASES.get(str(rec.get("disease") or "").strip().lower()) or (dis[0] if dis else None)),
+        disease_keys=keys,
+        title=rec.get("brief_title") or rec.get("title"),
+    )
+
+
 def load_trials(path: str | Path | None, criteria: Iterable[Criterion],
                 code_sets: dict[str, frozenset[str]]) -> tuple[dict[str, TrialMeta], dict]:
     """Trial metadata for every trial that has criteria. Missing file -> no limits, no disease."""
@@ -161,20 +177,9 @@ def load_trials(path: str | Path | None, criteria: Iterable[Criterion],
             out[nct] = TrialMeta(nct)
             no_disease.append(nct)
             continue
-        dis = tuple(d for d in _focus_of(r) if d in code_sets)
-        keys = frozenset().union(*(code_sets[d] for d in dis)) if dis else frozenset()
-        if not dis:
+        out[nct] = trial_meta(r, code_sets)
+        if not out[nct].diseases:
             no_disease.append(nct)
-        out[nct] = TrialMeta(
-            nct_id=nct,
-            min_age=_age(_first(r, "min_age_years", "min_age", "minimum_age")),
-            max_age=_age(_first(r, "max_age_years", "max_age", "maximum_age")),
-            sex=_sex(_first(r, "sex", "gender")),
-            diseases=dis,
-            primary=(FOCUS_ALIASES.get(str(r.get("disease") or "").strip().lower()) or (dis[0] if dis else None)),
-            disease_keys=keys,
-            title=r.get("brief_title") or r.get("title"),
-        )
     info = {"trials_with_criteria": len(ncts), "trials_in_file": len(recs),
             "trials_missing_from_file": missing, "trials_without_disease": no_disease,
             "trials_by_disease": _count_by_disease(out)}

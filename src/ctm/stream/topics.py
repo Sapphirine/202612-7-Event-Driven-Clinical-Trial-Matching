@@ -26,19 +26,18 @@
     per-patient order; it would need the stream to stay close to the head of
     the log (small skew) or a per-partition watermark.
 
-``trial-updates`` (4 partitions, key = nct_id) - created, not consumed yet
+``trial-updates`` (4 partitions, key = nct_id)
     One message per change of a trial, so that new or edited trials reach the
-    matcher the same way patient events do::
+    matcher the same way patient events do (format in ``ctm.trialupd.study``)::
 
         {"nct_id": "NCT01234567", "op": "upsert" | "withdraw", "ts": "2026-11-25T00:00:00Z",
-         "trial": {"min_age_years": 18, "max_age_years": 75, "sex": "ALL", "focus": ["type2_diabetes"],
-                   "title": "..."},
-         "criteria": [ {rule-format-v1 criterion}, ... ]}
+         "source": "ctgov:2026-11-25", "study": {<the study's registry fields and eligibility text>}}
 
+    (or, instead of ``study``, ``trial`` metadata plus already converted ``criteria``).
     ``upsert`` replaces the trial and all its criteria; ``withdraw`` stops
-    tracking it. The consumer (next stage) would apply it to every patient
-    (``IncrementalEngine.add_trial`` / ``remove_trial``), which in a keyed
-    stream means broadcasting the update to all patient keys.
+    tracking it. Consumed by jobs/13 (``ctm.trialupd``): each new trial version is
+    evaluated against every patient's state at one simulated time, outside the
+    per-patient stateful operator of the patient stream.
 """
 
 from __future__ import annotations
