@@ -23,6 +23,7 @@ from ctm.state import to_epoch
 
 from .partition import (
     B_STRATS,
+    CAUSE_COUNTERS,
     DELAY_LABELS,
     EVAL_STATUSES,
     ITEM_KINDS,
@@ -209,7 +210,8 @@ def merge_into(m: dict, r: dict) -> None:
         if i == len(m["consistency"]):
             m["consistency"].append({"t": c["t"], "patients": 0, "compared": Counter(), "mismatches": Counter(),
                                      "trials_compared": 0, "trial_mismatches": 0, "stale_skipped": 0,
-                                     "event_vs_burst_mismatches": 0})
+                                     "event_vs_burst_mismatches": 0,
+                                     **{k: Counter() for k in CAUSE_COUNTERS}})
         mc = m["consistency"][i]
         assert mc["t"] == c["t"]
         for k in ("patients", "trials_compared", "trial_mismatches", "stale_skipped",
@@ -217,6 +219,8 @@ def merge_into(m: dict, r: dict) -> None:
             mc[k] += c[k]
         mc["compared"].update(c["compared"])
         mc["mismatches"].update(c["mismatches"])
+        for k in CAUSE_COUNTERS:
+            mc[k].update(c.get(k, {}))
     m["engine_e"] = _sum_nested(m["engine_e"], r["engine_e"])
     m["engine_b"] = _sum_nested(m["engine_b"], r["engine_b"])
     for k in ("history_events", "history_after_death", "pending_timers", "status_changes_rows"):
@@ -623,10 +627,13 @@ def trigger_summary(m: dict) -> dict:
 
 def consistency_summary(m: dict) -> dict:
     comp, mis = Counter(), Counter()
+    causes = {k: Counter() for k in CAUSE_COUNTERS}
     trials_c = trials_m = evb = stale = 0
     for c in m["consistency"]:
         comp.update(c["compared"])
         mis.update(c["mismatches"])
+        for k in CAUSE_COUNTERS:
+            causes[k].update(c.get(k, {}))
         trials_c += c["trials_compared"]
         trials_m += c["trial_mismatches"]
         evb += c["event_vs_burst_mismatches"]
@@ -638,10 +645,15 @@ def consistency_summary(m: dict) -> dict:
         "stale_text_results_not_compared": stale,
         "trial_statuses_compared": trials_c, "trial_mismatches": trials_m,
         "ours_event_vs_ours_burst_trial_mismatches": evb,
+        # experiment 2: by kind of time dependence (ctm.replay.partition.time_cause) and by kind of pair error
+        **{k: dict(v) for k, v in causes.items()},
         "per_checkpoint": [{"t": month_label(c["t"]) if c["t"] % 86400 == 0 else c["t"],
+                            "patients": c["patients"],
                             "compared": sum(c["compared"].values()),
+                            "trials_compared": c["trials_compared"],
                             "criterion_mismatches": dict(c["mismatches"]),
-                            "trial_mismatches": c["trial_mismatches"]} for c in m["consistency"]],
+                            "trial_mismatches": c["trial_mismatches"],
+                            **{k: dict(c.get(k, {})) for k in CAUSE_COUNTERS}} for c in m["consistency"]],
     }
 
 

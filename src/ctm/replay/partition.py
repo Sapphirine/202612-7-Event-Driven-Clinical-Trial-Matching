@@ -63,7 +63,7 @@ from ctm.match import DependencyIndex, IncrementalEngine
 from ctm.match.judging import request_id, stub_answer
 from ctm.match.trial import FAIL, PENDING, criterion_outcome
 from ctm.rules.keys import event_key
-from ctm.rules.model import has_opaque
+from ctm.rules.model import Age, has_opaque, iter_atoms
 from ctm.state import PatientState, to_epoch
 from ctm.state.timeutil import DAY
 
@@ -153,6 +153,46 @@ def crit_category(crit) -> str:
     return crit.status
 
 
+TIME_CAUSES = ("age", "window", "min_days", "mixed", "other")
+CAUSE_COUNTERS = ("compared_by_cause", "mismatches_by_cause", "trial_mismatch_kinds", "trial_mismatches_by_cause")
+
+
+def time_cause(crit) -> str:
+    """Kind of time dependence of a criterion (experiment 2 reports).
+
+    ``age`` (an age bound), ``window`` (a look-back window, ``lookback_days``),
+    ``min_days`` (``min_duration_days`` or ``first_before_days``: a minimum time
+    since onset / start / first record), ``mixed`` (more than one of these kinds in
+    the same rule) or ``other`` (not a rule, or a rule that cannot change with time
+    alone)."""
+    if crit.status != "rule" or not crit.time_sensitive or crit.expr is None:
+        return "other"
+    kinds = set()
+    for a in iter_atoms(crit.expr):
+        if isinstance(a, Age):
+            kinds.add("age")
+            continue
+        if getattr(a, "lookback_days", None) is not None:
+            kinds.add("window")
+        if (getattr(a, "min_duration_days", None) is not None
+                or getattr(a, "first_before_days", None) is not None):
+            kinds.add("min_days")
+    if not kinds:
+        return "other"
+    return kinds.pop() if len(kinds) == 1 else "mixed"
+
+
+def trial_mismatch_kind(mine, truth) -> str:
+    """How an engine's (status, blocking) of a pair differs from the recomputed one:
+    ``untracked`` (one side has no entry), ``blocking_only`` (same status, other count of
+    pending criteria) or ``<engine status>-><recomputed status>``."""
+    if mine is None or truth is None:
+        return "untracked"
+    if mine[0] == truth[0]:
+        return "blocking_only"
+    return f"{mine[0]}->{truth[0]}"
+
+
 def pattern_class(crit) -> str:
     """For text criteria: ``star`` (``*``), ``family`` (``cond:*`` ...), ``exact_over100`` (more than 100
     exact keys) or ``exact`` keys."""
@@ -188,6 +228,18 @@ def item_kind(crit) -> str:
     return "partial_rule" if has_opaque(crit) else "rule_unknown"
 
 
+def _n_facts(st, patterns: tuple[str, ...]) -> int:
+    """Number of patient facts behind a text criterion's dependency patterns."""
+    from ctm.match.facts import select_keys
+
+    n = 0
+    for k in select_keys(st, patterns):
+        fam = k.split(":", 1)[0]
+        store = st.bounds if fam in ("cond", "med") else st.obs if fam == "lab" else st.points
+        n += len(store.get(k, ()))
+    return n
+
+
 class Partition:
     """Replay of one set of patients (independent of every other patient)."""
 
@@ -201,6 +253,7 @@ class Partition:
         self.cstat = {cid: c.status for cid, c in self.crit.items()}
         self.cnct = {cid: c.nct_id for cid, c in self.crit.items()}
         self.cpat = {cid: pattern_class(c) for cid, c in self.crit.items()}
+        self.ccause = {cid: time_cause(c) for cid, c in self.crit.items()}
         self.trial_cids: dict[str, list[str]] = {}
         self.trial_n: dict[str, tuple[int, ...]] = {}
         self.trial_text: dict[str, list[str]] = {}
@@ -218,6 +271,7 @@ class Partition:
         self._nb: Counter = Counter()             # bursts started per patient (answer positions)
         self.answers_delivered = 0
         self.req_rows: list[tuple] = []
+        self.breq_rows: list[tuple] = []          # (strategy, pid, criterion, t, facts_hash, n_facts) of B1-B3
         mk = lambda view: IncrementalEngine(  # noqa: E731
             self.index, gate=_never, use_timers=cfg.use_timers, ignore_after_death=True,
             lazy_text=cfg.lazy_text, untrack_at_death=cfg.untrack_at_death, on_evaluate=self._hook(view),
@@ -499,17 +553,13 @@ class Partition:
     def _log_requests(self, reqs) -> None:
         import json as _json
 
-        from ctm.match.facts import fact_view, select_keys
+        from ctm.match.facts import fact_view
 
         views = self.cfg.request_log == "views"
         for pid, crit, t, h, trig in reqs:
             st = self.eng_b.states[pid]
             pats = tuple(crit.depends_on)
-            n = 0
-            for k in select_keys(st, pats):
-                fam = k.split(":", 1)[0]
-                store = st.bounds if fam in ("cond", "med") else st.obs if fam == "lab" else st.points
-                n += len(store.get(k, ()))
+            n = _n_facts(st, pats)
             vh = None
             if views:
                 v = fact_view(st, pats)
@@ -575,10 +625,16 @@ class Partition:
         p = self.pend[S].pop(pid, None)
         if p:
             n = 0
-            for cid in p:
+            log = self.cfg.request_log is not None
+            for cid in sorted(p) if log else p:
                 nct = self.cnct[cid]
                 if self._is_open(view, pid, nct):
                     n += 1
+                    if log:  # the baseline's request (cascade + dependency cache), with its real facts hash
+                        crit = self.crit[cid]
+                        st = eng.states[pid]
+                        self.breq_rows.append((S, pid, cid, t, eng.facts_hash(pid, crit),
+                                               _n_facts(st, tuple(crit.depends_on))))
                 elif pid not in self.dead[view] and nct in self.pairs[view][pid]:
                     self.parked[S][pid][nct].add(cid)
             if n:
@@ -887,6 +943,9 @@ class Partition:
         rec: dict[str, Any] = {"t": t, "patients": len(pids), "compared": Counter(), "mismatches": Counter(),
                                "trials_compared": 0, "trial_mismatches": 0, "stale_skipped": 0,
                                "event_vs_burst_mismatches": 0}
+        # experiment 2 breakdowns: criterion results by kind of time dependence (compared / wrong),
+        # wrong pair statuses by how they differ and by the causes of the wrong criteria inside the pair
+        by_cause = {k: Counter() for k in CAUSE_COUNTERS}
         if pids:
             full = self.eng_b.full_recompute(as_of=t, patients=pids)
             snap = self.eng_b.snapshot(pids)
@@ -896,18 +955,32 @@ class Partition:
                     rec["stale_skipped"] += 1
                 else:
                     rec["compared"][crit_category(self.crit[cid])] += 1
+                    by_cause["compared_by_cause"][self.ccause[cid]] += 1
             rec["trials_compared"] = len(full.trials)
-            for kind, key, _mine, _theirs in snap.diff(full):
+            pair_causes: dict[tuple[str, str], set[str]] = defaultdict(set)
+            wrong_pairs = []
+            for kind, key, mine, theirs in snap.diff(full):
                 if kind == "criterion":
                     if key[1] in stale.get(key[0], ()):
                         continue
                     rec["mismatches"][crit_category(self.crit[key[1]])] += 1
+                    cause = self.ccause[key[1]]
+                    by_cause["mismatches_by_cause"][cause] += 1
+                    pair_causes[(key[0], self.cnct[key[1]])].add(cause)
                 else:
                     rec["trial_mismatches"] += 1
+                    wrong_pairs.append(key)
+                    by_cause["trial_mismatch_kinds"][trial_mismatch_kind(mine, theirs)] += 1
+            for key in wrong_pairs:
+                cs = pair_causes.get(key, ())
+                by_cause["trial_mismatches_by_cause"][
+                    "no_wrong_criterion" if not cs else next(iter(cs)) if len(cs) == 1 else "several"] += 1
             se = self.eng_e.snapshot(pids)
             rec["event_vs_burst_mismatches"] = sum(1 for kind, *_ in se.diff(snap) if kind == "trial")
         rec["compared"] = dict(rec["compared"])
         rec["mismatches"] = dict(rec["mismatches"])
+        for k, v in by_cause.items():
+            rec[k] = dict(v)
         self.consistency.append(rec)
         self.timing["consistency_s"] = self.timing.get("consistency_s", 0.0) + time.perf_counter() - t0
 
@@ -987,6 +1060,13 @@ class Partition:
             names = ("patient_id", "criterion_id", "ts", "facts_hash", "trigger", "n_facts", "view_hash")
             types = (pa.string(), pa.string(), pa.int64(), pa.string(), pa.string(), pa.int32(), pa.string())
             pq.write_table(pa.table({n: pa.array(list(c), type=ty) for n, c, ty in zip(names, cols, types)}), str(rp))
+            # the counted baselines' requests (cascade + dependency cache) at their samples; their initial and
+            # admission requests are the same as ours (trigger "init" in the file above)
+            cols = list(zip(*self.breq_rows)) if self.breq_rows else [[] for _ in range(6)]
+            names = ("strategy", "patient_id", "criterion_id", "ts", "facts_hash", "n_facts")
+            types = (pa.string(), pa.string(), pa.string(), pa.int64(), pa.string(), pa.int32())
+            pq.write_table(pa.table({n: pa.array(list(c), type=ty) for n, c, ty in zip(names, cols, types)}),
+                           str(rp.with_name(f"baseline-requests-{self.part_id:04d}.parquet")))
         path = None
         if self.cfg.record_status_changes and self.cfg.out_dir:
             path = write_rows(self.rows, Path(self.cfg.out_dir) / "_parts" / f"status_changes-{self.part_id:04d}.parquet")
