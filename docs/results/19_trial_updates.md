@@ -2,8 +2,8 @@
 
 Written 2026-12-01. Rules `full_a_conv3` (1,795 trials) as the base rule set; real ClinicalTrials.gov update days 2026-11-23 to 2026-11-30.
 
-> **Status.** All results below come from running the consumer's batch logic **on the host, with an in-memory store** (`scripts/trial_updates_check.py local`; every result file says `"mode": "host, in-memory store (no Kafka, Spark or PostgreSQL)"`).
-> The streaming path, Kafka `trial-updates` → Spark Structured Streaming (`foreachBatch`) → PostgreSQL, is written (`jobs/13_trial_updates.py produce / snapshot / run`, `src/ctm/trialupd/spark.py`, the SQL of `PgStore` in `src/ctm/trialupd/store.py`) but **has not been run yet**. Throughput and update-to-result latency of the streaming path are therefore **not measured**, and the PostgreSQL store has not been exercised against a database (its test is skipped without one).
+> **Status.** Sections 2 to 7 come from running the consumer's batch logic **on the host, with an in-memory store** (`scripts/trial_updates_check.py local`). Section 6b comes from the **streaming path**, Kafka → Spark Structured Streaming (`foreachBatch`) → PostgreSQL, run on 2026-12-01 on the real update days 2026-11-23 to 11-30 (plus the constructed edits) at 1,000 and at 22,901 patients: results equal the from-scratch reference (0 differences), a hard kill before and after the database commit leaves the same tables as an uninterrupted run, and a replayed day changes nothing.
+> Not run: the conversion of the 104 outstanding criteria texts (section 7), so the "after conversion" figures do not exist yet.
 
 ## Conclusions
 
@@ -13,7 +13,8 @@ Written 2026-12-01. Rules `full_a_conv3` (1,795 trials) as the base rule set; re
 4. **Most criteria of the updates need no new conversion, but every new or changed trial had at least one that does.** Of 552 criteria of the in-scope versions, 424 are reused from the base rule set and 24 are assembled from the conversion cache; 104 (18.8%) are "not yet converted". 26 of the 35 in-scope versions can be matched completely without a new conversion; those 26 are exactly the versions equal to the base rule set, so none of the 9 new or changed trials could (section 3).
 5. **Converting the outstanding criteria would cost about US$0.09** (104 distinct texts; pessimistic US$0.11), counted from the measured cost of the full conversion; **not run** (section 7).
 6. **Cost of one update on the host**: evaluating a batch of 3 to 25 trial versions against 22,901 patients took 6.6 to 19.1 seconds; a day whose in-scope trials are all unchanged costs about 50 to 60 ms. The patient snapshot took about 4 minutes; peak memory of the all-patient runs 4.11 and 4.14 GB (section 6, measured on the host, not in Spark).
-7. **Limits** (section 8): updated trials are evaluated at one fixed simulated time, 2026-11-01T00:00:00Z (the end of the replay window); they are not part of the per-patient stateful operator, so later events and time-driven changes (age, look-back windows) are not followed for them; criteria without a conversion stay "not yet converted" (always pending) until the converter is run.
+7. **The streaming path gives the same pairs** (section 6b, measured): 5,075 pairs at 1,000 patients and 112,049 at 22,901 patients over 2026-11-23 to 11-30 plus the edits, 0 differences against the reference, no bug found on the path. A micro-batch of one day's updates (998 messages, 14 trial versions) went from message to committed rows in 8.2 s at 22,901 patients, of which 6.1 s is the evaluation on 8 cores; the Spark snapshot of all patients takes 86 s.
+8. **Limits** (section 8): updated trials are evaluated at one fixed simulated time, 2026-11-01T00:00:00Z (the end of the replay window); they are not part of the per-patient stateful operator, so later events and time-driven changes (age, look-back windows) are not followed for them; criteria without a conversion stay "not yet converted" (always pending) until the converter is run.
 
 ## 1. Design
 
@@ -23,14 +24,14 @@ Written 2026-12-01. Rules `full_a_conv3` (1,795 trials) as the base rule set; re
 data/raw/ctgov_updates/<day>.jsonl          (scripts/fetch_trial_updates.py, one study JSON per line)
    │  ctm.trialupd.study: study JSON -> flat record -> message {nct_id, op, ts, source, study}
    ▼
-Kafka trial-updates (4 partitions, key = nct_id)        <- jobs/13 produce        [not yet run]
+Kafka trial-updates (4 partitions, key = nct_id)        <- jobs/13 produce
    ▼
-Spark Structured Streaming, foreachBatch                <- jobs/13 run            [not yet run]
+Spark Structured Streaming, foreachBatch                <- jobs/13 run
    │  driver:    ctm.trialupd.consumer.Consumer.process(batch_id, rows)
    │              -> resolve each trial's last message into a version (ctm.trialupd.resolve)
    │  executors: evaluate the versions against the patient snapshot (ctm.trialupd.match, mapInArrow)
    ▼
-PostgreSQL, schema stream_trialupd (one transaction per micro-batch)   [not yet run]
+PostgreSQL, schema stream_trialupd (one transaction per micro-batch)
 ```
 
 On the host, `scripts/trial_updates_check.py local` drives the same `Consumer` with the same resolver and evaluator; only the message source (the day files read directly, with synthetic partitions and offsets), the evaluation loop (a plain loop instead of Spark executors) and the store (`MemoryStore`, the same tables as dictionaries) differ.
@@ -148,7 +149,7 @@ The reference (`ctm.trialupd.reference`) does not share the consumer's path: pat
 | B, 1,000 | at the end | 35 | yes | 2,373 | 2,373 | 0 | 0 / 1,456 / 917 |
 | B, all | at the end | 35 | yes | 53,341 | 53,341 | 0 | 0 / 33,257 / 20,084 |
 
-All four runs end with `"equal": true`. The unit tests (`tests/trialupd/`, 27 passed, 1 skipped: the PostgreSQL store test, which needs a running database) also cover: the evaluator against the from-scratch evaluation, snapshot rows against full states, two versions of one trial evaluated together, the last message of a batch winning, withdraw and leaving scope removing pairs, and bad or out-of-scope messages being logged only.
+All four runs end with `"equal": true`. The unit tests (`tests/trialupd/`, 29 passed, including the PostgreSQL store test against the database and a crash before the commit) also cover: the evaluator against the from-scratch evaluation, snapshot rows against full states, two versions of one trial evaluated together, the last message of a batch winning, withdraw and leaving scope removing pairs, and bad or out-of-scope messages being logged only.
 
 ## 5. Idempotence
 
@@ -157,7 +158,7 @@ All four runs end with `"equal": true`. The unit tests (`tests/trialupd/`, 27 pa
 | Last day replayed a second time: all in-scope trials `unchanged`, tables unchanged | yes (25 unchanged) | yes (25) | yes (12) | yes (12) |
 | Last batch id run again: skipped as "committed before", tables unchanged | yes | yes | yes | yes |
 
-"Tables unchanged" compares all pairs, all versions and the number of pair-change rows before and after (`replay_of_same_messages_changed_nothing`, `rerun_of_committed_batch_changed_nothing`). In run A the first replay of 11-24 after the edits is not a no-op: it restores the three edited trials (`changed` 3, `unchanged` 22), as it should. In PostgreSQL the second protection is the `tu_batches` row written in the same transaction; this path has not been run.
+"Tables unchanged" compares all pairs, all versions and the number of pair-change rows before and after (`replay_of_same_messages_changed_nothing`, `rerun_of_committed_batch_changed_nothing`). In run A the first replay of 11-24 after the edits is not a no-op: it restores the three edited trials (`changed` 3, `unchanged` 22), as it should. In PostgreSQL the second protection is the `tu_batches` row written in the same transaction; section 6b shows it on the streaming path.
 
 ## 6. Timings and memory (host, in-memory store)
 
@@ -173,6 +174,36 @@ All four runs end with `"equal": true`. The unit tests (`tests/trialupd/`, 27 pa
 - Batches whose in-scope trials were all unchanged (1,306 or 1,625 messages, nothing evaluated) took 47 to 64 ms from building the batch to its commit in the in-memory store (logs). For the evaluated batches the same figure is 6.7 to 19.2 s, essentially the evaluation time. These are host figures; they are **not** the update-to-result latency of the streaming path.
 - Total wall includes the snapshot and the reference evaluations. Peak memory is the whole process tree's committed memory under `scripts/run_capped.py` (log lines in the two `.log` files); the 1,000-patient runs did not record it.
 
+## 6b. The streaming path: Kafka → Spark → PostgreSQL
+
+Run on 2026-12-01 in the `spark` container (PySpark 4.2.1, `local[8]`, driver heap 4 GB, 16 shuffle partitions), one Spark job at a time. Summary in `data/processed/stream/trial_updates/stream_path_summary.json`; per-batch rows in `<run>_batches.jsonl`; comparisons in `stream_trialupd_compare_run1.json`, `stream_trialupd_compare_edits.json`, `stream_trialupd_all_compare.json`; table digests in `digest_tu1000*.json`.
+
+Topics (new, the existing `trial-updates` was left empty): `trial-updates-run1` received 2026-11-23 to 11-30 (6,352 messages), then 2026-11-27 again (1,120), then the three constructed edits; `trial-updates-run2` received 2026-11-27 while a consumer was already running (latency run). Checkpoints under `/scratch/ctm_stream/trialupd/<run>/`.
+
+| Run | Schema | Patients | What | Result |
+|---|---|---|---|---|
+| tu1000 | `stream_trialupd` | 1,000 | days 11-23 to 11-30 (7 batches of at most 1,000 messages) | 5,075 pairs = reference, 0 differences, 0 versions differing |
+| tu1000, continued | same | 1,000 | 11-27 replayed (2 batches), then the edits (1 batch), trigger 1 s | replay: 15 trials `unchanged`, digests of `trial_versions`, `trial_criteria`, `pair_status`, `pair_changes` equal before and after; after the edits 5,000 pairs = reference, 0 differences |
+| tu1000c | `stream_trialupd_crash` | 1,000 | days 11-23 to 11-30 with two hard kills (below) | digests equal to tu1000 before the replay |
+| tuall | `stream_trialupd_all` | 22,901 | everything on `trial-updates-run1` (8 batches) | 112,049 pairs = reference, 0 differences, 0 versions differing |
+| tulive | `stream_trialupd_live` | 22,901 | 11-27 produced into a running consumer (trigger 1 s) | latency below |
+
+**Crash and restart.** Two test hooks end the driver process with exit code 137: `CTM_CRASH_BEFORE_COMMIT=3` (batch 3 evaluated, nothing committed) and `CTM_CRASH_AFTER_COMMIT=4` (batch 4 committed, Spark's checkpoint not yet). After the first restart batch 3 was evaluated again and committed; after the second, batch 4 was found in `tu_batches` and not written again ("committed before"), and the run finished. The four table digests and the `update_log` outcome counts equal those of the uninterrupted run.
+
+**Latency and where the time goes** (22,901 patients, measured; latency = Kafka message timestamp to the `clock_timestamp()` just before the batch's commit, from `update_log`):
+
+| Batch | Messages | Versions evaluated | Resolve | Evaluate (Spark) | Database | Batch total | Latency p50 (min to max) |
+|---|---|---|---|---|---|---|---|
+| live 1 | 998 | 14 | 0.21 s | 6.11 s | 0.09 s | 6.47 s | 8.22 s (8.16 to 8.29) |
+| live 2 | 122 | 3 | 0.01 s | 2.84 s | 0.03 s | 2.89 s | 11.18 s (waited for batch 1) |
+
+- The 1.7 s between the message and the start of batch 1 is the producer, the 1-second trigger and the Kafka read. The evaluation dominates; at 1,000 patients it is 0.3 to 0.6 s per batch after the first (the first batch of a run pays about 2.5 s for the Python workers).
+- Batch runs over the whole topic: 1,000 patients 9.3 s for 6,352 messages and 76 evaluations; 22,901 patients 39.0 s for 7,475 messages, 3.4 to 6.6 s per batch with 3 to 14 versions. A batch with no in-scope change takes 15 to 270 ms.
+- The latencies logged in the batch runs (86 s at 1,000 patients, up to 596 s at 22,901) are only the time the messages waited in the topic before the run started.
+- Spark snapshot: 39.8 s for 1,000 patients, 86.4 s for 22,901 (10,467 of them have a focus-disease condition).
+- Memory, sampled every 5 to 10 s with `docker stats` and `free` in the VM: Spark container at most 941 MiB (1,000 patients) and 824 MiB (22,901), VM used at most 8.3 GiB with at least 7.0 GiB available; host comparisons at most 2.24 GB. Short peaks between samples can be missed.
+- No bug was found on the path; two test hooks (`CTM_CRASH_BEFORE_COMMIT`, `CTM_CRASH_AFTER_COMMIT`) and the `--snapshot` option of `run` (share one snapshot between runs) were added. The PostgreSQL store test (`tests/trialupd/test_store_db.py`) now runs against the database and passes.
+
 ## 7. Counted cost of converting the outstanding criteria (not run)
 
 `jobs/13_trial_updates.py estimate` resolves the day files exactly as the consumer does (last message per trial), counts the distinct texts without a conversion, and prices them from what the full conversion actually cost: the translation ledger rows with purpose `convert3:pilot` (3,134 requests, US$18.1077; these are the five-disease batch and its repairs in the cost table of `09_full_conversion.md`), divided by the 24,133 distinct texts of that run (2,703,646 characters).
@@ -185,7 +216,7 @@ All four runs end with `"equal": true`. The unit tests (`tests/trialupd/`, 27 pa
 - Pessimistic uses the 95th percentile of the per-text share recorded with each conversion (US$0.0010442).
 - Token counts at the measured per-text averages: 7,987 input, 295,682 cache-read, 10,410 output.
 - The six not yet converted criteria of the constructed edits were not priced (the estimate was run on the update days only).
-- No conversion was run and no API was called. Running it would need the converter to be pointed at these texts and the trials to be re-sent; nothing does this automatically yet.
+- No conversion was run and no API was called. `scripts/convert_trial_updates.py` prepares it with the settings of the full conversion (prompt `conv3-v1`, catalogue `cat-v3`, 10 texts per request, `max_tokens` 3000, 1-hour cache, Batch API, ledger purpose `convert3:trial-updates`, output to the overlay `data/processed/rules/trial_updates/converted.jsonl`, which jobs/13 reads after the base conversions). Its dry run gives 13 requests and a worst case of US$0.771 for the batch; at this size the shared prompt costs a cache write that the per-text average above does not contain, so the realistic range is about US$0.10 (every request reads the cache) to US$0.42 (none does). The converted trials take effect when their updates are sent again.
 
 ## 8. Limitations
 
@@ -198,10 +229,8 @@ All four runs end with `"equal": true`. The unit tests (`tests/trialupd/`, 27 pa
 
 ## 9. What was not measured or not verified
 
-- The Kafka → Spark Structured Streaming → PostgreSQL path: not yet run. No throughput, no update-to-result latency, no Spark snapshot time, no `update_log` latency, no restart from a Spark checkpoint.
-- The PostgreSQL store (`PgStore`, the DDL and the per-batch transaction): not exercised against a database; its test was skipped.
-- The Kafka producer (`jobs/13 produce`): not run.
-- Peak memory of the 1,000-patient runs: not recorded.
+- The streaming path ran on the real days at both scales (section 6b); not measured there: a long-running consumer over many days, Spark executor-level memory (only container and VM samples), and the effect of the other jobs on latency (it ran alone).
+- Peak memory of the host 1,000-patient `local` runs: not recorded.
 - Correctness of the converted rules themselves and of eligibility for real patients: not in scope here (synthetic patients, no ground truth).
 - The conversion of the 104 outstanding texts: counted, not run.
 
@@ -227,12 +256,17 @@ All four runs end with `"equal": true`. The unit tests (`tests/trialupd/`, 27 pa
 # tests
 .venv\Scripts\python.exe -m pytest -q tests\trialupd
 
-# streaming path: NOT YET RUN
-.venv\Scripts\python.exe jobs\13_trial_updates.py produce --days 2026-11-25 2026-11-30 --topic trial-updates
+# streaming path (section 6b)
+.venv\Scripts\python.exe jobs\13_trial_updates.py produce --days 2026-11-23 2026-11-30 --topic trial-updates-run1
 docker compose run --rm -e SPARK_DRIVER_MEMORY=4g spark python3 jobs/13_trial_updates.py snapshot --name tu1000 --sample 1000
-docker compose run --rm -e SPARK_DRIVER_MEMORY=4g spark python3 jobs/13_trial_updates.py run --name tu1000 --schema stream_trialupd --topic trial-updates
-.venv\Scripts\python.exe scripts\run_capped.py --max-gb 6 -- .venv\Scripts\python.exe scripts\trial_updates_check.py compare --schema stream_trialupd --days 2026-11-25 2026-11-30 --sample 1000
+docker compose run --rm -e SPARK_DRIVER_MEMORY=4g spark python3 jobs/13_trial_updates.py run --name tu1000 --schema stream_trialupd --topic trial-updates-run1
+.venv\Scripts\python.exe scripts\run_capped.py --max-gb 5 -- .venv\Scripts\python.exe scripts\trial_updates_check.py compare --schema stream_trialupd --days 2026-11-23 2026-11-30 --sample 1000
 .venv\Scripts\python.exe scripts\trial_updates_check.py digest --schema stream_trialupd
+# crash and restart: add -e CTM_CRASH_BEFORE_COMMIT=3 (or CTM_CRASH_AFTER_COMMIT=4) to a run with its own --name and --schema
+#   and --snapshot tu1000, run it again without the variable, then compare the digests
+# all patients: snapshot --name tuall --sample 0 --partitions 32; run --name tuall --schema stream_trialupd_all; compare --sample 0
+# conversion of the outstanding texts (paid; dry run first)
+.venv\Scripts\python.exe scripts\convert_trial_updates.py --days 2026-11-25 2026-11-30 --max-usd-delta 0.90 --expect-ledger 24.27829 --expect-items 104 --dry-run
 ```
 
-Code: `src/ctm/trialupd/` (`study`, `resolve`, `match`, `consumer`, `store`, `spark`, `reference`, `estimate`), `jobs/13_trial_updates.py`, `scripts/trial_updates_check.py`, `scripts/fetch_trial_updates.py`, `tests/trialupd/`. Small changes elsewhere: `ctm.replay.rulesets.trial_meta` (one trial record to its gate metadata, now shared by the replay and the consumer) and the description of the `trial-updates` topic in `ctm.stream.topics`.
+Code: `src/ctm/trialupd/` (`study`, `resolve`, `match`, `consumer`, `store`, `spark`, `reference`, `estimate`), `jobs/13_trial_updates.py`, `scripts/trial_updates_check.py`, `scripts/convert_trial_updates.py`, `scripts/fetch_trial_updates.py`, `tests/trialupd/`. Small changes elsewhere: `ctm.replay.rulesets.trial_meta` (one trial record to its gate metadata, now shared by the replay and the consumer) and the description of the `trial-updates` topic in `ctm.stream.topics`.

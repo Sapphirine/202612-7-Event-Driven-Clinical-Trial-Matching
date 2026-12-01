@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -129,11 +130,22 @@ def start_consumer(spark, consumer, *, topic: str, checkpoint: str, max_offsets:
     raw = src.load().select(F.col("value").cast("string").alias("value"), "partition", "offset",
                             F.unix_millis("timestamp").alias("kafka_ts"))
 
+    def crash_hook(var: str, b: int) -> None:
+        # test hook: die hard at a given point of a given batch (once per checkpoint)
+        mark = Path(checkpoint, f"_crashed_{var}")
+        if os.getenv(var) == str(b) and not mark.exists():
+            mark.write_text(str(b))
+            log(f"[trialupd] {var}: hard exit in batch {b}")
+            os._exit(137)
+
     def write(df, batch_id):
         rows = [r.asDict() for r in df.collect()]
         if not rows:
             return
-        m = consumer.process(int(batch_id), rows)
+        b = int(batch_id)
+        consumer.before_commit = lambda: crash_hook("CTM_CRASH_BEFORE_COMMIT", b)
+        m = consumer.process(b, rows)
+        crash_hook("CTM_CRASH_AFTER_COMMIT", b)
         if metrics_file and not m.get("skipped"):
             Path(metrics_file).parent.mkdir(parents=True, exist_ok=True)
             with open(metrics_file, "a", encoding="utf-8") as fh:

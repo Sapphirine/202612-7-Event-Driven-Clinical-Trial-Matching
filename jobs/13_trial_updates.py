@@ -37,7 +37,8 @@ from ctm.stream.config import (EVENTS_DIR, MANIFEST, PATIENTS_DIR, SCRATCH, WIND
 
 RULES = "data/processed/rules/full_a/criteria_rules.jsonl"
 TRIALS = "data/processed/rules/full_a/trials.json"
-CONVERSIONS = ["data/processed/rules/full_a/converted.jsonl"]
+# base conversions first, then the overlay of criteria converted later for trial updates (last one wins)
+CONVERSIONS = ["data/processed/rules/full_a/converted.jsonl", "data/processed/rules/trial_updates/converted.jsonl"]
 UPDATES = "data/raw/ctgov_updates"
 OUT = "data/processed/stream/trial_updates"
 
@@ -120,8 +121,10 @@ def cmd_run(a) -> int:
     from ctm.trialupd.spark import spark_evaluator, start_consumer
 
     d = run_dir(a.name)
-    snap = d / "snapshot"
-    info = json.loads((d / "snapshot.json").read_text()) if (d / "snapshot.json").exists() else None
+    d.mkdir(parents=True, exist_ok=True)
+    sd = run_dir(a.snapshot or a.name)   # a snapshot may be shared by runs (same patients, same as_of)
+    snap = sd / "snapshot"
+    info = json.loads((sd / "snapshot.json").read_text()) if (sd / "snapshot.json").exists() else None
     if info is None:
         print(f"[run] no snapshot at {snap}; run 'snapshot' first", file=sys.stderr)
         return 2
@@ -194,6 +197,7 @@ def main(argv=None) -> int:
             p.add_argument("--partitions", type=int, default=16, help="files of the snapshot")
         else:
             p.add_argument("--schema", default="stream_trialupd")
+            p.add_argument("--snapshot", default=None, help="use the snapshot of this run name (default: --name)")
             p.add_argument("--topic", default="trial-updates")
             p.add_argument("--checkpoint", default=None)
             p.add_argument("--max-offsets", type=int, default=1000, help="max messages per micro-batch (0 = all)")

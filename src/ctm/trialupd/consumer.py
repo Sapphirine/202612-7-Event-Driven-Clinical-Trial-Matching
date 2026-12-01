@@ -87,6 +87,7 @@ class Consumer:
         self.db = db
         self.as_of = as_of
         self.log = log
+        self.before_commit = None   # test hook: called after the evaluation, before the database commit
 
     def process(self, batch_id: int, rows: Iterable[Mapping[str, Any]]) -> dict:
         t_start = time.time()
@@ -183,6 +184,8 @@ class Consumer:
                             "criteria": {s: sum(p["version"].counts[s] for p in plan.values()
                                                 if p["outcome"] not in ("unchanged", "out_of_scope"))
                                          for s in ("criteria", "base", "cache", "unconverted")}}}
+        if self.before_commit is not None:
+            self.before_commit()
         res = self.db.commit_batch(batch_id, versions=versions, criteria=crit_rows, pairs=pairs,
                                  replaced=replaced, changes=changes, log=log_rows, metrics=metrics)
         out = {**metrics, **res, "trials_applied": len(versions), "pairs_written": len(pairs),

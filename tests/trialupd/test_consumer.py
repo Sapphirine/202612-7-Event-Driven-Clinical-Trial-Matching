@@ -154,3 +154,19 @@ def test_decode_items_orders_by_offset():
             {"value": json.dumps({"nct_id": "B"}), "partition": 0, "offset": 9, "kafka_ts": 1},
             {"value": json.dumps({"nct_id": "A"}), "partition": 1, "offset": 2, "kafka_ts": 1}]
     assert [(x["partition"], x["offset"]) for x in decode_items(rows)] == [(0, 9), (1, 2), (1, 5)]
+
+
+def test_crash_before_commit_writes_nothing_and_rerun_completes(setup):
+    c, db, t = setup
+    rows = t.rows(message(study(max_age="50 Years")))
+
+    def crash():
+        raise SystemExit("killed")
+
+    c.before_commit = crash
+    with pytest.raises(SystemExit):
+        c.process(0, rows)
+    assert not db.pairs and not db.batches and not db.log
+    c.before_commit = None
+    m = c.process(0, rows)                     # the same batch again, as after a restart
+    assert m["info"]["outcomes"] == {"changed": 1} and set(_pairs(db, "NCT00000001")) == {"p6"}
