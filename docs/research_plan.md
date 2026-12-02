@@ -91,7 +91,7 @@ Generated with Synthea 4.0.0 (details in [setup/03_synthea.md](setup/03_synthea.
 | Population | How generated | Patients (including deceased) | CSV | Events | Used for |
 |---|---|---|---|---|---|
 | Main population (generated) | base: 16,000 regular, seed 6893; enriched: 3,000 extra, keeping only people with asthma, COPD or one of the three cancers, seed 7000 | **22,901** (base 18,268 + enriched 4,633; of these, 3,988 died before 2026-11-01) | 4.90 GB | **26,586,625**; events Parquet 1.42 GB | Experiments 1, 2, web demo |
-| Throughput test population (not generated yet) | 100,000 regular, generated separately | About 110,000 | About 22 GB (estimate) | Over 100 million (estimate) | Experiment 5 only |
+| Throughput test population (planned, not generated) | 100,000 regular, generated separately | About 110,000 | About 22 GB (estimate) | Over 100 million (estimate) | Experiment 5 only; replaced by copies of the main population under new ids (load-test data only, see Experiment 5) |
 
 - The reference date is fixed at 2026-11-01, exporting 10 years of history.
 - Records before 2016-11-01 are treated as "history at the start" and loaded in one go: 7.4 million (28%). Records from 2016-11-01 to 2026-11-01 are replayed one by one in time order: **19.19 million (72%)**. Here stopping a medication and recovering from an illness also count as events, so the share of history is higher than the 16% in the trial run.
@@ -792,7 +792,7 @@ Below are the preparation and estimates made before the run, kept for the record
 
   **3.3 times slower than the offline replay** (offline about 98,000 events per second). Reason: offline, patient state stays in memory; in streaming, every patient's whole state has to be read from RocksDB, parsed, computed and written back in every batch, plus the round trips between Python and the JVM. The larger the batch, the more thinly this overhead is spread, so throughput and latency have to be traded off.
 - **Demo speed** (all patients, one simulated month in about 10 seconds, replaying 3 simulated years, 5.18 million events): about 1.2 seconds per batch; from an event being written into Kafka to the result landing in PostgreSQL, **median 1.8 seconds, 95th percentile 2.9 seconds, maximum 3.9 seconds**. To someone watching the web page it feels real-time.
-- Still to do: with the separately generated 100,000-patient throughput test population (over 100 million events), raise the replay speed step by step and find the point where it breaks; at that point also measure how multiple partitions behave when "reading close to the latest offset".
+- **Rate ladder with the full rules, done (2026-12-01)**, details in [results/20_throughput_ladder.md](results/20_throughput_ladder.md). The producer sends at a fixed arrival rate; a rate is sustained when the backlog does not grow (slope below 5% of the input rate). All 22,901 patients, 1 partition, at most 200,000 messages per batch: **1,000 events per second sustained** (batches about 57 seconds, latency p50 83 seconds, p95 110 seconds), **1,400 the first failing rate**; rates in between were not tried. Batch time grows with batch size roughly as size^0.72, which gives the ceiling for this cap. What changed against the plan: the 100,000-patient population was not generated; a population cloned from the main one (load-test data only, never used for matching results) was used, and only its 2x size (45,802 patients) was run, 500 events per second sustained and 800 not within a 170-second window; the 4x clone and 8 partitions were cut for lack of disk. **4 partitions read close to the latest offset** give results identical to 1 partition and to the offline replay (0 rows dropped by the watermark); catching up a backlog with several partitions was not repeated. Everything ran on one laptop with Kafka, Spark and PostgreSQL on the same machine.
 
 ### Experiment 6: who is excluded (Q5)
 
@@ -826,7 +826,7 @@ Below are the preparation and estimates made before the run, kept for the record
 |---|---|
 | Experiment 1: large-model calls pushed down to an affordable level | Data already in: 183 million → 3.73 million calls, thanks to explicit dependencies (−93%) and the cascade (−68%) |
 | Experiment 1: advantage over the fair baseline | Data already in: the same number of large-model calls (B3 has 6% fewer but is 12 hours to 9 days late); rule evaluations about 3%, no latency, no missed time-based changes |
-| Experiment 5: system numbers | Certain |
+| Experiment 5: system numbers | Certain. Done (2026-12-01): 1,000 events per second sustained with the full rules on one laptop, 1,400 failing |
 | Experiment 6: trend in upper age limits | A chart is certain; whether the trend rises or falls is not presumed. Done (2026-12-01): the share with a limit rose to about 55% and has stayed there since 2011 |
 | Experiment 4: whole-registry share | A number is certain; the classifier's accuracy decides how credible that number is. Done (2026-12-01): 25.7% (95% 25.1–26.4%), plausible range about 25–32%, measured against our converter's labels |
 | Experiment 2: consistency | Ordinary rules should be close to 0; time-dependent rules rely on the timers. Done (2026-12-01, 5% sample, full rule set): 0 different with timers on; 304,299 wrong criterion results with timers off, all time-dependent |
@@ -949,7 +949,7 @@ Already used: one patient sample (1,000 patients), the candidate pairs with ≤2
 2. Pre-judge the patients used in the demo (about US$3; this is a rough estimate, not measured at the current unit price; Wentao Li);
 3. Keep a small reserve.
 
-No-cost follow-ups: Experiment 5 (Yuxi Luo; Experiments 4 and 6 are done, and the trial update stream has run through Kafka, Spark and PostgreSQL, see 4.1d); exporting the demo bundle (`scripts/demo_bundle.py`) and running the demo setup on the Mac ([setup/05_demo_on_mac.md](setup/05_demo_on_mac.md), not yet exercised on macOS); slides for the December 11 class presentation; submit the report and video before December 18.
+No-cost follow-ups (Experiments 2, 4, 5 and 6 are done, and the trial update stream has run through Kafka, Spark and PostgreSQL, see 4.1d): exporting the demo bundle (`scripts/demo_bundle.py`) and running the demo setup on the Mac ([setup/05_demo_on_mac.md](setup/05_demo_on_mac.md), not yet exercised on macOS); slides for the December 11 class presentation; submit the report and video before December 18.
 
 **Decided (team, 2026-11-24)**: the full translation uses **option A**: the first five diseases in full, the three cancers sampled only. Done; the actual cost was US$20.51 (see 4.7).
 
@@ -990,7 +990,7 @@ Before every call, the translator first computes "the worst-case cost"; if that 
 - Matching patients and trials with a large model has been done by TrialGPT. We use its labels to measure accuracy.
 
 - **Limits of the streaming, stated honestly**:
-  - `patient-events` uses only 1 partition. This is a limit caused by "ten years compressed into a few minutes of replay": with a backlog, multiple partitions drift apart in simulated time. How multiple partitions behave when the stream reads close to the latest offset of the log has not been measured; it is deferred to the throughput experiment.
+  - `patient-events` uses only 1 partition. This is a limit caused by "ten years compressed into a few minutes of replay": with a backlog, multiple partitions drift apart in simulated time. Reading close to the latest offset, 4 partitions gave results identical to 1 partition (Experiment 5, 2026-12-01); catching up a backlog with several partitions was not repeated, so one partition stays the choice.
   - Trial updates (as of 2026-12-01, see 4.1d): the consumer logic is done and checked on the host with an in-memory store, and the Kafka → Spark → PostgreSQL path has run on the real update days at 1,000 and 22,901 patients with 0 differences against the reference; it was not run as a long-running consumer over many days, and its latency was measured with no other job running. Updated trials are evaluated at one simulated time (2026-11-01, the end of the replay window) outside the per-patient stateful operator, so later time-driven changes (age, look-back windows) for them are not followed; new criteria texts stay "not yet converted" (always pending) until the converter is run on them.
   - Answers can already be fed back asynchronously (4.1c). The answers used in the equivalence checks all come from the stub judge; the real model has done one smoke test of 380 tasks and the large judging batch on the 1,000-patient sample (see 8.1).
 - **Limits of large-model judging, stated honestly**:
