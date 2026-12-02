@@ -212,3 +212,54 @@ def test_tracing_context_engine_matches_step_context(setup):
         b, _ = patient_step(ctx, b, burst)
     assert a == b
     assert PatientSession  # imported for the public surface
+
+
+def _stored_pairs(proc, pid, env, init_rows, batches, keep_blocking):
+    """pair_status (starting from the initial rows) after each batch's newest pair row is upserted;
+    ``keep_blocking``: an empty count keeps the stored one (the merge SQL of ctm.store.sink / ctm.store.staging)."""
+    from ctm.store.sink import split_rows
+
+    table = {}
+    for b in [None] + batches:
+        if b is None:
+            rows = init_rows
+        else:
+            r = proc.on_input(pid, env, b, 0)
+            env, rows = r.env, r.rows
+        for x in split_rows(rows)[2]:
+            old = table.get(x["nct_id"])
+            blocking = x["to_blocking"]
+            if keep_blocking and blocking is None and old is not None:
+                blocking = old[1]
+            table[x["nct_id"]] = (x["to_status"], blocking, json.loads(x["payload"])["tracked"])
+    return table
+
+
+def test_pair_dropped_at_death_keeps_blocking_across_batch_boundaries(setup):
+    """A pair ruled out in one batch and dropped at the patient's death in a later one gets a pair row with an
+    empty count (no status change of that pair in the later batch); with both in one batch the row carries the
+    count of the ruling-out change. The upsert keeps the stored count, so pair_status does not depend on where
+    the batch boundaries fall."""
+    from ctm.store import sink, staging
+
+    pcfg, ctx, patients, hist, bursts, w0 = setup
+    proc = KeyProcessor(pcfg, ctx)
+    raw_differs = 0
+    for pid in sorted(bursts):
+        bs = [[{**e, "burst_n": len(b)} for e in b] for b in bursts[pid]]
+        di = next((i for i, b in enumerate(bs) if any(e["kind"] == "death" for e in b)), None)
+        if di is None:
+            continue
+        bs = bs[:di + 1]
+        env, init = initial_envelope(ctx, pcfg, patients[pid], hist[pid], w0)
+        one = _stored_pairs(proc, pid, env, init, [sum(bs, [])], keep_blocking=False)
+        each = _stored_pairs(proc, pid, env, init, bs, keep_blocking=False)
+        raw_differs += sum(one.get(k) != each.get(k) for k in set(one) | set(each))
+        assert all(v[0] == "ineligible" and v[2] is False for v in each.values()), pid
+        assert (_stored_pairs(proc, pid, env, init, [sum(bs, [])], keep_blocking=True)
+                == _stored_pairs(proc, pid, env, init, bs, keep_blocking=True)), pid
+    assert raw_differs > 0  # the synthetic data has the case (without keeping the count the tables differ)
+    keep = "blocking = COALESCE(EXCLUDED.blocking, pair_status.blocking)"
+    assert keep in sink.pair_upsert_sql() and "blocking = EXCLUDED.blocking" not in sink.pair_upsert_sql()
+    merge = next(s for s in staging.merge_sql(True) if s.startswith("INSERT INTO pair_status"))
+    assert keep in merge and "blocking = EXCLUDED.blocking" not in merge

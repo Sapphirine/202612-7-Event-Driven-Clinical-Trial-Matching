@@ -213,12 +213,16 @@ def merge_sql(request_rows: bool) -> list[str]:
         f"n_facts, batch_id, ts FROM stg_judge WHERE batch_id = %(b)s AND data IS NOT NULL "
         f"AND facts_hash IS NOT NULL ORDER BY criterion_id, facts_hash, part, ord "
         f"ON CONFLICT (criterion_id, facts_hash) DO NOTHING")
-    pupd = ", ".join(f"{c} = EXCLUDED.{c}" for c in PAIR_COLS if c not in ("patient_id", "nct_id", "last_change_ts"))
+    pupd = ", ".join(f"{c} = EXCLUDED.{c}" for c in PAIR_COLS
+                     if c not in ("patient_id", "nct_id", "last_change_ts", "blocking"))
+    # blocking: the row of a pair dropped at death has a count only if one of its changes fell in this batch;
+    # otherwise it is empty and the stored count (from the batch of that change) is kept
     out.append(
         f"INSERT INTO pair_status ({_cols(PAIR_COLS)}) "
         f"SELECT DISTINCT ON (patient_id, nct_id) {_cols(PAIR_COLS)} FROM stg_pairs WHERE batch_id = %(b)s "
         f"ORDER BY patient_id, nct_id, src DESC, seq DESC "
         f"ON CONFLICT (patient_id, nct_id) DO UPDATE SET {pupd}, "
+        f"blocking = COALESCE(EXCLUDED.blocking, pair_status.blocking), "
         f"last_change_ts = COALESCE(EXCLUDED.last_change_ts, pair_status.last_change_ts), updated_at = now() "
         f"WHERE pair_status.batch_id <= EXCLUDED.batch_id")
     return out

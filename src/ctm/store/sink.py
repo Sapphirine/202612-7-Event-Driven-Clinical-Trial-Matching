@@ -12,7 +12,9 @@ once per (criterion, facts hash) in ``judge_tasks`` (``ON CONFLICT DO NOTHING``)
    replaces exactly what an earlier attempt wrote), then ``COPY`` them in;
 2. upsert the newest pair row per (patient, trial) into ``pair_status``
    (``WHERE pair_status.batch_id <= EXCLUDED.batch_id``: never overwrite a
-   newer batch);
+   newer batch; an empty ``blocking`` keeps the stored count: the row of a
+   pair dropped at death carries a count only when one of its status changes
+   fell in the same batch);
 3. upsert the ``batch_metrics`` row (after the commit, with the latency
    measured at the commit).
 
@@ -69,9 +71,10 @@ def delete_batch_sql(table: str) -> str:
 def pair_upsert_sql() -> str:
     cols = ", ".join(PAIR_COLS)
     upd = ", ".join(f"{c} = EXCLUDED.{c}" for c in PAIR_COLS
-                    if c not in ("patient_id", "nct_id", "last_change_ts"))
+                    if c not in ("patient_id", "nct_id", "last_change_ts", "blocking"))
     return (f"INSERT INTO pair_status ({cols}) SELECT {cols} FROM _pair_in "
             f"ON CONFLICT (patient_id, nct_id) DO UPDATE SET {upd}, "
+            f"blocking = COALESCE(EXCLUDED.blocking, pair_status.blocking), "
             f"last_change_ts = COALESCE(EXCLUDED.last_change_ts, pair_status.last_change_ts), updated_at = now() "
             f"WHERE pair_status.batch_id <= EXCLUDED.batch_id")
 
