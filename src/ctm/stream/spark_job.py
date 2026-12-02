@@ -47,7 +47,10 @@ def spark_session(app: str, master: str = "local[*]", shuffle_partitions: int = 
          .config("spark.sql.streaming.minBatchesToRetain", os.getenv("CTM_MIN_BATCHES_TO_RETAIN", "10"))
          # RocksDB changelog checkpointing: a snapshot every N versions; the changelogs since the oldest snapshot
          # that is still needed are kept (on the full population each batch's changelogs are ~1.3 GB)
-         .config("spark.sql.streaming.stateStore.minDeltasForSnapshot", os.getenv("CTM_MIN_DELTAS_FOR_SNAPSHOT", "10")))
+         .config("spark.sql.streaming.stateStore.minDeltasForSnapshot", os.getenv("CTM_MIN_DELTAS_FOR_SNAPSHOT", "10"))
+         # rows per vectorized Parquet read batch: the initial-state blobs are up to a few MB each, and 16 tasks x
+         # 4,096 blobs did not fit a 4 GB driver heap when the first batch of a new checkpoint loads every patient
+         .config("spark.sql.parquet.columnarReaderBatchSize", os.getenv("CTM_PARQUET_READER_BATCH", "4096")))
     if os.getenv("SPARK_IVY_DIR"):
         b = b.config("spark.jars.ivy", os.environ["SPARK_IVY_DIR"])
     if Path("/scratch").is_dir():
@@ -67,7 +70,7 @@ def spark_session(app: str, master: str = "local[*]", shuffle_partitions: int = 
 # ------------------------------------------------------------------ initial state
 
 
-def _boot_fn(cfg_d: dict, as_of: int):
+def _boot_fn(cfg_d: dict, as_of: int, state_only: bool = False):
     def fn(left, right):
         import pandas as pd
 
@@ -82,7 +85,7 @@ def _boot_fn(cfg_d: dict, as_of: int):
         hist = sorted((decode(v) for v in right["value"]), key=lambda e: (e["ts"], e["event_id"]))
         env, rows = initial_envelope(ctx, cfg, rec, hist, as_of)
         packed = env.pack(cfg.compress_level)
-        out = [{k: r.get(k) for k in OUTPUT_COLUMNS} for r in rows]
+        out = [] if state_only else [{k: r.get(k) for k in OUTPUT_COLUMNS} for r in rows]
         for r in out:
             r.update(blob=None, timer_ms=None, digests=None)
         out.append({**{k: None for k in OUTPUT_COLUMNS}, "kind": "state", "patient_id": rec["patient_id"],
@@ -93,8 +96,12 @@ def _boot_fn(cfg_d: dict, as_of: int):
 
 
 def build_initial_state(spark, cfg: ProcessorConfig, patient_ids: list[str] | None, out_dir: str,
-                        events_dir: str, patients_dir: str) -> dict:
-    """History phase -> envelopes (Parquet at ``out_dir/state``) and initial rows (``out_dir/rows``)."""
+                        events_dir: str, patients_dir: str, state_only: bool = False) -> dict:
+    """History phase -> envelopes (Parquet at ``out_dir/state``) and initial rows (``out_dir/rows``).
+
+    ``state_only``: only the envelopes, written directly (no intermediate copy, no initial rows); for load
+    tests whose results are never compared and whose disk space is tight.
+    """
     from pyspark.sql import functions as F
 
     from ctm.state import to_epoch
@@ -113,7 +120,12 @@ def build_initial_state(spark, cfg: ProcessorConfig, patient_ids: list[str] | No
                                                         F.unix_seconds("ts").alias("ts"))).alias("value"))
     pats = pats.select("patient_id", "birth_date", "death_date", "sex", "race", "ethnicity", "cohort")
     out = (pats.groupBy("patient_id").cogroup(hist.groupBy("patient_id"))
-           .applyInPandas(_boot_fn(cfg.to_dict(), as_of), BOOT_DDL))
+           .applyInPandas(_boot_fn(cfg.to_dict(), as_of, state_only), BOOT_DDL))
+    if state_only:
+        out.select("patient_id", "blob", "timer_ms", "digests").write.mode("overwrite").parquet(
+            out_dir.rstrip("/") + "/state")
+        n_state = spark.read.parquet(out_dir.rstrip("/") + "/state").count()
+        return {"patients": n_state, "wall_s": round(time.perf_counter() - t0, 1), "state_only": True}
     tmp = out_dir.rstrip("/") + "/_all"
     out.write.mode("overwrite").parquet(tmp)
     allr = spark.read.parquet(tmp)
@@ -305,14 +317,24 @@ def write_initial_rows(spark, rows_path: str, schema: str, request_rows: bool = 
     import pyarrow.dataset as ds
 
     # in parts of 200,000 rows: the initial rows of a large run (millions) do not fit in the driver at once
+    # The batches are streamed with one batch of look-ahead (to know which one is last): holding all of them
+    # at once took about 6 GB of driver memory on the full population with the full rule set.
     conn = sink.connect(pg_dsn(), schema)
-    parts = list(ds.dataset(rows_path, format="parquet").to_batches(batch_size=200_000))
+
+    def with_last(it):
+        prev = None
+        for x in it:
+            if prev is not None:
+                yield prev, False
+            prev = x
+        yield prev, True  # None when there are no rows at all
+
     carry: Counter = Counter()
     tot = Counter()
     m = {}
-    for i, b in enumerate(parts or [None]):
+    batches = ds.dataset(rows_path, format="parquet").to_batches(batch_size=200_000)
+    for i, (b, last) in enumerate(with_last(batches)):
         rows = b.to_pylist() if b is not None else []
-        last = i == max(0, len(parts) - 1)
         m = sink.write_batch(conn, -1, rows, query_name="initial_state", request_rows=request_rows,
                              replace=i == 0, metrics=last, carry=carry if last else None)
         if not last:

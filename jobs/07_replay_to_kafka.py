@@ -11,6 +11,9 @@ Runs on the Windows host (``.venv``) or in the spark container. Examples::
     # everyone, paced: one simulated month in about 10 wall seconds
     .venv\\Scripts\\python jobs\\07_replay_to_kafka.py run --sample 0 --speed 263000 --state ...\\demo.json
 
+    # fixed arrival rate (messages per wall second), or a ladder of rate:seconds steps
+    .venv\\Scripts\\python jobs\\07_replay_to_kafka.py run --sample 0 --rate 1500:300,2000:300 ...
+
     # a time slice only (for throughput tests)
     .venv\\Scripts\\python jobs\\07_replay_to_kafka.py run --sample 0 --fast --from 2016-11-01 --to 2017-11-01 ...
 
@@ -38,8 +41,18 @@ from ctm.replay.source import load_patients, sample_patients  # noqa: E402
 from ctm.state.timeutil import to_epoch  # noqa: E402
 from ctm.stream.config import EVENTS_DIR, EVENTS_TOPIC, PATIENTS_DIR, kafka_bootstrap, repo_path  # noqa: E402
 from ctm.stream.messages import encode_tick  # noqa: E402
-from ctm.stream.replayer import Replayer, ReplayPlan  # noqa: E402
+from ctm.stream.replayer import RateSchedule, Replayer, ReplayPlan  # noqa: E402
 from ctm.stream.topics import ensure_topics, partition_count  # noqa: E402
+
+
+def read_ids(path: str) -> list[str]:
+    """Patient ids, one per line (blank lines and '#' comments ignored)."""
+    out = []
+    for ln in Path(path).read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#"):
+            out.append(ln)
+    return out
 
 
 def producer(bootstrap: str):
@@ -69,6 +82,11 @@ def main(argv=None) -> int:
     g = r.add_mutually_exclusive_group(required=True)
     g.add_argument("--fast", action="store_true", help="as fast as possible")
     g.add_argument("--speed", type=float, help="simulated seconds per wall-clock second")
+    g.add_argument("--rate", default=None,
+                   help="fixed arrival rate in messages per wall-clock second, independent of simulated time; "
+                        "a ladder as 'rate:seconds,rate:seconds,...' (stops when the schedule ends)")
+    r.add_argument("--patients-file", default=None,
+                   help="only these patients (one patient_id per line); replaces --sample")
     r.add_argument("--state", default=None, help="position file (enables restart)")
     r.add_argument("--fresh", action="store_true", help="ignore the position file and start over")
     r.add_argument("--tick-every", type=int, default=0, help="simulated seconds between ticks (0 = none)")
@@ -96,16 +114,20 @@ def main(argv=None) -> int:
         return 0
 
     ids = None
-    if a.sample:
+    if a.patients_file:
+        ids = read_ids(a.patients_file)
+    elif a.sample:
         ids = [p["patient_id"] for p in sample_patients(load_patients(repo_path(a.patients)), a.sample, a.seed)]
     plan = ReplayPlan(repo_path(a.events), a.phase, ids, a.t_from, a.t_to)
-    rp = Replayer(producer(bs), a.topic, partition_count(bs, a.topic), plan, speed=None if a.fast else a.speed,
+    pacer = RateSchedule.parse(a.rate) if a.rate else None
+    rp = Replayer(producer(bs), a.topic, partition_count(bs, a.topic), plan,
+                  speed=None if (a.fast or pacer) else a.speed, pacer=pacer,
                   state_path=a.state, tick_every=a.tick_every, final_tick=a.final_tick)
     t0 = time.time()
     pos = rp.run(resume=not a.fresh, max_messages=a.max_messages)
     out = {"messages_total": pos.sent, "done": pos.done, "wall_s": round(time.time() - t0, 2), **rp.stats,
            "patients": len(ids) if ids else "all", "from": a.t_from, "to": a.t_to,
-           "speed": None if a.fast else a.speed}
+           "speed": None if (a.fast or pacer) else a.speed, "rate": a.rate}
     print(json.dumps(out))
     if a.stats_out:
         Path(a.stats_out).parent.mkdir(parents=True, exist_ok=True)

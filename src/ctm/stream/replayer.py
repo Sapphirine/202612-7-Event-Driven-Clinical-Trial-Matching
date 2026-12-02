@@ -18,6 +18,11 @@ continues from there. Messages produced after the last saved position may be
 sent again after a crash; the stream drops them (``event_id`` already applied),
 and the producer is idempotent so broker retries never duplicate.
 
+Fixed arrival rate (throughput tests): ``pacer`` (a :class:`RateSchedule`)
+sets how many messages per wall-clock second are sent, independent of the
+simulated time; a schedule of steps (rate, seconds) makes a rate ladder. When
+the schedule ends, the run stops at the next second boundary (position saved).
+
 Ticks: after a flush, a tick ``{"kind": "tick", "ts": X}`` goes to every
 partition; it promises all events <= X are already in the topic. A final tick
 at the end of the range lets the stream fire time-driven changes up to there.
@@ -98,12 +103,67 @@ def iter_rows(plan: ReplayPlan, start: Position | None = None) -> Iterator[tuple
 
 
 @dataclass
+class RateSchedule:
+    """Piecewise constant arrival rate: ``steps = [(messages per second, seconds), ...]``.
+
+    ``due(n)`` is the wall-clock offset (seconds after the start) at which message number ``n`` (0-based) may be
+    sent, or None once the schedule is used up. A step with rate 0 is a pause. ``boundaries()`` gives each
+    step's start and end offset and its planned number of messages.
+    """
+
+    steps: list[tuple[float, float]]
+
+    def __post_init__(self):
+        if not self.steps:
+            raise ValueError("empty rate schedule")
+        for r, s in self.steps:
+            if r < 0 or s <= 0:
+                raise ValueError(f"bad step ({r}, {s})")
+
+    @classmethod
+    def parse(cls, text: str) -> "RateSchedule":
+        """``"1000:300,1500:300"`` (rate:seconds, comma separated); a bare rate means one endless step."""
+        steps = []
+        for part in text.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if ":" in part:
+                r, s = part.split(":", 1)
+                steps.append((float(r), float(s)))
+            else:
+                steps.append((float(part), float("inf")))
+        return cls(steps)
+
+    def boundaries(self) -> list[dict]:
+        out, t, n = [], 0.0, 0
+        for i, (r, s) in enumerate(self.steps):
+            k = r * s if s != float("inf") else float("inf")
+            out.append({"step": i, "rate": r, "start_s": t, "end_s": t + s, "first_msg": n, "messages": k})
+            t += s
+            n += k
+        return out
+
+    def due(self, n: int) -> float | None:
+        t, first = 0.0, 0.0
+        for r, s in self.steps:
+            k = r * s if s != float("inf") else float("inf")
+            if n < first + k:
+                return t + (n - first) / r
+            t += s
+            first += k
+        return None
+
+
+@dataclass
 class Replayer:
     producer: Producer
     topic: str
     partitions: int
     plan: ReplayPlan
     speed: float | None = None           # simulated seconds per wall second; None = as fast as possible
+    pacer: RateSchedule | None = None    # fixed arrival rate (messages per wall second); overrides speed
+    on_progress: Callable[[float, int], None] | None = None  # (wall clock, messages sent in this run), ~1/s
     state_path: str | None = None
     flush_every: int = 50_000            # messages between flushes (and saved positions)
     tick_every: int = 0                  # simulated seconds between ticks (0 = only the final tick)
@@ -153,6 +213,7 @@ class Replayer:
         start_wall = self.clock()
         sim0 = None
         last_log = start_wall
+        last_progress = start_wall
         since_flush = 0
         next_tick = None
         sent_at_start = pos.sent
@@ -175,7 +236,7 @@ class Replayer:
                     pos.ym, pos.row = ym, i
                     self.save_position(pos)
                     since_flush = 0
-                if self.speed:
+                if self.speed and self.pacer is None:
                     if sim0 is None:
                         sim0 = ts
                     due = start_wall + (ts - sim0) / self.speed
@@ -183,12 +244,24 @@ class Replayer:
                     if wait > 0.001:
                         self.sleep(wait)
                 cur_ts = ts
+                stop_why = None
                 if max_messages is not None and pos.sent - sent_at_start >= max_messages:
+                    stop_why = "max_messages"
+                elif self.pacer is not None and self.pacer.due(pos.sent - sent_at_start) is None:
+                    stop_why = "end of the rate schedule"
+                if stop_why:
                     self.producer.flush()
                     pos.ym, pos.row = ym, i
                     self.save_position(pos)
-                    self.log(f"[replay] stopped after {pos.sent - sent_at_start} messages (max_messages)")
+                    self.log(f"[replay] stopped after {pos.sent - sent_at_start} messages ({stop_why})")
+                    self._finish_stats(pos, sent_at_start, start_wall)
                     return pos
+            if self.pacer is not None:
+                due = self.pacer.due(pos.sent - sent_at_start)
+                if due is not None:  # None: the schedule ends at the next second boundary
+                    wait = start_wall + due - self.clock()
+                    if wait > 0.001:
+                        self.sleep(wait)
             key, value = encode_event(row, n, self.plan.phase)
             while True:
                 try:
@@ -199,6 +272,11 @@ class Replayer:
             pos.sent += 1
             pos.last_ts = ts
             since_flush += 1
+            if self.on_progress is not None and (pos.sent - sent_at_start) % 100 == 0:
+                now = self.clock()
+                if now - last_progress >= 1.0:
+                    self.on_progress(now, pos.sent - sent_at_start)
+                    last_progress = now
             if pos.sent % 1000 == 0:
                 self.producer.poll(0)
                 now = self.clock()
@@ -215,12 +293,17 @@ class Replayer:
             self._ticks(end + 1, pos)
         pos.done = True
         self.save_position(pos)
+        self._finish_stats(pos, sent_at_start, start_wall)
+        self.log(f"[replay] done: {self.stats}")
+        return pos
+
+    def _finish_stats(self, pos: Position, sent_at_start: int, start_wall: float) -> None:
         wall = self.clock() - start_wall
         self.stats = {"messages": pos.sent - sent_at_start, "wall_s": round(wall, 2),
                       "msg_per_s": round((pos.sent - sent_at_start) / wall, 1) if wall > 0 else None,
                       "ticks": pos.ticks}
-        self.log(f"[replay] done: {self.stats}")
-        return pos
+        if self.on_progress is not None:
+            self.on_progress(self.clock(), pos.sent - sent_at_start)
 
 
 class ListProducer:

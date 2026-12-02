@@ -44,12 +44,18 @@ def run_dir(name: str) -> Path:
     return SCRATCH / name
 
 
-def sample_ids(n: int, seed: int) -> list[str] | None:
+def sample_ids(n: int, seed: int, patients_dir: str = PATIENTS_DIR) -> list[str] | None:
     from ctm.replay.source import load_patients, sample_patients
 
     if not n:
         return None
-    return [p["patient_id"] for p in sample_patients(load_patients(repo_path(PATIENTS_DIR)), n, seed)]
+    return [p["patient_id"] for p in sample_patients(load_patients(repo_path(patients_dir)), n, seed)]
+
+
+def read_ids(path: str) -> list[str]:
+    """Patient ids, one per line (blank lines and '#' comments ignored)."""
+    return [ln.strip() for ln in Path(repo_path(path)).read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")]
 
 
 NAMED_RULES = {  # same names as jobs/06 --rules
@@ -66,13 +72,14 @@ def proc_cfg(a) -> ProcessorConfig:
         trials = a.trials
     eng = EngineConfig(rules=rules, trials=trials)
     async_judge = bool(getattr(a, "async_judge", False))
+    init_name = getattr(a, "init_from", None) or a.name  # the run whose init-state made the starting state
     if not async_judge and a.cmd == "run":  # the run follows what init-state chose
-        f = run_dir(a.name) / "run.json"
+        f = run_dir(init_name) / "run.json"
         if f.exists():
             async_judge = bool(json.loads(f.read_text()).get("config", {}).get("async_judge", False))
     facts_view = not getattr(a, "no_facts_view", False)
     if a.cmd == "run":
-        f = run_dir(a.name) / "run.json"
+        f = run_dir(init_name) / "run.json"
         if f.exists():
             facts_view = bool(json.loads(f.read_text()).get("config", {}).get("facts_view", facts_view))
     return ProcessorConfig(engine=eng, horizon=None if a.horizon == "none" else a.horizon, step_mode=a.step_mode,
@@ -92,17 +99,26 @@ def cmd_init(a) -> int:
     cfg = proc_cfg(a)
     d = run_dir(a.name)
     d.mkdir(parents=True, exist_ok=True)
-    ids = sample_ids(a.sample, a.seed)
+    ids = read_ids(a.patients_file) if a.patients_file else sample_ids(a.sample, a.seed, a.patients)
     (d / "run.json").write_text(json.dumps({"name": a.name, "sample": a.sample, "seed": a.seed,
+                                            "events": a.events, "patients": a.patients,
+                                            "patients_file": a.patients_file, "initial_rows": not a.no_initial_rows,
                                             "config": cfg.to_dict()}, indent=1))
     with psycopg.connect(pg_dsn()) as conn:
         apply(conn, a.schema, reset=a.reset_db)
     spark = spark_session("ctm-init-state", a.master, a.shuffle_partitions, kafka=False)
     t0 = time.time()
-    info = build_initial_state(spark, cfg, ids, str(d / "init"), EVENTS_DIR, PATIENTS_DIR)
+    info = build_initial_state(spark, cfg, ids, str(d / "init"), a.events, a.patients, state_only=a.no_initial_rows)
     print(f"[init] state for {info['patients']} patients in {info['wall_s']} s")
+    if a.no_initial_rows:  # load tests: no reference tables, no batch -1 rows in the database
+        out = {"patients": info["patients"], "build_s": info["wall_s"], "total_s": round(time.time() - t0, 1),
+               "initial_rows": None}
+        (d / "init_info.json").write_text(json.dumps(out, indent=1))
+        print(f"[init] {json.dumps(out)}")
+        spark.stop()
+        return 0
     rs = load_ruleset(repo_path(cfg.engine.rules), repo_path(cfg.engine.trials), repo_path(cfg.engine.manifest))
-    pats = load_patients(repo_path(PATIENTS_DIR))
+    pats = load_patients(repo_path(a.patients))
     if ids is not None:
         keep = set(ids)
         pats = [p for p in pats if p["patient_id"] in keep]
@@ -123,7 +139,7 @@ def cmd_run(a) -> int:
 
     cfg = proc_cfg(a)
     d = run_dir(a.name)
-    init = d / "init" / "state"
+    init = (run_dir(a.init_from) if a.init_from else d) / "init" / "state"
     if not init.exists():
         print(f"[run] no initial state at {init}; run init-state first", file=sys.stderr)
         return 2
@@ -247,8 +263,18 @@ def main(argv=None) -> int:
         if name == "init-state":
             p.add_argument("--sample", type=int, default=1000, help="0 = everyone")
             p.add_argument("--seed", type=int, default=6893)
+            p.add_argument("--patients-file", default=None,
+                           help="only these patients (one patient_id per line); replaces --sample")
+            p.add_argument("--events", default=EVENTS_DIR, help="event Parquet (phase=history is read)")
+            p.add_argument("--patients", default=PATIENTS_DIR, help="patient Parquet")
+            p.add_argument("--no-initial-rows", action="store_true",
+                           help="load tests: build only the initial state; write no reference tables and no "
+                                "batch -1 rows to the database")
             p.add_argument("--reset-db", action="store_true", help="drop and recreate the schema first")
         else:
+            p.add_argument("--init-from", default=None,
+                           help="use the initial state (and init-state choices) of this other run name; the "
+                                "checkpoint is still this run's own")
             p.add_argument("--topic", default=EVENTS_TOPIC)
             p.add_argument("--checkpoint", default=None)
             p.add_argument("--max-offsets", type=int, default=200_000, help="max Kafka messages per batch (0 = all)")
