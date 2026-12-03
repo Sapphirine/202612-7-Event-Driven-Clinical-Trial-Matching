@@ -7,6 +7,8 @@
 | ``CTM_WEB_HOST``         | 127.0.0.1   | bind address (only loopback is accepted)                        |
 | ``CTM_WEB_PORT``         | 8893        |                                                                |
 | ``CTM_WEB_RULES``        | ``pilot_v2``| rule set the stream ran with (``full_a_conv3`` for ``stream_judge_1000``) or a JSONL path |
+| ``CTM_WEB_TOPIC``        | none        | event topic of the stream (Kafka offsets in ``GET /api/pipeline``) |
+| ``CTM_WEB_DEMO_CONTROLS``| ``0``       | ``1``: live demo controls (``/api/demo/*``, ``/api/trace/*``); see docs/setup/06 |
 | ``PG_HOST``/``PG_PORT``/``POSTGRES_*`` | see :func:`ctm.stream.config.pg_dsn` | read from ``.env``   |
 
 The database password is only ever read from the environment / ``.env`` and never printed.
@@ -98,10 +100,17 @@ class Settings:
     trials: Path = field(default_factory=lambda: RULE_SETS[DEFAULT_RULES][1])
     rules_name: str = DEFAULT_RULES
     statement_timeout_ms: int = 5000
+    # live demo (ctm.api.demo): the event topic the stream of ``schema`` reads (for GET /api/pipeline), and the
+    # demo controls (scenarios, sending one record, traces); off by default, and then those routes do not exist
+    topic: str | None = None
+    demo_controls: bool = False
+    demo_dir: Path = DATA / "demo_live"
 
     def __post_init__(self):
         check_schema(self.schema)
         check_schema(self.events_schema)
+        if self.topic is not None and not re.match(r"^[A-Za-z0-9._-]{1,200}$", self.topic):
+            raise ValueError(f"bad topic name {self.topic!r}")
         if self.host not in LOOPBACK:
             raise ValueError(f"the web API binds to loopback only (got {self.host!r})")
 
@@ -117,6 +126,9 @@ class Settings:
             "events_schema": os.getenv("CTM_WEB_EVENTS_SCHEMA"),
             "host": os.getenv("CTM_WEB_HOST"),
             "port": int(os.environ["CTM_WEB_PORT"]) if os.getenv("CTM_WEB_PORT") else None,
+            "topic": os.getenv("CTM_WEB_TOPIC") or None,
+            "demo_controls": (os.getenv("CTM_WEB_DEMO_CONTROLS", "").strip().lower() in ("1", "true", "yes", "on"))
+            or None,
         }
         kw = {k: v for k, v in env.items() if v is not None}
         spec = over.pop("rule_set", None) or os.getenv("CTM_WEB_RULES")

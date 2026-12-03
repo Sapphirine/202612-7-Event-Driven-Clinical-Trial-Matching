@@ -142,6 +142,11 @@ def is_candidate(status: str | None) -> bool:
     return status in ("possible", "eligible")
 
 
+# raw engine status -> the word family the pages use; served once by /api/capabilities so that pages showing
+# raw statuses from other endpoints (the demo trace) map them without spelling the engine's names
+STATE_WORDS = {"possible": "candidate", "eligible": "candidate", "ineligible": "ruled_out"}
+
+
 def state_of(status: str | None) -> str | None:
     if status is None:
         return None

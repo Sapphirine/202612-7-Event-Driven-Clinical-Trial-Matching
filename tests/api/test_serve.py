@@ -73,14 +73,14 @@ def test_rules_coverage_flags_a_wrong_rule_set():
     s2.criteria_map = lambda conn: {"N1:inc:1": {}, "N1:exc:1": {}}
     assert s2.rules_coverage(None)["ok"] is True
     common = (WEB / "static" / "common.js").read_text(encoding="utf-8")
-    assert "ru.ok === false" in common and "--rules" in common
+    assert "ru.ok === false" in common and "Rule set mismatch" in common
 
 
 def test_dashboard_refresh_shows_freshness_and_errors():
     js = (WEB / "static" / "dashboard.js").read_text(encoding="utf-8")
     html = (WEB / "index.html").read_text(encoding="utf-8")
-    assert 'id="updated"' in html and 'id="kpis"' in html
-    assert "showUpdated(" in js                       # when the data on screen was last new
+    assert 'id="checked"' in html and 'id="ledger"' in html and 'id="pipe"' in html
+    assert "data-since-commit" in js                  # the time since the last batch counts up between polls
     assert 'classList.add("stale")' in js             # errors dim the numbers instead of passing silently
     assert "visibilitychange" in js                   # a tab that comes back refreshes at once
     assert "if (inflight) return" in js               # never two polls at once

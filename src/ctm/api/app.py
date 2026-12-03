@@ -1,6 +1,6 @@
 """FastAPI application: the read-only JSON API and the three pages.
 
-Pages (plain HTML/CSS/JS from ``web/``): ``/`` dashboard, ``/patient``, ``/query``.
+Pages (plain HTML/CSS/JS from ``web/``): ``/how`` how it works, ``/`` live run, ``/patient``, ``/query``.
 API under ``/api`` (see the route list below). Every response carries a ``Server-Timing``
 header with the time spent in the handler.
 """
@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from ctm.api.db import DatabaseUnavailable, Pool
+from ctm.api.explain import Explainer
 from ctm.api.queries import NotFound, Store
 from ctm.api.reference import Reference
 from ctm.api.settings import WEB_DIR, Settings, load_env, pg_dsn
@@ -130,6 +131,31 @@ def create_app(settings: Settings | None = None, store: Store | None = None, web
     def registry():
         return J({**store.registry(), "notice": NOTICE})
 
+    explainer = getattr(store, "explainer", None) or Explainer(store)
+
+    @app.get("/api/explain")
+    def explain():
+        return J({**explainer.get(), "notice": NOTICE})
+
+    @app.get("/api/patients/{pid}/timeline")
+    def patient_timeline(pid: str):
+        return J(explainer.timeline(pid))
+
+    @app.get("/api/batch_flow")
+    def batch_flow():
+        return J({"batches": explainer.batch_flow()})
+
+    @app.get("/api/capabilities")
+    def capabilities():
+        """The API routes this service has (the pages skip optional ones that are absent), and the map from raw
+        match statuses to the page's two states."""
+        from ctm.api.present import STATE_WORDS
+
+        return J({"routes": sorted({r.path for r in app.routes if getattr(r, "path", "").startswith("/api/")}),
+                  "states": STATE_WORDS})
+
+    __import__("ctm.api.demo", fromlist=["install"]).install(app, settings, store)  # /api/pipeline; demo routes if on
+
     # ------------------------------------------------------------------ pages
 
     def page(name: str):
@@ -140,6 +166,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None, web
     app.add_api_route("/", page("index.html"), include_in_schema=False)
     app.add_api_route("/patient", page("patient.html"), include_in_schema=False)
     app.add_api_route("/query", page("query.html"), include_in_schema=False)
+    app.add_api_route("/how", page("how.html"), include_in_schema=False)
     if (web_dir / "static").is_dir():
         app.mount("/static", StaticFiles(directory=web_dir / "static"), name="static")
     return app

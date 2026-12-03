@@ -175,7 +175,7 @@ def test_pair_reads_evidence_total_and_pending_evidence():
 
 def test_pages_carry_the_stub_marker():
     common = (WEB / "static" / "common.js").read_text(encoding="utf-8")
-    assert "TEST ANSWER" in common and "not a model" in common and "/api/meta" in common
+    assert "stub-v1" in common and "not a language model" in common and "/api/meta" in common
     for js in ("dashboard.js", "patient.js", "query.js"):
         assert "stubTag(" in (WEB / "static" / js).read_text(encoding="utf-8") or \
             "STUB_TAG" in (WEB / "static" / js).read_text(encoding="utf-8"), js

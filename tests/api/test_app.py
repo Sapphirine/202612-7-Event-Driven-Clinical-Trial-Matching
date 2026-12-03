@@ -79,8 +79,8 @@ def client():
 
 
 def test_pages_are_served(client):
-    for path, title in (("/", "Trial Matching Dashboard"), ("/patient", "Trial Matching Patient"),
-                        ("/query", "Trial Matching Query")):
+    for path, title in (("/", "Live - Trial matching"), ("/patient", "Patients - Trial matching"),
+                        ("/query", "Trials - Trial matching"), ("/how", "How it works - Trial matching")):
         r = client.get(path)
         assert r.status_code == 200 and title in r.text
     assert client.get("/static/common.js").status_code == 200
