@@ -3,65 +3,62 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Trial Matching Dashboard</title>
+<meta name="description" content="Live run of the event-driven clinical trial matching stream: pipeline stages and every status change.">
+<title>Live - Trial matching</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='none' stroke='%231f6fd1' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="preload" href="/static/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
 <main>
-  <div class="row" style="justify-content:space-between;margin-bottom:8px">
-    <h1 style="margin:0">Live dashboard <span class="muted small" id="runInfo"></span></h1>
-    <span class="row" style="gap:12px"><span class="muted small num" id="updated" title="when this page last received new data from the API"></span>
-      <span class="live" id="live"><span class="dot"></span><span id="liveText">connecting…</span></span></span>
+  <div class="head"><h1>Live</h1><span class="meta" id="runSentence"></span></div>
+
+  <section class="sec first" aria-labelledby="hPipe">
+    <div class="hd"><h2 id="hPipe">Pipeline</h2><span class="aside mono" id="checked"></span></div>
+    <div class="dia" id="pipe"><div class="sk skblock" style="height:330px" aria-busy="true" aria-label="Loading"></div></div>
+    <div id="tryit"></div>
+  </section>
+
+  <div class="ledger mt2 secondary" style="--n:5" id="ledger">
+    <div><div class="k">Simulated clock</div><div class="v mono" id="kClock">&ndash;</div><div class="s" id="kClockS">&nbsp;</div></div>
+    <div><div class="k">Records committed</div><div class="v" id="kEvents">&ndash;</div><div class="s" id="kEventsS">&nbsp;</div></div>
+    <div><div class="k">Changes</div><div class="v" id="kChanges">&ndash;</div><div class="s" id="sinceOpen">&nbsp;</div></div>
+    <div><div class="k">Candidates</div><div class="v" id="kCand">&ndash;</div><div class="s" id="kCandS">&nbsp;</div></div>
+    <div><div class="k">Ruled out</div><div class="v" id="kOut">&ndash;</div><div class="s" id="kOutS">&nbsp;</div></div>
   </div>
 
-  <div class="kpis" id="kpis">
-    <div class="kpi clock"><div class="k">Simulated clock</div><div class="v" id="kClock">–</div><div class="s" id="kClockS">&nbsp;</div></div>
-    <div class="kpi"><div class="k">Events processed</div><div class="v" id="kEvents">–</div><div class="s" id="kEventsS">&nbsp;</div></div>
-    <div class="kpi"><div class="k">Events / s</div><div class="v" id="kRate">–</div><div class="s" id="kRateS">&nbsp;</div></div>
-    <div class="kpi"><div class="k">Batch latency (p50 / p95)</div><div class="v" id="kLat">–</div><div class="s" id="kLatS">&nbsp;</div></div>
-    <div class="kpi"><div class="k">Model requests issued</div><div class="v" id="kJudge">–</div><div class="s" id="kJudgeS">&nbsp;</div></div>
-    <div class="kpi"><div class="k">Status changes</div><div class="v" id="kChanges">–</div><div class="s" id="kChangesS">&nbsp;</div></div>
+  <section class="sec secondary" aria-labelledby="hItems">
+    <div class="hd"><h2 id="hItems">Candidates by items left to confirm</h2><span class="aside mono" id="itemsTot"></span></div>
+    <div id="itemsLeft"><span class="sk" style="height:10px"></span></div>
+  </section>
+
+  <div class="g12 sec secondary">
+    <section class="s4"><div class="chart-hd"><h3>Throughput</h3><span class="now" id="nowRate"></span></div><div id="chartRate"></div></section>
+    <section class="s4"><div class="chart-hd"><h3>Latency</h3><span class="now" id="nowLat"></span></div><div id="chartLat"></div></section>
+    <section class="s4"><div class="chart-hd"><h3>Matches</h3><span class="now" id="nowFlow"></span></div><div id="chartFlow"></div></section>
   </div>
 
-  <div class="grid g3">
-    <div class="panel">
-      <h2>Patient–trial pairs</h2>
-      <div class="row" style="gap:18px;margin-bottom:8px">
-        <div><div class="muted small">Ruled out</div><div style="font-size:26px;font-weight:650;color:var(--out)" class="num" id="pOut">–</div><div class="muted small" id="pOutS"></div></div>
-        <div><div class="muted small">Candidates</div><div style="font-size:26px;font-weight:650;color:var(--cand)" class="num" id="pCand">–</div><div class="muted small" id="pCandS"></div></div>
-      </div>
-      <div class="small muted" style="margin-bottom:4px">Candidates by items left to confirm</div>
-      <div id="pBuckets"></div>
-      <table class="mt small"><tbody id="pBucketTable"></tbody></table>
-      <div class="small mt" id="pAnsNote"></div>
-    </div>
-    <div class="panel">
-      <h2>Throughput per micro-batch <span class="muted small" id="tpNote"></span></h2>
-      <div id="chartRate"></div>
-      <h3 style="margin-top:4px">Kafka → PostgreSQL latency per batch (ms)</h3>
-      <div id="chartLat"></div>
-    </div>
-    <div class="panel">
-      <h2>Last simulated month <span class="muted small" id="mRange"></span></h2>
-      <div id="month"></div>
-    </div>
+  <div class="g12">
+    <section class="sec s8 feedcol" aria-labelledby="hFeed">
+      <div class="hd"><h2 id="hFeed">Changes</h2>
+        <div class="filters" id="filters"></div></div>
+      <div id="feed"></div>
+    </section>
+    <aside class="sec s4 side secondary" aria-label="Trials and model decisions">
+      <h3>Top trials by candidates</h3>
+      <ul class="mini" id="topTrials"><li><span class="sk" style="width:80%"></span></li><li><span class="sk" style="width:60%"></span></li></ul>
+      <h3 class="mt2">Recently decided by model <span id="byModelStub"></span></h3>
+      <ul class="mini" id="byModel"><li><span class="sk" style="width:70%"></span></li></ul>
+    </aside>
   </div>
 
-  <div class="panel mt">
-    <div class="row" style="justify-content:space-between">
-      <h2 style="margin:0">Live feed: latest status changes and the record that caused them</h2>
-      <span class="small muted">newest first · <a href="/patient">open a patient</a></span>
-    </div>
-    <div class="tbl-wrap">
-      <table class="feed mt">
-        <thead><tr><th>Sim. time</th><th>Patient</th><th>Trial</th><th>Change</th><th>Caused by</th><th class="hide-narrow">Criteria</th></tr></thead>
-        <tbody id="feed"><tr><td colspan="6" class="empty">loading…</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-  <div class="foot">Updates by polling <code>/api/dashboard</code> every 2 s (paused while the tab is hidden); the page redraws only when a new micro-batch has been committed. Source schema: <span id="schema">–</span>.</div>
+  <section class="sec secondary" aria-labelledby="hMonth">
+    <div class="hd"><h2 id="hMonth">Last simulated month</h2><span class="aside mono" id="mRange"></span></div>
+    <div id="month"></div>
+  </section>
 </main>
 <script src="/static/common.js"></script>
+<script src="/static/tryit.js"></script>
 <script src="/static/dashboard.js"></script>
 </body>
 </html>

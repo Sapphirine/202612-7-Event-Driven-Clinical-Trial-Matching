@@ -3,27 +3,29 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Trial Matching Query</title>
+<meta name="description" content="Trials of the rule set: criteria, the rules they became, candidate patients; and registry statistics.">
+<title>Trials - Trial matching</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='none' stroke='%230a62d0' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="preload" href="/static/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
 <main>
-  <div class="tabs">
-    <button id="tabTrials" class="on">Trials and candidates</button>
-    <button id="tabRegistry">Registry (613K trials)</button>
-  </div>
+  <div class="head"><h1>Trials</h1>
+    <div class="tabs" role="tablist" style="margin:0 0 0 12px;border:0">
+      <button type="button" id="tabTrials" class="on" role="tab">Rule set <span class="c" id="tCount"></span></button>
+      <button type="button" id="tabRegistry" role="tab">Registry</button>
+    </div></div>
 
-  <div id="viewTrials" class="grid g-side">
-    <aside>
-      <div class="panel">
-        <h2>Trials with converted rules <span class="muted small" id="tCount"></span></h2>
-        <input type="search" id="tq" placeholder="Filter by NCT id, title or disease…" autocomplete="off">
-        <div class="scroll mt" style="max-height:calc(100vh - 220px)">
-          <table class="small"><thead><tr><th>Trial</th><th class="right">Cand.</th><th class="right">Out</th></tr></thead><tbody id="tlist"><tr><td colspan="3" class="empty">loading…</td></tr></tbody></table>
-        </div>
+  <div id="viewTrials" class="g12">
+    <aside class="s3" aria-label="Trials">
+      <div class="searchbox"><input type="search" id="tq" placeholder="Filter trials" aria-label="Filter by NCT id, title or disease" autocomplete="off"><kbd>/</kbd></div>
+      <div id="byDisease" class="mt"></div>
+      <div class="scroll mt" style="max-height:calc(100vh - 150px)">
+        <table class="small"><thead><tr><th>Trial</th><th class="num">Cand.</th><th class="num">Out</th></tr></thead><tbody id="tlist"><tr><td colspan="3"><span class="sk" style="width:70%"></span></td></tr><tr><td colspan="3"><span class="sk" style="width:50%"></span></td></tr></tbody></table>
       </div>
     </aside>
-    <section id="trial"><div class="panel"><div class="empty">Pick a trial on the left.</div></div></section>
+    <section class="s9" id="trial" aria-live="polite"><div class="sk skblock" style="height:160px"></div></section>
   </div>
 
   <div id="viewRegistry" style="display:none"></div>

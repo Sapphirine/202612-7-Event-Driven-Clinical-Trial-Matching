@@ -3,26 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Trial Matching Patient</title>
+<meta name="description" content="One synthetic patient: every trial they are matched against, why, and what changed it.">
+<title>Patients - Trial matching</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='none' stroke='%230a62d0' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="preload" href="/static/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
 <main>
-  <div class="grid g-side">
-    <aside>
-      <div class="panel">
-        <h2>Find a patient</h2>
-        <input type="search" id="q" placeholder="Patient id (first characters)…" autocomplete="off" spellcheck="false">
-        <div class="small muted" id="listTitle" style="margin:8px 0 4px">Suggested: candidates that were ruled out by a new record</div>
-        <table class="small"><tbody id="plist"><tr><td class="empty">loading…</td></tr></tbody></table>
-      </div>
+  <div class="head"><h1>Patients</h1>
+    <span class="legend-line small secondary" id="legend"></span></div>
+  <div id="tryit"></div>
+  <div class="g12">
+    <aside class="s3" aria-label="Find a patient">
+      <div class="searchbox"><input type="search" id="q" placeholder="Search patient id" aria-label="Search patient id" autocomplete="off" spellcheck="false"><kbd>/</kbd></div>
+      <p class="tiny faint" id="listTitle" style="margin:12px 0 4px">Suggested</p>
+      <div class="scroll" style="max-height:calc(100vh - 160px)"><table class="plist small"><tbody id="plist"><tr><td><span class="sk" style="width:60%"></span></td></tr><tr><td><span class="sk" style="width:80%"></span></td></tr><tr><td><span class="sk" style="width:50%"></span></td></tr></tbody></table></div>
     </aside>
-    <section id="content">
-      <div class="panel"><div class="empty">Pick a patient on the left.</div></div>
+    <section class="s9" id="content" aria-live="polite">
+      <div class="empty">&hellip;</div>
     </section>
   </div>
 </main>
 <script src="/static/common.js"></script>
+<script src="/static/tryit.js"></script>
 <script src="/static/patient.js"></script>
 </body>
 </html>
