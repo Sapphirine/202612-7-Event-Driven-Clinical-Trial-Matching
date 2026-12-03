@@ -1,6 +1,6 @@
 # Roadmap
 
-Written on 2026-11-24 (Tuesday). Updated the same day with the measured results of layers 0, 1, 1.5 and 3, the web pages, the judging service, asynchronous answers, the full conversion, the full-rule replay (R5), and the Haiku judge measurements (thinking off and thinking on); with the team's decisions of November 25; with the measured results of streaming with the full rules and of the batch wrap-up channel; with streaming over all patients and judging the pairs with ≤2 items left across all patients (November 28); with the paid TREC 2021 ranking run (November 29); with the registry-wide Experiments 6 and 4 (December 1); with Experiment 2 on the full rule set and the trial update consumer (December 1); with the trial update streaming path, the TREC 2021 scoring analysis and the demo bundle (December 1); and with the conversion of the trial-update texts and the Experiment 4 agreement checks and registry subsample labelling (December 2). The research content is in [research_plan.md](research_plan.md).
+Written on 2026-11-24 (Tuesday). Updated the same day with the measured results of layers 0, 1, 1.5 and 3, the web pages, the judging service, asynchronous answers, the full conversion, the full-rule replay (R5), and the Haiku judge measurements (thinking off and thinking on); with the team's decisions of November 25; with the measured results of streaming with the full rules and of the batch wrap-up channel; with streaming over all patients and judging the pairs with ≤2 items left across all patients (November 28); with the paid TREC 2021 ranking run (November 29); with the registry-wide Experiments 6 and 4 (December 1); with Experiment 2 on the full rule set and the trial update consumer (December 1); with the trial update streaming path, the TREC 2021 scoring analysis and the demo bundle (December 1); with the conversion of the trial-update texts and the Experiment 4 agreement checks and registry subsample labelling (December 2); and with the web check on real answers and during a live replay (December 3). The research content is in [research_plan.md](research_plan.md).
 
 ## Progress on day one (2026-11-24)
 
@@ -36,8 +36,9 @@ Within one day we had the following:
   - A read-only FastAPI service, bound only to 127.0.0.1:8893, with the database connection set to read-only. Three pages: dashboard (auto-refresh every 2 seconds), patient page, query page (trials and candidates + trial registry statistics).
   - A (patient, trial) pair has only two possible labels on the pages: "ruled out" and "candidate, N items left to confirm". For a ruled-out pair you can see which record, which value, and the threshold it was compared against.
   - Speed: measured on the real streaming results for all 22,901 patients (3 simulated years at demo speed). Apart from the dashboard's first computation at 173 milliseconds, every call is within 50 milliseconds at the 95th percentile.
-  - **Not verified**: the dashboard's auto-refresh has not yet been watched while streaming is actually running; it has only unit tests.
-  - **The model answers now shown on the pages come from a stub (`stub-v1`), not a real large model.** Every stub answer on the pages is marked "TEST ANSWER · NOT A MODEL", and every page has a yellow warning bar at the top.
+  - Stub answers (`stub-v1`, in the older schemas) are marked "TEST ANSWER · NOT A MODEL" on the pages, with a yellow warning bar at the top.
+  - **Checked on December 3** ([results/08_web.md](results/08_web.md) Section 8): on `stream_judge_1000` (real Haiku answers, rules `full_a_conv3`) every endpoint matched SQL on the values checked and no call took over 1 s (patient detail at most 89 ms, after pair details were moved to their own endpoint); during a live replay of 1,000 patients at 200 events/s for 360 s the dashboard data changed 125 times over 226 polls (median every 2.5 s), Kafka-to-commit median 4.7 s, 0 errors, cumulative numbers never went backwards. Serving such a schema needs `--rules full_a_conv3`. On this laptop PostgreSQL now runs on host port 15434 ([setup/02_runtime.md](setup/02_runtime.md) Section 10).
+  - **Not verified**: real model answers arriving during a live run (no model was called in the live replay), macOS, several viewers at once, more than 1,000 patients or more than 200 events/s with the pages open.
 - **On November 24 we set the translation scope: option A.** Full translation of the first five diseases; the three cancers sampled only (about US$19 at the measured batch unit price).
 - **The large-model judging service and asynchronous answers were built on November 24** (details in [results/06_judging.md](results/06_judging.md), [results/07_async_judging.md](results/07_async_judging.md)):
   - TrialGPT expert-label test set (545 criteria): local only 72.1%, cloud only 84.2%. Escalating by confidence does not work. Reviewing only the local answers that "would rule the patient out" gives 1.3% wrong rule-outs and hands over only 11.4%, but "wrongly says met" is still 16.7%.
@@ -242,7 +243,8 @@ Do this layer first, then go back to the remaining full translation and classifi
 - [x] Baseline counters: B1, B2, B3, three caching modes, cascade on/off; real runs on 300 patients, all counts match
 - [x] Wire "one step per patient" into Spark's stateful operator (state API v2, RocksDB state, event-time timers)
 - [x] Run metrics written to the database: per micro-batch throughput, time per stage, latency, number of large-model requests needed (`batch_metrics`); cost to be added once the judging service is connected
-- [x] First version of the backend API and dashboard (read-only FastAPI, 127.0.0.1:8893). Auto-refresh has not yet been watched while streaming runs
+- [x] First version of the backend API and dashboard (read-only FastAPI, 127.0.0.1:8893)
+- [x] Web check on real answers (`stream_judge_1000`, rules `full_a_conv3`) and auto-refresh watched during a live replay of 1,000 patients at 200 events/s (December 3, [results/08_web.md](results/08_web.md) Section 8). Real answers arriving live were not seen (no model called in that run)
 
 ### Layer 4: experiments and web (December 5 to 8)
 
@@ -269,7 +271,7 @@ Do this layer first, then go back to the remaining full translation and classifi
 ### Layer 5: demo (December 9 to 11)
 
 - [ ] Fix the demo flow and walk through it in full three times. The demo uses "ruled out / candidate (N items left to confirm)" and does not promise "fully eligible": most trials have criteria that records cannot decide. The focus is showing how one trial's candidate list changes month by month (Zihan Deng: demo script; Wentao Li: demo pages)
-- [ ] Demo on the Mac: the bundle tool (`scripts/demo_bundle.py`) and the setup note ([setup/05_demo_on_mac.md](setup/05_demo_on_mac.md)) are written, with unit tests; the first real export is not yet run, and nothing is yet exercised on macOS (Wentao Li)
+- [ ] Demo on the Mac: the bundle tool (`scripts/demo_bundle.py`) and the setup note ([setup/05_demo_on_mac.md](setup/05_demo_on_mac.md)) are written, with unit tests; the first real export is not yet run, and nothing is yet exercised on macOS (Wentao Li). For the live segment: never run `jobs/07_replay_to_kafka.py topics --recreate` on the Windows laptop, it empties the default topics that hold the recorded runs; only on a machine whose topics hold nothing we need
 - [ ] Prepare a screen recording to use if something goes wrong live
 - [ ] Slides and script for the class presentation
 - [ ] Presentation notes (each member for their own part): what each module does, why it is done this way, likely questions
