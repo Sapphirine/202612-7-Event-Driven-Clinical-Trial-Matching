@@ -79,6 +79,14 @@ ANSWER = "judge_answer"
 VIEW_REQUEST = "view_request"
 NO_TS_KINDS = (ANSWER, VIEW_REQUEST)   # control messages: null event time, never late
 
+# Records sent by the live demo controls (``ctm.stream.demo_inject``) carry event ids with this prefix. They are
+# ordinary events for the engine; the operator only additionally writes a trace row for them (``event_traces``).
+DEMO_EVENT_PREFIX = "demo-"
+
+
+def is_demo_event(e: Mapping[str, Any]) -> bool:
+    return str(e.get("event_id") or "").startswith(DEMO_EVENT_PREFIX)
+
 
 def encode_view_request(patient_id: str, criterion_id: str, facts_hash: str, as_of: int | None
                         ) -> tuple[bytes, bytes]:

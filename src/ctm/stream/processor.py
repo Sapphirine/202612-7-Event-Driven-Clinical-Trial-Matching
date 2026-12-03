@@ -50,6 +50,14 @@ Judge answers (``ProcessorConfig.async_judge``)
 * Every answer is logged (output rows ``kind = "answer"``): outcome (applied | stale | duplicate |
   untracked), the number of bursts applied before it (``after_bursts``), the clock (``ts``) and its group.
   That log is the schedule with which the offline replay reproduces the stream (jobs/06 ``--judge schedule``).
+
+Demo traces
+-----------
+A burst that contains a record sent by the live demo controls (event id prefix ``demo-``,
+``ctm.stream.messages.DEMO_EVENT_PREFIX``) additionally gets one output row ``kind = "trace"``: how many
+criteria the dependency index selected for the burst's keys (of all criteria, and of the patient's tracked
+ones), how many evaluations ran, the status changes and the judge requests the burst caused, and the wall
+time. The step itself is the same call as for every other burst; other bursts get no trace row.
 """
 
 from __future__ import annotations
@@ -66,7 +74,7 @@ from ctm.replay.rulesets import load_ruleset
 from ctm.state import to_epoch
 
 from .config import ProcessorConfig, repo_path
-from .messages import burst_complete
+from .messages import burst_complete, is_demo_event
 from .session import (Outputs, TracingStepContext, finish_session, next_wakeup, pair_summaries,
                       start_session)
 
@@ -195,6 +203,7 @@ class KeyProcessor:
         self.ctx = ctx or build_context(cfg)
         self.horizon = to_epoch(cfg.horizon) if cfg.horizon else None
         self.pure = cfg.step_mode == "pure"
+        self._traces: list[dict] = []   # demo traces of the current call (see "Demo traces" above)
 
     # -- entry points ---------------------------------------------------------
 
@@ -203,6 +212,7 @@ class KeyProcessor:
         (``kind == "judge_answer"``). With ``_off`` (Kafka offset) they are taken in offset order;
         without it, events are taken in (ts, event_id) order and answers after them."""
         t0 = time.perf_counter()
+        self._traces = []
         wm_s = self._wm(watermark_ms)
         extra = Counter()
         views = [x for x in items if x.get("kind") == VIEW_KIND]
@@ -261,6 +271,7 @@ class KeyProcessor:
     def on_timer(self, pid: str, env: Envelope | None, watermark_ms: int) -> Result:
         """The key's event-time timer expired (watermark passed it)."""
         t0 = time.perf_counter()
+        self._traces = []
         if env is None:
             return Result(None, [], None)
         wm_s = self._wm(watermark_ms)
@@ -295,7 +306,10 @@ class KeyProcessor:
                 extra["late_bursts"] += 1
                 extra["late_events"] += len(b)
             nb += 1
+            probe = self._trace_begin(s, b) if any(is_demo_event(e) for e in b) else None
             s.burst(b)
+            if probe is not None:
+                self._traces.append(self._trace_end(s, probe, b))
             extra["bursts"] += 1
             extra["events_in"] += len(b)
             if by_timer:
@@ -345,6 +359,52 @@ class KeyProcessor:
             extra["answer_outcome_" + o] += 1
             log.append({"answer": c, "after_bursts": nb, "at": s.clock(), "outcome": o, "kts": a.get("_kts"),
                         "off": a.get("_off"), "grp": g})
+
+    # -- demo traces (read-only bookkeeping around one burst) --------------------
+
+    def _trace_begin(self, s, burst: list[dict]) -> dict | None:
+        """Before a burst with a demo record: what the dependency index selects for the burst's keys."""
+        eng = s.eng
+        if eng is None:  # pure mode: no engine kept between bursts, no trace
+            return None
+        from ctm.rules.keys import event_key
+
+        keys = set()
+        for e in burst:
+            try:
+                keys.add(event_key(e))
+            except (KeyError, ValueError):
+                continue
+        tracked = eng._tracked_cids.get(s.pid, set())
+        if "demo:death" in keys:
+            selected = set(tracked)
+        else:
+            selected = set()
+            for k in keys:
+                selected |= self.ctx.index.lookup(k)
+        return {"t0": time.perf_counter(), "keys": sorted(keys), "selected_index": len(selected),
+                "selected_tracked": len(selected & tracked), "tracked": len(tracked),
+                "evals0": eng.counters.criterion_evaluations, "changes0": len(s.out.changes),
+                "judge0": len(s.tr.judge)}
+
+    def _trace_end(self, s, p: dict, burst: list[dict]) -> dict:
+        eng = s.eng
+        reqs = []
+        for it in s.tr.judge[p["judge0"]:]:
+            extra = it[6] if len(it) > 6 else {}
+            reqs.append({"nct_id": it[1], "criterion_id": it[2], "facts_hash": it[5],
+                         "request_id": extra.get("request_id")})
+        changes = [{"nct_id": c.get("nct_id"), "from_status": c.get("from_status"), "to_status": c.get("to_status"),
+                    "from_blocking": c.get("from_blocking"), "to_blocking": c.get("to_blocking"),
+                    "criteria": c.get("criteria")} for c in s.out.changes[p["changes0"]:]]
+        demo = [e for e in burst if is_demo_event(e)]
+        return {"event_id": str(demo[0]["event_id"]), "event_ids": [str(e["event_id"]) for e in demo],
+                "ts": int(burst[0]["ts"]), "at": round(time.time(), 3), "keys": p["keys"],
+                "rules_total": len(self.ctx.index.criteria), "selected_index": p["selected_index"],
+                "selected_tracked": p["selected_tracked"], "tracked": p["tracked"],
+                "evaluations": eng.counters.criterion_evaluations - p["evals0"], "changes": changes,
+                "requests": reqs, "step_us": int((time.perf_counter() - p["t0"]) * 1e6),
+                "kafka_offset": demo[0].get("_off"), "kafka_ts": demo[0].get("_kts")}
 
     # -- internals ------------------------------------------------------------
 
@@ -432,6 +492,13 @@ class KeyProcessor:
         if pend:
             want.append((int(pend[0]["ts"]) + 1) * 1000)
         timer_ms = min(want) if want else None
+        for tr in self._traces:  # demo records only (see "Demo traces")
+            rows.append({"kind": "trace", "patient_id": pid, "src": src, "seq": seq, "ts": tr["ts"],
+                         "event_id": tr["event_id"], "payload": json.dumps(tr, separators=(",", ":"))})
+            seq += 1
+        if self._traces:
+            extra["demo_traces"] += len(self._traces)
+        self._traces = []
         c = out.counters
         c.update(extra)
         c["pair_rows"] += n_pairs

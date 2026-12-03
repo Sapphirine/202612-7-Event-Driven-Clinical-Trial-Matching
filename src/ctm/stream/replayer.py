@@ -171,6 +171,12 @@ class Replayer:
     window_end: str = WINDOW_END         # final tick when the plan has no upper bound
     log:Callable[[str], None] = print
     log_every_s: float = 10.0
+    # Live demo (ctm.stream.demo_inject): ``on_second(last_ts)`` is called between two seconds of the replay (every
+    # event of second ``last_ts`` is produced, none of the next one), so a record produced there with ``ts = last_ts``
+    # sits in time order in the log. ``should_stop()`` is checked at the same place; True stops like max_messages
+    # (flush, position saved). Both None: no change.
+    on_second: Callable[[int | None], None] | None = None
+    should_stop: Callable[[], bool] | None = None
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     stats: dict = field(default_factory=dict)
@@ -223,6 +229,8 @@ class Replayer:
             if self.tick_every and next_tick is None:
                 next_tick = (ts // self.tick_every + 1) * self.tick_every
             if ts != cur_ts:  # a new second: pacing, ticks, flush points sit between seconds
+                if self.on_second is not None:
+                    self.on_second(cur_ts if cur_ts is not None else pos.last_ts)
                 if next_tick is not None and ts > next_tick:
                     while next_tick + self.tick_every < ts:
                         next_tick += self.tick_every
@@ -249,6 +257,8 @@ class Replayer:
                     stop_why = "max_messages"
                 elif self.pacer is not None and self.pacer.due(pos.sent - sent_at_start) is None:
                     stop_why = "end of the rate schedule"
+                elif self.should_stop is not None and self.should_stop():
+                    stop_why = "stop requested"
                 if stop_why:
                     self.producer.flush()
                     pos.ym, pos.row = ym, i

@@ -1,0 +1,259 @@
+# Live demo: the pipeline running, with records sent from the page
+
+Written 2026-12-03. On stored data nothing moves on the pages, and the model answers were made in bulk
+days earlier. This note describes the live mode: the 1,000-patient sample replayed through Kafka and Spark
+while the pages watch, records sent by hand from the page, and text-criterion questions answered while
+the stream runs. Everything here ran on the Windows laptop (section 6); nothing has run on a Mac yet.
+
+## 1. Start and stop
+
+```powershell
+.venv\Scripts\python.exe scripts\demo_live.py start          # prints http://127.0.0.1:8893/ when ready
+.venv\Scripts\python.exe scripts\demo_live.py status         # processes, producer position, GET /api/pipeline
+.venv\Scripts\python.exe scripts\demo_live.py stop           # ends everything start started, checks nothing is left
+.venv\Scripts\python.exe scripts\demo_live.py reset          # after stop: drops what start created
+```
+
+`start` options: `--port` (default 8893), `--rate` events per second (default 200), `--minutes` of replay
+(default 60, at least 20; the whole ten years take about 66 minutes at 200 per second), `--judge stub|off`.
+`start` can be run again at any time: each step that is already done or running is skipped. If the port is
+taken by any program other than the web service `start` itself started, `start` refuses with "port N is in
+use by another program; use --port" and changes nothing.
+
+| Step | What `start` does | First start | Later starts |
+|---|---|---|---|
+| checks | `ctm-kafka` and `ctm-postgres` up, no other Spark job, the port free, at least 90 GiB free on the data drive | yes | yes |
+| topic | `patient-events-live`, one partition | created | kept |
+| starting state | `jobs/08_stream_match.py init-state` for the 1,000-patient sample, rules `full_a_conv3`, async judging, no fact views, latest requests only, schema `stream_live` | about 50 s | kept |
+| stream | container `ctm-stream-live`: one Spark job, `SPARK_DRIVER_MEMORY=4g`, `local[8]`, 48 state partitions, at most 50,000 messages per batch, trigger "0 seconds" | started | resumes from its checkpoint |
+| tick | one second before the replay window, after batch 0 | sent | not again |
+| producer | `demo_live.py produce`: the replay at `--rate` events per second; also hands demo records into the topic (section 3) | started | continues from its saved position |
+| judge | `scripts/demo_live_judge.py --mode stub` (section 4) | started | started if not running |
+| web | `jobs/12_serve.py --schema stream_live --events-schema web_dev --rules full_a_conv3 --topic patient-events-live --demo-controls --port <port>`; waits until the scenarios are computed | started | started if not running |
+
+The names are fixed: schema `stream_live`, topic `patient-events-live`, run folder and checkpoint `live`.
+`stop` writes stop files for the producer and the judge, ends the process trees that `start` recorded,
+stops the stream after its running batch (`docker kill --signal TERM`), and then checks that none of them is
+left. `reset` (only after `stop`) drops schema `stream_live`, deletes topic `patient-events-live`, removes the
+run folder `live` and the runtime files under `data/processed/demo_live/`; measurement records in
+`data/processed/demo_live/measurements/` stay. No other schema, topic or checkpoint is touched.
+
+Logs: `data/processed/demo_live/logs/{stream,producer,judge,api}.log`.
+
+## 2. What the page can show
+
+`GET /api/pipeline` (always available, read-only, cached for about one second):
+
+| Block | Fields | Source |
+|---|---|---|
+| `mode` | `live` while batches are committed (the newest less than 30 s old), else `stored` | `batch_metrics` |
+| `kafka` | `topic`, `end_offset`, `read_offset`, `lag` | Kafka high watermark; the newest batch's end offset |
+| `stream` | `batch_id`, `batch_events`, `batch_ms`, `committed_at`, `events_per_s` (last 60 s) | `batch_metrics` |
+| `store` | `schema`, `pairs`, `last_write_at` | `pair_status`, `batch_metrics` |
+| `judge` | `mode` (`off`, `stub`, `live`), `model`, `pending`, `answered_last_min`, `spent_usd`, caps, `stop_reason` | the judge worker's status file; `judge_tasks` |
+
+A block the service cannot read is `null`.
+
+Demo controls exist only with `--demo-controls` (`start` sets it). Without the flag the three routes below
+answer 404 and the service is exactly as read-only as before.
+
+- `GET /api/demo/scenarios`: one object per scenario with the keys `id`, `kind` (`rule_out`, `fewer_items`,
+  `model_question`), `patient_id`, `nct_id`, `title`, `description`, `checked_at_sim`, and
+  - `record`: `{type, label, code_system, code, value, unit}`; `type` is `diagnosis`, `drug`, `procedure`,
+    `visit` or `lab`; `label` is one short name (the first alternative of the rule's concept, without
+    parentheses); `value` and `unit` only for a lab;
+  - `expect`: `{from_status, to_status, from_items_left, to_items_left, criterion_id, criterion_text}`. The
+    statuses are the raw values (`eligible`, `possible`, `ineligible`); for `model_question` the pair keeps its
+    status and the effect is the question for `criterion_id`.
+
+  `title` and `description` use the page's words ("Candidate", "Ruled out", "items left to confirm").
+- `POST /api/demo/events {scenario_id}`: sends the scenario's record; returns `{event_id, produced_at, offset, ts,
+  scenario_id, patient_id, nct_id, title, description, replaced}`. It writes one Kafka record and nothing to the
+  database.
+- `GET /api/trace/{event_id}`: `{event_id, scenario_id, patient_id, nct_id, stages: [{name, at, detail}],
+  batch_id, batch_events, offset_first, offset_last, step_ms, rules_selected_tracked, n_status_changes,
+  n_model_questions, rules_checked, rules_selected_by_index, rules_total, evaluations, status_changes,
+  model_questions, consequence: {promised, happened, detail}, timings}`. Stages: produced, read by Spark (batch
+  and offsets), evaluated (rules the dependency index selected, of all rules, and the evaluations run),
+  committed, and per model question: asked, answered, applied. The plain number fields are `null` until the
+  stream has read the record. `criteria` (in `status_changes[]`, `consequence.promised` and
+  `consequence.detail`) is always a list of criterion ids.
+
+Every time in these routes and in `GET /api/pipeline` is ISO 8601 UTC with milliseconds and a `Z`, for
+example `2026-12-03T20:12:37.512Z`; simulated times (`checked_at_sim`, `ts`, `status_changes[].ts`) use the
+same format.
+
+### Scenarios
+
+Nothing is hard-coded. When the service starts, a background thread (`ctm.stream.scenarios`):
+
+1. takes up to 30 patients of `stream_live` with at least two candidate pairs (fewest items left first);
+2. rebuilds each patient's state offline with the stream's own code: the starting state from the history,
+   then every replayed event up to the producer's current simulated time, then the clock moved there;
+3. makes candidate records from the criteria of the patient's candidate trials: a code the criterion reads
+   (diagnosis, drug, procedure, visit type) or a lab value just inside or outside its bounds; pending items of
+   the pairs with the fewest items left first, then exclusion rules;
+4. applies each candidate record to a copy of the state and keeps it if a candidate pair is ruled out
+   (`rule_out`), keeps fewer items left (`fewer_items`), or a text criterion of a pair that is still a
+   candidate gets new facts and so a question for the model (`model_question`);
+5. keeps one scenario per kind and patient, two patients per kind (six scenarios), and leaves out records that
+   cannot fit the patient (pregnancy for a male patient and the like).
+
+The replay moves about one simulated day per second, so a record that ruled a pair out two minutes ago may do
+nothing now (the patient was ruled out by his own records meanwhile, or a time window closed). Therefore every
+scenario is checked again just before it is sent, at the then current simulated time. If it no longer holds,
+another record of the same kind is searched for the same patient and sent instead (the answer says
+`replaced: true`); if there is none, the request is refused (409) and the scenario leaves the list. The list
+is also re-checked every 60 s in the background.
+
+## 3. How a demo record stays inside the stream's ordering rules
+
+The topic has one partition. Spark drops a row whose event time is below the watermark (the newest event
+time of earlier batches minus 1 s); a burst (one patient, one second) is applied once `burst_n` messages of it
+arrived. A record stamped with an older time than records already in the topic can be dropped as late; one
+stamped later than the replay moves the watermark ahead, and the replay's own next events are then dropped.
+
+So the web service does not write the record itself. It hands it to the paced producer (a request file in
+`data/processed/demo_live/inject/`), and the producer writes it **between two seconds of the replay**, stamped
+with the second whose events were all just sent, as a burst of one with an event id `demo-...`. In the log it
+sits where an event of that second would: everything before it has an event time not after it, everything after
+it not before it. It is never late and never moves the watermark past the replay. The producer waits for
+Kafka's acknowledgement and returns the offset; the request takes about 0.1 s plus the check of section 2.
+If the producer is not running (the replay has ended), nothing else writes events, so the service stamps the
+record with the last replayed second and writes it itself.
+
+## 4. Judging while the stream runs
+
+`scripts/demo_live_judge.py` (logic in `ctm.judge.live`) asks pending text-criterion questions one at a time
+with ordinary (non-batch) calls and sends each answer back through the same path as the bulk drain
+(`judge_tasks`, an answer message on the patient's key, `judge_deliveries`); the stream applies it and records
+it in `judge_answers`.
+
+- Order: questions raised by demo records first (the newest record first, its promised criterion first), then
+  candidate pairs with the fewest items left.
+- Speed for the demo. A question needs two trips through the stream: the fact view (the worker asks the
+  stream for the facts behind the criterion) and the answer. To keep the promised question short:
+  - when a model-question record is sent, the web service probes it once more at the record's real second
+    and logs the facts hash the stream will give the promised question; the worker reads the log every
+    0.25 s and asks for that fact view at once. The view request follows the record in the same partition,
+    so the stream usually answers it in the same micro-batch as the record;
+  - the worker never waits for fact views inside a step: it asks what has a view and takes the rest later;
+  - between look-ups it checks every 0.25 s for a new demo record, a new demo trace, or a demo question's
+    fact view coming back, and a running step stops after its current question when one shows up;
+  - each answer is sent to the stream as soon as it is stored.
+- A question is a (criterion, facts hash) pair and is never asked twice: the key is written to
+  `asked_<mode>.jsonl` before the call, and answered tasks are not selected again.
+- `--mode stub` (default, and what `start` runs): no model call and no cost; the answer is the deterministic
+  stub verdict, model `stub-live-v1`, evidence "stub verdict ... (no model call)". The pages mark every
+  `stub*` model as a stub.
+- `--mode live`: Claude Haiku 5.5 with the settings of the stored runs (adaptive thinking, effort low,
+  max_tokens 2000, the same prompt version, the no-facts shortcut), through the spend ledger's guard.
+- Caps: `--max-usd` (default 0.50; more than 1.00 is refused, with no override), `--max-requests` (default
+  300 model calls), `--rate` (default 1 call per second). The spent amount plus the next call's worst case
+  must stay within `--max-usd`; the ledger guard is also set to the ledger total at start plus `--max-usd`.
+  At the first cap reached the worker stops and says why in `GET /api/pipeline` (`judge.stop_reason`).
+- Questions whose facts are empty take the no-facts shortcut (no call) and do not count toward the caps.
+
+### Cost of live judging (not run)
+
+Tokens per question from the stored runs (judge ledger, purpose `judge:bridge`, 171,623 requests with the same
+prompt and settings): uncached input 649, cached system prompt 767, output 318 (95th percentile 620, largest
+1,507). Haiku 5.5 ordinary prices per million tokens: input 0.10, cache read 0.01, output 0.50 (the Batch API
+used for the stored runs is half of that).
+
+| | per question | 4-minute demo (at most 240 calls at 1 per second) | one rehearsal (same length and caps) |
+|---|---|---|---|
+| expected (mean tokens) | US$0.00023 | US$0.056 | US$0.056 |
+| 95th-percentile output | US$0.00038 | US$0.092 | US$0.092 |
+| worst case (every call uses max_tokens 2000) | US$0.00114 | US$0.27 | US$0.27 |
+
+The cache write of the system prompt (once per five minutes) adds about US$0.0001. With the default caps
+(300 calls, US$0.50) one run can never spend more than US$0.34 (300 x the worst case), and the guard stops it
+at US$0.50 in any case. A demo plus one rehearsal is expected at about US$0.11 and is at most US$0.55.
+
+Command (from the repository folder, with the live demo started; `.env` must hold the API key):
+
+```powershell
+.venv\Scripts\python.exe scripts\demo_live_judge.py --mode live --max-usd 0.50 --max-requests 240 --rate 1 --max-minutes 5
+```
+
+`start` runs the stub judge; stop it first (create `data\processed\demo_live\judge.stop`, wait for the status
+to say stopped, delete the file) and then start the live one.
+
+## 5. What was added to the stream for the traces
+
+The matching behaviour is unchanged. Additions, all limited to records whose event id starts with `demo-`:
+
+- `ctm.stream.processor`: before and after applying a burst that holds a demo record, it notes the record's
+  dependency keys, how many criteria the dependency index selects for them (and how many of those belong to
+  trials the patient is tracked for), the evaluations run, the status changes and judge requests the burst
+  made, and the time spent; one `trace` output row per such burst (before the batch's stat row).
+- `ctm.store` (`schema.sql`, `staging.py`): table `event_traces` and its staging table; trace rows are merged
+  in the same transaction as the batch. Schemas made before have no such tables and are not affected.
+- `ctm.stream.replayer.Replayer`: two optional hooks, `on_second` (between two seconds) and `should_stop`.
+
+## 6. Measured on this laptop (stub judge)
+
+Windows 11 laptop, Docker Desktop WSL 2 backend, 1,000-patient sample, rules `full_a_conv3` (27,331 rules),
+replay at 200 events per second, stub judge at one question per second. `scripts/demo_live.py check`
+sends every scenario in turn (one record every 70 s), samples `GET /api/pipeline` and the containers every
+10 s, and writes `data/processed/demo_live/measurements/check_<time>.json` and `series_<time>.jsonl`.
+
+| | Run 1 (16 min, 6 records) | Run 2 (10 min, 6 records) |
+|---|---|---|
+| `POST /api/demo/events`, including the check of the record | 0.5 to 1.6 s | 0.4 to 3.0 s |
+| record produced to its batch committed | 5.0 to 9.6 s | 6.5 to 10.2 s |
+| promised effect happened | 6 of 6 | 6 of 6 |
+| rules selected by the dependency index (of 27,331) | 329 to 546 | 337 to 1,133 |
+| of them on trials the patient is tracked for | 234 to 479 | 240 to 909 |
+| criterion evaluations for the record | 160 to 381 | 167 to 612 |
+| batch time, median / 95th percentile / max | 4.9 / 6.8 / 9.0 s | 5.2 / 6.0 / 7.3 s |
+| Kafka lag (messages), median / max | 1,440 / 2,569 | 1,477 / 2,321 |
+| events per second, median / min | 200.9 / 178.5 | 199.8 / 184.7 |
+| `mode` was `live` | every sample | every sample |
+| Spark container memory, median / max | 9.1 / 9.7 GB | 9.7 / 10.0 GB |
+| memory available in the Docker VM, min | 4.3 GB | 3.9 GB |
+
+Model questions (run 2):
+
+- Each record raised 57 to 226 questions (one per text criterion whose facts changed, over all the patient's
+  tracked trials). The worker asks the record's own questions first, the promised criterion first.
+- Question asked to answer applied by the stream: 5.3 to 13.1 s (median per record 8.0 to 9.7 s); that is
+  the next one or two batches.
+- Latest run, with the ordering and early fact views of section 4 (same replay rate and stream settings),
+  two model-question records: the promised answer was applied 8.9 and 9.0 s after the record's commit (asked
+  1.5 and 1.7 s after it). That is close to the floor at 200 events per second: one micro-batch the answer
+  waits for plus the one that applies it, about 2 x 5 s.
+
+A record sent by hand from the page showed the same: produced to committed 7.2 s, the promised rule-out
+happened, 132 rules selected, 72 evaluations.
+
+Stopping and starting again: the web service was stopped and `start` run again while the replay continued;
+`start` skipped the stream, producer and judge and started only the web service. Then a full `stop` in the
+middle of the replay (after batch 461, simulated time 2022-07) and `start` again: the stream resumed from
+its checkpoint at the next offset (batch 462 started at offset 441,125, where batch 461 ended), the producer
+continued from its saved position, the first batch after the restart was committed 28 s after the stream container started, and
+the whole `start` took about 2.5 minutes, most of it the scenario search (108 s). Before and after the
+restart: no late bursts, no duplicates, no rows dropped by the watermark.
+
+### Known limits
+
+- A record whose facts hash cannot be predicted gets no early fact view; its promised answer then takes a
+  third batch, about 15 s.
+- At one question per second the rest of a record's questions take minutes; the page shows the first answers.
+- The replay moves about one simulated day per second. When the patient's own replayed records change the
+  facts again in the next batch, the record's question is out of date and is not asked; the trace shows it
+  as open.
+- A lower `--rate` would shorten the batches and so these times; not measured.
+
+## 7. Not verified
+
+- macOS: nothing in this note has run on a Mac. The Spark image sets `JAVA_HOME=/usr/lib/jvm/java-21`, a
+  link made at build time to the JDK folder of the build machine's architecture (`java-21-openjdk-amd64` or
+  `java-21-openjdk-arm64`); it was rebuilt and checked on amd64 only, and a first run on an arm64 Mac is still
+  needed.
+- The live model: `--mode live` has not been run; the cost table is an estimate from the stored runs' tokens.
+- More than 1,000 patients: the starting state, the scenario search (offline copies of up to 30 patients) and
+  the memory numbers are for the 1,000-patient sample only.
+- The pages: how they show these routes is described in [web.md](../web.md); they were not part of the
+  measurements above.

@@ -382,7 +382,6 @@ def initial_blob(ctx: TracingStepContext, record: Mapping[str, Any], history: li
         blob, changes = new_patient(ctx, record, history, as_of)
     finally:
         tr.phase = "replay"
-    pid = blob["engine"]["patient_id"]
     cohort = (blob["engine"]["state"].get("patient") or {}).get("cohort")
     out = Outputs()
     for c, n in zip(changes, tr.to_confirm):

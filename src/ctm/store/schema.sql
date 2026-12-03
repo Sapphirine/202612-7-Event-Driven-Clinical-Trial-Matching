@@ -329,6 +329,24 @@ CREATE UNLOGGED TABLE IF NOT EXISTS stg_views (
     n_facts      int,
     ord          int
 );
+-- Live demo traces: one row per burst that contained a record sent by the demo controls (event id prefix
+-- "demo-"); written in the batch transaction like status_changes. payload: the keys of the burst, criteria the
+-- dependency index selected (of all, of the patient's tracked ones), evaluations run, status changes and judge
+-- requests the burst caused, wall time (ctm.stream.processor, "Demo traces"). Other bursts write nothing here.
+CREATE TABLE IF NOT EXISTS event_traces (
+    batch_id    bigint NOT NULL,
+    patient_id  text NOT NULL,
+    src         char(1) NOT NULL,
+    seq         int NOT NULL,
+    event_id    text NOT NULL,
+    ts          timestamptz,                  -- simulated time of the burst
+    payload     jsonb,
+    PRIMARY KEY (batch_id, patient_id, src, seq)
+);
+CREATE INDEX IF NOT EXISTS event_traces_event ON event_traces (event_id);
+CREATE UNLOGGED TABLE IF NOT EXISTS stg_traces (LIKE event_traces INCLUDING DEFAULTS);
+ALTER TABLE stg_traces ADD COLUMN IF NOT EXISTS part int;
+
 CREATE UNLOGGED TABLE IF NOT EXISTS stg_stats (
     batch_id     bigint,
     part         int,

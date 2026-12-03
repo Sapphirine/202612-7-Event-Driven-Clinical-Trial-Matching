@@ -17,7 +17,7 @@ IN_CONTAINER = Path("/.dockerenv").exists()
 EVENTS_TOPIC = "patient-events"
 TRIALS_TOPIC = "trial-updates"
 # One partition: a single totally ordered log keeps Spark's global event-time watermark exact under
-# any micro-batch split (see ctm.stream.topics and docs/results/05_streaming.md, the section on
+# any micro-batch split (see ctm.stream.topics and docs/architecture.md, "Streaming details", on
 # the number of partitions).
 EVENTS_PARTITIONS = 1
 TRIALS_PARTITIONS = 4
@@ -79,7 +79,7 @@ class ProcessorConfig:
     horizon: str | None = WINDOW_END   # never advance a patient beyond this time (None = no limit)
     step_mode: str = "session"         # "session" (load once per key and batch) or "pure" (patient_step per burst)
     judge_hash: bool = True            # compute the dependency-facts hash of every judge request
-    compress_level: int = 1            # zlib level of the stored blob (0 = plain JSON; see docs/results/05)
+    compress_level: int = 1            # zlib level of the stored blob (0 = plain JSON)
     async_judge: bool = False          # text criteria wait for judge answers (requests out, answers in)
     facts_view: bool = True            # async_judge: attach the readable fact view to every request
 

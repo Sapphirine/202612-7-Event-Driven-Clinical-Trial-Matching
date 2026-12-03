@@ -71,7 +71,7 @@ def _stream(cfg, dataset, *, step_mode="session", max_per_batch=40, delay_s=400 
         out = []
         for b in batches:
             if len(b) > 4 and rng.random() < 0.5:
-                k = rng.randint(1, len(b) - 1)
+                rng.randint(1, len(b) - 1)  # draw kept so the seeded sequence stays the same
                 # keep per-partition order: split each partition's slice at the same fraction
                 by = defaultdict(list)
                 for m in b:

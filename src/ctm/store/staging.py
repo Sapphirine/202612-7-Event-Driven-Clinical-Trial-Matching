@@ -39,6 +39,15 @@ STG_JUDGE_COLS = JUDGE_COLS + ("data", "part", "n_facts", "ord")  # ord: row num
 STG_PAIR_COLS = PAIR_COLS + ("src", "seq", "part")
 STG_VIEW_COLS = ("batch_id", "part", "criterion_id", "facts_hash", "facts_z", "view_status", "n_facts", "ord")
 STG_STAT_COLS = ("batch_id", "part", "counters", "kts", "sim_max", "n_rows", "n_changes", "n_judge", "n_pairs")
+# live demo traces (rows of kind "trace", only for records sent by the demo controls). Schemas made before these
+# tables existed simply have none: every use first checks that the tables are there.
+TRACE_COLS = ("batch_id", "patient_id", "src", "seq", "event_id", "ts", "payload")
+STG_TRACE_COLS = TRACE_COLS + ("part",)
+
+
+def _has_traces(cur) -> bool:
+    cur.execute("SELECT to_regclass('stg_traces') IS NOT NULL AND to_regclass('event_traces') IS NOT NULL")
+    return bool(cur.fetchone()[0])
 
 
 def _copy(cur, table: str, cols, tuples) -> None:
@@ -58,7 +67,7 @@ def stage_rows(conn, batch_id: int, part: int, rows: Iterable[dict], retry: bool
     tens of thousands of rows; only one chunk is held in memory at a time).
     ``retry``: delete this partition's earlier rows first (a retried task; the staging tables are emptied
     before every batch, so a first attempt has nothing to delete)."""
-    changes, judges, answers, pairs, views = [], [], [], [], []
+    changes, judges, answers, pairs, views, traces = [], [], [], [], [], []
     c: Counter = Counter()
     kts: list[int] = []
     sim_max = None
@@ -116,7 +125,14 @@ def stage_rows(conn, batch_id: int, part: int, rows: Iterable[dict], retry: bool
             kts += p["kts"]
             if r.get("ts") is not None:
                 sim_max = r["ts"] if sim_max is None else max(sim_max, r["ts"])
+        elif k == "trace":
+            traces.append((batch_id, r["patient_id"], r["src"], int(r["seq"]), r["event_id"], ts(r.get("ts")),
+                           r["payload"], part))
     flush()
+    if traces and _has_traces(cur):
+        if retry:
+            cur.execute("DELETE FROM stg_traces WHERE batch_id = %s AND part = %s", (batch_id, part))
+        _copy(cur, "stg_traces", STG_TRACE_COLS, traces)
     # pairs: counted per key, as the old sink did
     _copy(cur, "stg_stats", STG_STAT_COLS, [(batch_id, part, json.dumps(dict(c), separators=(",", ":")), kts,
                                             sim_max, n, totals["stg_changes"], totals["stg_judge"], len(pair_keys))])
@@ -167,7 +183,7 @@ def note_rerun(conn, batch_id: int) -> None:
 def clear(conn) -> None:
     """Empty the staging tables (leftovers of a batch that was not merged, or of the batch just merged)."""
     with conn.cursor() as cur:
-        cur.execute("TRUNCATE " + ", ".join(STAGING_TABLES))
+        cur.execute("TRUNCATE " + ", ".join(STAGING_TABLES + (("stg_traces",) if _has_traces(cur) else ())))
     conn.commit()
 
 
@@ -246,6 +262,10 @@ def merge_batch(conn, batch_id: int, *, request_rows: bool = True, query_name: s
             cur.execute(sql, {"b": b})
             if i < 3:
                 replaced += cur.rowcount
+        if _has_traces(cur):  # live demo traces (usually none)
+            cur.execute("DELETE FROM event_traces WHERE batch_id = %(b)s", {"b": b})
+            cur.execute(f"INSERT INTO event_traces ({_cols(TRACE_COLS)}) SELECT {_cols(TRACE_COLS)} FROM stg_traces "
+                        f"WHERE batch_id = %(b)s", {"b": b})
         cur.execute("SELECT counters, kts, sim_max, n_changes, n_judge, n_pairs FROM stg_stats WHERE batch_id = %s",
                     (b,))
         stats = cur.fetchall()

@@ -9,7 +9,7 @@ Inputs (all written by ``scripts/exp5_ladder.py``):
 * the clock offset between the Docker VM (where commits are timed) and the Windows host (where the Kafka message
   timestamps are set), measured before and after the run.
 
-Definitions (also in ``docs/results/20_throughput_ladder.md``):
+Definitions (summarised in ``docs/experiments/5_throughput.md``):
 
 * measured window of a step = [step start + warm-up, step end];
 * input rate = messages the producer sent in the window / window length;
