@@ -10,7 +10,7 @@
 * Escalation: the local answer is kept when the :class:`EscalationPolicy` trusts it,
   otherwise the request goes to the cloud tier (ordinary calls, or one Batch API
   batch when ``cloud_mode="batch"``). The policy was chosen on the TrialGPT dev
-  split (docs/results/06_judging.md).
+  split (docs/experiments/3_judge_accuracy.md).
 * Ledgers: every answer gets latency and cost; cloud calls go through the
   :class:`~ctm.convert.llm.SpendGuard`.
 * Cloud limits (used by :mod:`ctm.judge.bridge_adapter`): ``cloud_quota(n)``
@@ -30,7 +30,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Iterable
+from typing import Callable, Iterable
 
 from ctm.convert.llm import BudgetExceeded
 

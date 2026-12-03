@@ -7,5 +7,5 @@
 * :mod:`ctm.judge.service`  - cache, escalation policy, tiered service
 * :mod:`ctm.judge.policy`   - serving order for the demo
 
-See ``docs/results/06_judging.md``.
+See ``docs/experiments/3_judge_accuracy.md``.
 """

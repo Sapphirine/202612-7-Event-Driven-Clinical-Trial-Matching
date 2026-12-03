@@ -20,7 +20,7 @@ Aggregations (criterion verdicts are ours: met / not_met / unknown, on the crite
 * :func:`ours_score` - ours: a trial that any answer rules out (inclusion not_met or exclusion met) gets -1;
   otherwise the share of inclusion criteria answered met (unknown counts as not met).
 * :func:`ours_then_linear_score` - ours as the primary key, ties broken by the linear score (selectable by name
-  in ``SCORINGS``; see docs/results/15_trec2021_ranking.md section 7 for why).
+  in ``SCORINGS``; see docs/experiments/3_judge_accuracy.md for why).
 
 Metrics, per topic, then averaged over topics:
 

@@ -53,7 +53,7 @@ from .facts import is_uninformative
 from .prompt import PROMPT_VERSION, parse_answer
 from .service import AnswerCache
 
-# measured mean batch cost per STRUCTURED request (docs/results/06_judging.md, section 11), US$
+# measured mean batch cost per STRUCTURED request (Batch API runs on the TrialGPT criteria), US$
 MEASURED_USD = {("claude-haiku-5-5", "adaptive"): 0.00012, ("claude-haiku-5-5", "off"): 0.000072,
                 ("claude-sonnet-5-5", "off"): 0.00136}
 SAFETY = 1.5
