@@ -13,5 +13,5 @@ Modules:
 * :mod:`ctm.convert.render`    - plain-English rendering of an expression.
 * :mod:`ctm.convert.checks`    - statistics and execution sanity checks.
 
-See ``docs/results/03_conversion_pilot.md``.
+See ``docs/validation.md`` (rule conversion).
 """

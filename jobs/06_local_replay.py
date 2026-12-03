@@ -1,6 +1,6 @@
 """Local replay: patient events through the matching engine, five strategies accounted.
 
-No Kafka, no database, no LLM. See docs/results/04_local_replay.md.
+No Kafka, no database, no LLM. See docs/experiments/1_savings.md and 2_consistency.md.
 
 Examples (PowerShell, from the repo root)::
 

@@ -1,4 +1,4 @@
-"""Numbers for docs/results/02_patients.md, computed from the written output."""
+"""Summary numbers of the patient event table, computed from the written output."""
 from __future__ import annotations
 
 from datetime import date, timedelta

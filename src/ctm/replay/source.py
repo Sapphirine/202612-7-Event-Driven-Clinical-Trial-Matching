@@ -1,6 +1,6 @@
 """Reading patients and events for the local replay.
 
-Layout (written by ``jobs/04_build_patient_events.py``, see docs/results/02_patients.md)::
+Layout (written by ``jobs/04_build_patient_events.py``, see docs/setup/03_synthea.md)::
 
     data/processed/patients/*.parquet                    one row per patient
     data/processed/events/phase=<history|replay>/ym=YYYY-MM/part-*.parquet

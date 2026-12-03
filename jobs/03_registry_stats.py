@@ -3,7 +3,7 @@
     docker compose run --rm spark python3 jobs/03_registry_stats.py
 
 Inputs : data/processed/trials/, data/processed/criteria/
-Outputs: data/processed/stats/*.csv and job03_stats.json (all numbers quoted in docs/results/01_registry.md)
+Outputs: data/processed/stats/*.csv and job03_stats.json (registry statistics)
 """
 from __future__ import annotations
 

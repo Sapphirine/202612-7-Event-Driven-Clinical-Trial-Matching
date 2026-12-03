@@ -2,7 +2,7 @@
 
 All functions take/return DataFrames; reading and writing live in the job script.
 
-Time rules (documented in docs/results/02_patients.md):
+Time rules (summarised in docs/setup/03_synthea.md):
   * Timestamps are parsed as UTC (Synthea writes ...Z) with second precision.
   * condition_onset  = start of the encounter the condition references, if that
     encounter's local date (America/New_York) is within 1 day of the condition START;

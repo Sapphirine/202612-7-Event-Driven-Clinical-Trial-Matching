@@ -8,7 +8,7 @@
 * :mod:`ctm.replay.verify`    - really execute the baselines on a subset and compare
 * :mod:`ctm.replay.step`      - the per-patient step as a pure function (for Spark)
 
-Runner: ``jobs/06_local_replay.py``. Results: ``docs/results/04_local_replay.md``.
+Runner: ``jobs/06_local_replay.py``. Results: ``docs/experiments/1_savings.md``.
 """
 
 from .gate import CandidateGate

@@ -8,7 +8,7 @@ Main entry points
 ``split_study(nct_id, text)``     -> same, plus ``criterion_id`` and ``nct_id``
 ``normalize_for_hash(text)``      -> the normalised string that ``text_hash`` is the sha1 of
 
-Rules (see docs/results/01_registry.md for the measured failure cases)
+Rules (measured agreement in docs/validation.md)
 ---------------------------------------------------------------------
 * One output row per *top-level* item. Nested sub-bullets, indented continuation lines and
   lazily wrapped lines stay inside their parent's text (children are joined with "; ").

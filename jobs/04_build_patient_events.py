@@ -7,7 +7,7 @@ Run inside the Spark container (repo mounted at /workspace):
         --cohort base=data/synthea/full_base --cohort enriched=data/synthea/full_enriched \
         --out data/processed
 
-Outputs (contract shared with the streaming / rule code; see docs/results/02_patients.md):
+Outputs (contract shared with the streaming / rule code; see docs/setup/03_synthea.md):
     <out>/patients/                one row per patient (single Parquet file)
     <out>/events/phase=<history|replay>/ym=<YYYY-MM>/part-*.parquet
                                    one file per month, rows sorted by (ts, patient_id, event_id)

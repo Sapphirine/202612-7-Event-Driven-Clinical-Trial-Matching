@@ -3,7 +3,7 @@
 A disease is a SET of codes, not one code (03_synthea.md: 4 in 10 type-2 diabetes
 patients never get 44054006). Membership is decided from (system, code, display):
 SNOMED codes by display text + must be a disorder; ICD-10 codes by code prefix.
-The resolved sets are printed in docs/results/02_patients.md so they can be audited.
+The resolved sets are written to events/_MANIFEST.json (focus_code_sets) so they can be audited.
 """
 from __future__ import annotations
 

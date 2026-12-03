@@ -76,7 +76,7 @@ def parse_labels(text: str, n: int) -> dict[int, str] | None:
 # exp4-label-v2
 #
 # Written after the v1 check set failed its gate (binary agreement 0.7725 < 0.85, see
-# docs/results/17_translatable_share.md). v1 already carried the converter's own instructions and catalogue; reading
+# docs/experiments/4_convertible_share.md). v1 already carried the converter's own instructions and catalogue; reading
 # the disagreements showed that most were v1 answers that never looked the concepts up (rule for concepts the
 # catalogue lacks, non-rule for plain catalogue concepts). v2 changes only how the answer is produced:
 #   1. the evidence comes BEFORE the letter: catalogue ids for a rule, the missing concept for unobservable, a few

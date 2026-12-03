@@ -2,7 +2,7 @@
 
 Runs on the Windows host (``.venv``) or in the spark container, next to the streaming job
 (jobs/08_stream_match.py started with ``--async-judge``). See ``ctm.stream.bridge`` and
-docs/results/07_async_judging.md. Examples::
+docs/architecture.md (the LLM judge loop). Examples::
 
     # stub judge (default; no model, no network), until 60 s without work
     .venv\\Scripts\\python jobs\\11_judge_bridge.py --schema stream --idle-exit 60
