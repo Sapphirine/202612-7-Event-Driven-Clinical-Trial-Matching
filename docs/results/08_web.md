@@ -310,7 +310,7 @@ Measured (time series and summary in `data/processed/web_check/live/`):
   were before the first events (7.5 s) and after the last (17.5 s). Events applied, status changes, batch id, simulated clock and model requests
   **never went backwards**; candidates and ruled-out counts move both ways, as they should (59,253 → 49,908 candidates, 35,400 → 51,822 ruled out;
   pairs 94,653 → 101,730 as patients became eligible to new trials). No reset and no flicker were seen: the page redraws only on a new batch.
-- **End**: 71,991 of the 72,000 records applied; we did not trace where the other 9 went. After the last batch the LIVE mark turned to
+- **End**: 71,991 of the 72,000 records applied; all 72,000 reached the stream (`events_in`), and the other 9 are records dated after the patient's death, which the engine ignores by design and counts as `events_after_death` (4 patients: 3 quality-of-life observations of one patient who died before the window, and the "Death Certification" encounter and "Cause of Death" observation of the 3 patients who died during it). After the last batch the LIVE mark turned to
   "idle · last batch N s ago" after 10 s.
 - **Patient page**: a patient with records in the run (`4e84274e…`) opened at simulated 2017-07-31 and, after "Reload" at 2017-11-15, showed
   429 → 428 candidates, 393 → 394 ruled out, 1,388 → 1,390 status changes and a new key moment (2017-10-21, ruled out as time passed).
