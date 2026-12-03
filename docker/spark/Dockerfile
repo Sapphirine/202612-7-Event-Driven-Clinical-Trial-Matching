@@ -8,7 +8,12 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends openjdk-21-jre-headless procps tini \
  && rm -rf /var/lib/apt/lists/*
 
-ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
+# The JDK folder name carries the architecture (java-21-openjdk-amd64 / -arm64). A fixed link keeps
+# JAVA_HOME the same on Intel/AMD and Apple Silicon hosts.
+RUN ln -s "java-21-openjdk-$(dpkg --print-architecture)" /usr/lib/jvm/java-21 \
+ && test -x /usr/lib/jvm/java-21/bin/java
+
+ENV JAVA_HOME=/usr/lib/jvm/java-21 \
     PYSPARK_PYTHON=python3 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
