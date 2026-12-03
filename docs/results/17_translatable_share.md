@@ -1,6 +1,6 @@
 # 17 Share of registry criteria our converter would turn into rules (Experiment 4)
 
-Run on 2026-12-01 on the host (Python, scikit-learn, pyarrow batches, no Spark), under a 6 GB memory cap. No API calls and no spending. Owner: Zihan Deng. Section 7 adds the paid agreement check of 2026-12-02 (US$0.003870), which failed its pre-set gate.
+Run on 2026-12-01 on the host (Python, scikit-learn, pyarrow batches, no Spark), under a 6 GB memory cap. No API calls and no spending. Owner: Zihan Deng. Section 7 adds the paid agreement checks of 2026-12-02: check 1 (US$0.003870) failed its pre-set gate; check 2 with a revised prompt (US$0.011133) passed it narrowly. The registry labelling of a random 8,200-row subsample then ran on the evening of 2026-12-02 (US$0.194679); sections 7.7 and 7.8 give its design and the analysis fixed before any registry label existed, section 7.9 the result.
 
 ## Conclusions
 
@@ -8,8 +8,10 @@ Run on 2026-12-01 on the host (Python, scikit-learn, pyarrow batches, no Spark),
 2. **The interval is too narrow to be the whole uncertainty.** It covers only the classifier's error as measured in cross-validation. When the classifier trained on the five chronic diseases alone is corrected with its error on the cancer sample (a domain-shift check), the estimate is 29.4% (26.9–31.7%). We read the plausible range as **about 25% to 32%**, still conditional on our converter's labels.
 3. **The classifier separates rule from non-rule well inside the training diseases** (trial-grouped cross-validation on texts not seen in training: AUROC 0.943, calibration error 0.007) but **less well on a disease area it was not trained on** (cancer: AUROC 0.906, mean predicted rule probability 23.9% against 19.7% labelled).
 4. **By year**: the estimated share falls slowly, from 28.0% (2005) to 24.2% (2026, partial year); full rules from 21.5% to 15.4%. **By condition group**: highest in nutritional and metabolic diseases (37.7%), lowest in neoplasms (20.6%). These are descriptive and partly reflect how close each area is to the training diseases.
-5. **The labels are our own converter's output, not ground truth**; every number here means "what our converter, with our data catalogue, would turn into a rule". The paid validation sample of the original plan (30,000 criteria labelled by a model) was not run; section 6 gives its counted cost.
-6. **The paid agreement check failed its gate, so the registry sample was not labelled** (section 7). A cheap one-letter labelling prompt agreed with the converter on rule-versus-not for 77.3% of 400 check texts (95% 72.9–81.1%), below the 0.85 gate fixed in advance. In our own reading of 60 sampled disagreements (not an expert review), 47 were labeller errors and 6 converter errors; all 6 converter errors called a rule a non-rule. Under the assumptions in section 7.4, correcting for such converter errors would move the registry estimate from 25.7% to about 28% (roughly 26–32%); this is an estimate, not a measurement.
+5. **The labels are our own converter's output, not ground truth**; every number here means "what our converter, with our data catalogue, would turn into a rule". The paid validation sample of the original plan (30,000 criteria labelled by a model) was not run in that form; section 6 gives its counted cost, and section 7.9 reports the smaller 8,200-row labelled subsample that was run instead.
+6. **The first paid agreement check failed its gate, so the registry sample was not labelled with that prompt** (section 7). A cheap one-letter labelling prompt agreed with the converter on rule-versus-not for 77.3% of 400 check texts (95% 72.9–81.1%), below the 0.85 gate fixed in advance. In our own reading of 60 sampled disagreements (not an expert review), 47 were labeller errors and 6 converter errors; all 6 converter errors called a rule a non-rule. Under the assumptions in section 7.4, correcting for such converter errors would move the registry estimate from 25.7% to about 28% (roughly 26–32%); this is an estimate, not a measurement.
+7. **A revised prompt passed the same gate, narrowly** (section 7.6): on a second, disjoint set of 400 check texts, prompt `exp4-label-v2` agreed with the converter on rule-versus-not for 85.25% (341 of 400; 340 needed; Wilson 95% 81.4–88.4%), so the interval includes values below the gate. The remaining disagreement now runs the other way: the labeller calls fewer rules than the converter (29.5% against 33.25%).
+8. **Registry labelling (section 7.9): consistent with the classifier, but not sharper.** On a simple random sample of 8,200 registry rows, labelled with `exp4-label-v2` (US$0.194679), the labeller calls 24.77% of the rows rules (Wilson 95% 23.84–25.71%). Mapped onto the converter's scale with check 2's two rates, that is **25.8% (95% 20.8–31.2%)**: it contains the classifier's 25.7% and lies inside the 25–32% range, but its half-width (5.2 points) comes almost entirely from the 400 check texts, so by the wording fixed in advance **the labelled sample does not sharpen the estimate**. The five year groups show no clear trend; with intervals of about +/-2.5 points they can neither confirm nor rule out the classifier's slow decline.
 
 ## 1. What was run
 
@@ -156,13 +158,13 @@ Final model, corrected (rule share, with full-rule share):
 - **The training diseases are not representative** of the registry: five chronic diseases plus 150 cancer trials. Most registry rows come from conditions with no labelled examples.
 - **The 95% intervals exclude converter error and domain shift.** They come only from resampling the validation trials. The domain-shift check moves the estimate by 3.7 points, more than the interval's width.
 - The correction assumes the classifier's confusion rates are the same in every subset (year, group, polarity) as in the pooled validation; this was not tested, and the subset estimates inherit that assumption.
-- No model-labelled sample of registry criteria was drawn, so there is no direct check of the estimate on rows outside the training diseases (see section 6; the agreement check that had to come first failed, section 7).
+- The only direct check of the estimate on rows outside the training diseases is the model-labelled registry subsample of section 7.9 (8,200 rows). It agrees with 25.7% but cannot narrow it: its corrected interval (about +/-5 points) is set by the 400 check texts. Its labels are a cheaper model's labels mapped onto the converter's scale with rates measured on training-disease texts, not expert labels, and check 2's disagreements were not read one by one.
 - Year and group trends are descriptive; country, phase, sponsor and condition mix are not controlled for.
 - Only one classifier family was tried (TF-IDF + logistic regression); no tuning beyond the defaults in the script.
 
-## 6. Paid validation sample: not run
+## 6. Paid validation sample of 30,000 criteria: not run
 
-The original plan labelled 30,000 registry criteria with a model. That was not done. The `cost` subcommand counts what a validation sample would cost; **not run; it would cost the amounts below**, under these assumptions (`cost_estimate.json`):
+The original plan labelled 30,000 registry criteria with a model. That was not done; a random 8,200-row subsample was labelled instead (section 7.9). The `cost` subcommand counts what a validation sample would cost; **not run; it would cost the amounts below**, under these assumptions (`cost_estimate.json`):
 
 - Model and prices: Haiku 5.5 batch, prices fitted by least squares from 225,497 measured ledger rows (largest residual US$1e-8 per row).
 - Tokens: uncached input of 11.0 tokens per item plus 0.360 per character, fitted on 3,065 conversion requests (R² 0.93); the cached prefix (instructions and data catalogue, needed to tell rule from unobservable) is the conversion's median prefix of 21,893 tokens; 20 items per request.
@@ -176,9 +178,11 @@ The original plan labelled 30,000 registry criteria with a model. That was not d
 | 30,000 | 1,500 | US$0.352 | US$1.963 | ±0.5 points |
 
 - The half-width is the sampling error of a simple random sample only; the model labels would still be model labels, not expert labels.
-- Spending recorded in the ledgers when this section was written (2026-12-01): US$50.35 of the US$60 cap; after the agreement check of section 7 and the trial-update conversion of 2026-12-02 ([19_trial_updates.md](19_trial_updates.md), section 7), US$50.52. The registry sample was not labelled because the check of section 7 failed its gate; see section 7.5 for the next step.
+- Spending recorded in the ledgers when this section was written (2026-12-01): US$50.35 of the US$60 cap; after the agreement check of section 7 and the trial-update conversion of 2026-12-02 ([19_trial_updates.md](19_trial_updates.md), section 7), US$50.52. The 30,000-row registry sample was not labelled because check 1 of section 7 failed its gate; after check 2 (US$0.011133, ledger US$26.083440) a random 8,200-row subsample was labelled for US$0.194679 (judge ledger US$26.278119; sections 7.7–7.9). Experiment 4 labelling in total: US$0.209683. Total spend after that run: rule-conversion ledger US$24.45145 + judge ledger US$26.278119 = **US$50.73** of the US$60 cap, about US$9.27 left.
 
-## 7. Paid agreement check (2026-12-02): gate failed, registry sample not labelled
+## 7. Paid agreement checks and registry labelling (2026-12-02): check 1 failed, check 2 passed narrowly, registry subsample labelled
+
+Sections 7.1–7.4 describe check 1 (prompt `exp4-label-v1`); 7.5–7.6 the revised prompt and check 2; 7.7–7.8 the registry run and its analysis as designed before any registry label existed; 7.9 the result.
 
 ### 7.1 What was run
 
@@ -275,12 +279,137 @@ The classifier reproduces the converter's labels, so 25.7% is on the converter's
 
 This adjustment is about the converter's own labelling error, which the intervals of section 4 do not contain; it is separate from the domain-shift check (29.4%) and the two are not added here.
 
-### 7.5 Planned next step (not run)
+### 7.5 Revised prompt and second check set (as planned before check 2)
+
+This plan was written before check 2 was run; check 2 then ran as described here (section 7.6).
 
 - **Revised prompt `exp4-label-v2`** (code ready in `src/ctm/analysis/label_prompt.py`, v1 kept unchanged and still reproducible): the same converter instructions and catalogue; the evidence is written before the letter (catalogue ids for a rule, the missing concept for unobservable, a few words otherwise); the converter's decision order and the multi-item rule restated for the six letters; each criterion carries its trial's title and conditions; 10 criteria per request; `max_tokens` 1000; six example answer lines built from the converter's own examples (none taken from the check set).
 - **New check set `check2`**: 400 texts, same stratification, seed 20261202, none of the first 400 texts (`label/check2_sample.csv`, drawn, no cost), so the prompt written after reading the first set is not judged on the same items. **Same gate, 0.85, fixed now.** If it fails, we stop and report the measured agreement without a registry run.
 - **Counted cost of `check2`** (from this morning's usage: Haiku batch US$0.05 input, US$0.25 output, US$0.005 cache read, US$0.0625 cache write per million tokens; prefix about 23,050 tokens; about 1,180 input tokens per 10-item request, at most 1,490): expected about **US$0.011** (one cache write, 39 reads, 30 output tokens per item); worst case about **US$0.071** (no cache hit, every request at 1,000 output tokens). The runner's step limit stays at a judge ledger total of US$28.068436.
-- If `check2` passes, the registry sample (28,360 distinct items, 2,836 requests) would cost about US$0.75 expected and up to about US$5.0 in the worst case, above the US$2.00 step limit; its size or limit has to be decided after `check2`.
+- If `check2` passes, the registry sample (28,360 distinct items, 2,836 requests) would cost about US$0.75 expected and up to about US$5.0 in the worst case, above the US$2.00 step limit; its size or limit has to be decided after `check2`. (Decided in section 7.7: a random subsample, limit unchanged.)
+
+### 7.6 Check 2 result (2026-12-02): gate passed, narrowly
+
+- **Run**: prompt `exp4-label-v2`, set `check2` (400 texts, seed 20261202, none of the check 1 texts; same stratification as check 1), `claude-haiku-5-5`, thinking off, effort low, Batch API, 10 criteria per request, `max_tokens` 1000. 40 requests in one batch, all 40 answered, 400 of 400 usable labels.
+- **Cost US$0.011133** (judge ledger US$26.072307 to US$26.083440): US$0.000278 per request on average (ledger rows between US$0.000221 and US$0.001574). The counted expectation before the run was about US$0.011 (section 7.5).
+- `label/agreement_check2_v2.json` (from `exp4_label_sample.py check-report --set check2 --prompt-version v2`, re-run after the batch from the stored answers):
+
+| Measure | Check 1 (`exp4-label-v1`) | Check 2 (`exp4-label-v2`) |
+|---|---|---|
+| Six-class accuracy | 0.58 | 0.6925 |
+| Six-class kappa | 0.481 | 0.6134 |
+| **Binary rule-versus-not agreement** | 0.7725 (Wilson 95% 0.7289–0.8109) | **0.8525 (Wilson 95% 0.8144–0.8839)** |
+| Binary kappa | 0.5088 | 0.658 |
+| Labeller says rule, given converter rule | 74.4% | 72.18% (96 of 133) |
+| Labeller says rule, given converter not rule | 21.4% | 8.24% (22 of 267) |
+| Rule share: converter / labeller | 33.25% / 39.0% | 33.25% / 29.5% |
+| Gate (0.85) | failed | **passed narrowly**: 341 of 400 agree, 340 needed; the interval includes values below the gate |
+
+Check 2 confusion matrix (rows: converter, columns: labeller):
+
+| Converter \ labeller | Full rule | Partial rule | Text | Unobservable | Human | Not patient |
+|---|---|---|---|---|---|---|
+| Full rule (93) | 68 | 6 | 12 | 5 | 2 | 0 |
+| Partial rule (40) | 2 | 20 | 12 | 3 | 3 | 0 |
+| Text (86) | 2 | 9 | 50 | 18 | 6 | 1 |
+| Unobservable (105) | 0 | 8 | 13 | 75 | 8 | 1 |
+| Human (66) | 0 | 2 | 1 | 4 | 59 | 0 |
+| Not patient (10) | 1 | 0 | 2 | 1 | 1 | 5 |
+
+- **What changed from v1 to v2** is listed in section 7.5 (evidence before the letter, the converter's decision order restated, trial title and conditions with every criterion, 10 instead of 40 criteria per request, six example answer lines); the converter instructions and the catalogue are the same text. We did not separate the effect of each change.
+- **Direction of the remaining disagreement**: 59 of the 400 texts disagree on rule-versus-not. 37 are converter rules the labeller does not call a rule (most often text: 24 of them), 22 are converter non-rules the labeller calls a rule. In check 1 the labeller over-called rules (39.0% against 33.25%); with v2 it under-calls them (29.5%). The large unobservable-to-rule cell of check 1 (29 of 105) is down to 8 of 105.
+- **Evidence written by the labeller** (descriptive; labels are used as given): of 118 rule answers, 89 cite at least one catalogue id that exists, 0 cite an id that does not exist, 29 cite no id.
+- We have not read the check 2 disagreements one by one as we did for check 1 (section 7.3).
+- Under the pre-set rule, the runner now accepts `run --set registry*` with `exp4-label-v2` and still refuses it with `exp4-label-v1`.
+
+### 7.7 Registry labelling: design and counted cost (written before the run)
+
+This section was written before the paid run and is kept as written; the run and its result are in section 7.9.
+
+**Why a subsample.** The runner refuses any `--max-usd` above a judge ledger total of US$28.068436 (unchanged); with the ledger at US$26.083440 after check 2, the room is US$1.984996. The spend guard admits requests at US$0.0024 each (the v2 admission estimate US$0.0016 times the guard's 1.5 safety factor). The full registry sample (28,360 distinct items, 2,836 requests) needs US$6.8064 at that rate. In `registry_sample.parquet` the rows are stored in file order of the criteria table (sorted by row position), and the runner sends requests in that order, admitting at each batch only as many as fit; if the room ran out, the requests left unsent would be the tail of the file, which is not a random part of the sample. Whether the tail would be reached depends on the realised cost and cannot be guaranteed in advance. We therefore label a random subsample that is admitted as a whole.
+
+**Draw** (`exp4_label_sample.py sample-registry-sub --rows 8200`, no cost; `label/registry_sub.parquet`, `label/registry_sub_meta.json`):
+- The 8,200 rows of the 30,000-row registry sample with the smallest seeded hash key of their row position (seed 6893, name `registry_sub`). The registry sample is a uniform random sample of all 7,464,625 criterion rows, so the subsample is one too. The key order makes it nested: a later, larger `--rows` keeps these rows and adds more; every complete request of 10 items stays the same (only the last, partial request changes), so an extension pays only for new items and that last request.
+- 8,200 rows from 8,125 trials; 7,950 distinct (text, polarity) items; 795 requests of 10 items. Items are ordered by their first row in key order, so the request order is random too.
+- Every item carries its trial's title and conditions: 0 items without a trial row, 0 with an empty title, 0 with empty conditions.
+- 6,958 rows are from interventional trials. Rows by year of first posting: 1999–2009: 1,161; 2010–2014: 1,338; 2015–2019: 1,884; 2020–2022: 1,486; 2023–2026: 2,331.
+
+**Counted cost** (from the 795 requests as built, before any call):
+
+| Amount | US$ |
+|---|---|
+| Admission total, 795 x US$0.0024 (what the guard reserves) | 1.908 |
+| Room under the unchanged limit | 1.984996 (margin 0.077, i.e. 32 requests) |
+| Expected cost, 795 x US$0.000278 (the measured mean of check 2's 40 requests; an estimate) | about 0.221 |
+| `max_tokens` worst case (the guard's bound: prefix written to cache and 1,000 output tokens in every request) | 1.074 |
+
+**Safeguards in the runner** (`run --set registry_sub --prompt-version v2`):
+- the `--max-usd` limit is refused above US$28.068436, as before;
+- refused unless the check set of the same prompt version passed the gate (accepts `exp4-label-v2`, refuses `exp4-label-v1`);
+- new: refused unless **every** pending request (not yet answered in a batch file of this set) fits inside the limit at the admission estimate; a run that would leave a tail unsent is not started. The full 2,836-request sample is refused by this check.
+- **Dry run** (`--dry-run`: fake Batch API, a temporary copy of the ledger so admission sees the real total, a temporary batch folder): 795 requests built from 7,950 items, all 795 admitted and sent in one batch with `--batch-requests 1000`, 0 not sent; the judge ledger (checked by SHA-256) and the set's batch folder unchanged.
+
+**If something fails.** An errored or unparseable request is recorded in the batch file; running the same command again sends only the requests without an answer (at most two sends per request) and nothing else, and pays nothing for answered ones. A batch that has not ended after `--max-wait-h` is collected by running the same command again, without a second submit. Items whose line is missing from an otherwise parsed answer stay without a label. Such rows are handled as fixed in section 7.8.
+
+### 7.8 Planned analysis, fixed before the registry labels were produced
+
+Written down on 2026-12-02 after check 2 and before any registry request was sent: in code (`exp4_label_sample.py`, `corrected_share`, `planned_analysis`, `statement`) and in `label/analysis_plan_registry_sub_v2.json` (git-ignored, written by `plan --prompt-version v2`, timestamp 2026-12-02T22:21:47). `analyze --set registry_sub --prompt-version v2` refuses to run without that file and records whether it predates the first batch of the set. `plan` refuses to write once registry labels exist, and refuses if check 2 on disk does not give 96/133 and 22/267.
+
+- **Unit**: a criterion row of the subsample; a row takes the label of its (text, polarity) item. "Rule" = `rule_full` or `rule_partial`.
+- **Raw share**: share of rows the labeller calls rule, Wilson 95% interval. Also by year group (the five groups above, each with at least 1,161 rows; groups under 300 rows would not be reported).
+- **Corrected share** on the converter's scale, from check 2's two rates: p = (q - fpr) / (sens - fpr), with q the raw share, sens = 96/133 (labeller rule given converter rule) and fpr = 22/267 (labeller rule given converter not rule), truncated to [0, 1].
+- **Interval**: parametric bootstrap, 10,000 draws, seed 6893: q, sens and fpr redrawn as independent binomial proportions (n rows, 133 and 267 texts) from their observed values; 2.5 and 97.5 percentiles of the truncated estimates; draws with sens <= fpr would be counted and left out. The same correction is applied in every year group.
+- **Missing labels**: complete case; the number of rows without a usable label is reported, with bounds that count all of them as rule and all as not rule.
+- **Comparison reported**: the corrected share and its interval against the classifier's 25.7% (section 4) and its plausible range of 25–32%.
+- **Fixed wording for the outcomes**: if the corrected interval is wider than +/-5 points, we will say that **the labelled sample does not sharpen the estimate** (and whether it is consistent with 25.7%); otherwise "consistent with the classifier's estimate" if it contains 25.7%, "does not contain 25.7% but overlaps the 25–32% range", or "the two estimates disagree" if it lies outside the range.
+- **Assumptions**: (a) the two check 2 rates, measured on 400 training-disease texts, also hold for registry texts; (b) the target is the converter's scale, which by our own reading in section 7.4 is itself about 2–3 points low; this correction does not remove that; (c) the labeller's errors do not depend on the year group.
+- **Expected width (design-stage estimate, not a result)**: if the labeller's share were 24.67%, the value that maps exactly onto 25.7%, the corrected 95% interval would be about 20.6–31.1% (+/-5.3 points) with 8,000 rows and about 20.9–30.9% (+/-5.0 points) even with 100,000 rows. The width comes almost entirely from the 400 check texts, not from the registry sample, so the fixed wording above will probably apply: the corrected registry share is unlikely to be sharper than the classifier's range. The raw share of 8,200 rows has a sampling half-width of about +/-1 point; by year group about +/-1.8 to 2.6 points (estimates at a share near 27%).
+
+### 7.9 Registry labelling result (2026-12-02)
+
+**Run** (`run --set registry_sub --prompt-version v2 --max-usd 28.068436 --batch-requests 1000`; `label/run_registry_sub_v2.log`, `label/verify.json`):
+- 7,950 items in 795 requests of 10, one batch, submitted 22:25:44 and collected 22:32:50; 795 of 795 answered, 0 failed, 0 repaired, 0 requests left unsent. 7,943 of the 7,950 items have a usable label.
+- **Cost US$0.194679** (judge ledger US$26.083440 to US$26.278119), US$0.000245 per request; one request wrote the prompt cache, the other 794 read it. The counted expectation before the run was about US$0.221 (section 7.7). `verify`: 0 duplicate paid rows; Experiment 4 labelling in total US$0.209683 (check 1 US$0.003870, check 2 US$0.011133, registry subsample US$0.194679).
+- **Order**: the analysis plan file was written at 22:21:47 and the first registry batch at 22:25:37, so the plan predates every registry label (`plan_before_first_batch: true` in the analysis output).
+
+**Result** (`analyze --set registry_sub --prompt-version v2`; `label/direct_estimate_registry_sub_v2.json`), exactly the analysis of section 7.8:
+
+| Measure | Value |
+|---|---|
+| Rows in the subsample / with a usable label / without | 8,200 / 8,193 / 7 |
+| Rows the labeller calls rule | 2,029 |
+| **Raw labeller rule share** | **24.77% (Wilson 95% 23.84–25.71%)** |
+| Rates used for the correction (check 2) | sens 96/133, fpr 22/267 |
+| **Corrected share on the converter's scale** | **25.84% (95% 20.81–31.18%), half-width 5.19 points** (10,000 draws, 0 without an estimate) |
+| Missing labels all counted as not rule / all as rule | 25.81% (20.76–31.14%) / 25.95% (20.87–31.40%) |
+| Contains the classifier's 25.7% / overlaps the 25–32% range | yes / yes |
+
+**Fixed statement** (produced by the code of section 7.8, not written after the result): "corrected rule share 25.8% (95% 20.8-31.2%), against the classifier's 25.7% and its plausible range 25-32%: the interval is wider than +/-5 points, so the labelled sample does not sharpen the estimate; it is consistent with the classifier's estimate."
+
+By year group of first posting (rows with a usable label; the classifier column is our row-weighted mean of the corrected per-year shares in `estimates.json`, computed after the run for this comparison and not part of the fixed plan):
+
+| Year group | Rows | Raw labeller share (Wilson 95%) | Corrected (95%) | Classifier, corrected |
+|---|---|---|---|---|
+| 1999–2009 | 1,160 | 25.17% (22.76–27.75%) | 26.5% (20.3–33.0%) | 27.6% |
+| 2010–2014 | 1,337 | 25.65% (23.39–28.06%) | 27.2% (21.1–33.5%) | 26.8% |
+| 2015–2019 | 1,883 | 23.47% (21.61–25.44%) | 23.8% (18.0–29.8%) | 25.3% |
+| 2020–2022 | 1,485 | 24.31% (22.20–26.56%) | 25.1% (19.1–31.2%) | 25.2% |
+| 2023–2026 | 2,328 | 25.39% (23.66–27.19%) | 26.8% (21.2–32.8%) | 24.8% |
+
+**What the run shows.**
+- An independent labeller, on a simple random sample of registry rows outside the training diseases, calls about 24.8% of them rules (+/-1 point). Mapped onto the converter's scale this gives a point estimate of 25.8%, within 0.2 points of the classifier's 25.7%. Nothing in the run contradicts the classifier's estimate.
+- The measured half-width (5.19 points) is close to the design-stage estimate of section 7.8 (about 5.3 points at 8,000 rows).
+
+**What it does not show.**
+- It does not narrow the estimate. The corrected interval (20.8–31.2%) is about eight times wider than the classifier's own interval and wider than the whole 25–32% range; nearly all of that width comes from the two rates measured on the 400 check texts, not from the 8,200 registry rows (the raw share alone is +/-1 point). As computed in section 7.8 before the run, a larger registry sample would not help either (about +/-5.0 points even with 100,000 rows); only a larger or better check set would.
+- **Year groups: the labelled sample cannot resolve the trend.** The classifier's corrected share falls from 27.6% (1999–2009) to 24.8% (2023–2026) by group (28.0% in 2005 to 24.2% in 2026 by single year, section 4.1). The labelled raw shares show no such fall: 25.17% and 25.39% in the first and last group, a difference of +0.2 points (95% about -2.8 to +3.3 points). But a fall of 2.8 points on the converter's scale corresponds to only about 1.8 points in the labeller's raw share (2.8 times sens - fpr = 0.64), well inside that interval, and the differences between groups (23.5% to 25.7%) are all within the +/-2 to 2.5 points of each group's interval. So the groups neither confirm nor contradict the decline; we do not read the dip in 2015–2019 as a finding. The corrected group intervals (+/-5.8 to 6.4 points) are wider still.
+
+**Limits.**
+- The labeller agrees with the converter on rule-versus-not for 85.25% of the check 2 texts (just over the gate; Wilson interval down to 81.4%) and under-calls rules (29.5% against 33.25% on those texts). The correction maps this onto the converter's scale only if its two rates carry over.
+- Those rates come from 400 training-disease texts and are assumed, not shown, to hold for registry texts and for every year group; check 2's 59 disagreements were not read one by one as check 1's were (section 7.3).
+- The target is the converter's scale, which by our own reading in section 7.4 is itself about 2–3 points low; the adjusted figure of about 28% stays an estimate under the assumptions stated there, and this run does not test it.
+- Rows that share a (text, polarity) item share one label (8,200 rows, 7,950 items); the Wilson interval treats rows as independent, which makes little difference here.
+- No expert review of any of these labels.
 
 ## 8. Commands and files
 
@@ -296,13 +425,23 @@ This adjustment is about the converter's own labelling error, which the interval
 .venv\Scripts\python.exe scripts\exp4_label_sample.py run --set check --max-usd 28.068436
 .venv\Scripts\python.exe scripts\exp4_label_sample.py check-report
 
-# planned, NOT run: second check set with exp4-label-v2 (check2_sample.csv is already drawn, no cost)
+# second check set with exp4-label-v2 (section 7.6; run 2026-12-02, paid US$0.011133)
 .venv\Scripts\python.exe scripts\exp4_label_sample.py sample-check2
 .venv\Scripts\python.exe scripts\exp4_label_sample.py run --set check2 --prompt-version v2 --max-usd 28.068436
 .venv\Scripts\python.exe scripts\exp4_label_sample.py check-report --set check2 --prompt-version v2
+
+# registry subsample and fixed analysis plan (sections 7.7-7.8; no cost, done 2026-12-02)
+.venv\Scripts\python.exe scripts\run_capped.py --max-gb 6 -- .venv\Scripts\python.exe scripts\exp4_label_sample.py sample-registry-sub --rows 8200
+.venv\Scripts\python.exe scripts\run_capped.py --max-gb 6 -- .venv\Scripts\python.exe scripts\exp4_label_sample.py plan --prompt-version v2
+.venv\Scripts\python.exe scripts\run_capped.py --max-gb 6 -- .venv\Scripts\python.exe scripts\exp4_label_sample.py run --set registry_sub --prompt-version v2 --max-usd 28.068436 --batch-requests 1000 --dry-run
+
+# paid registry labelling (section 7.9; run 2026-12-02, paid US$0.194679), then the fixed analysis and the spend accounting (no cost)
+.venv\Scripts\python.exe scripts\run_capped.py --max-gb 6 -- .venv\Scripts\python.exe scripts\exp4_label_sample.py run --set registry_sub --prompt-version v2 --max-usd 28.068436 --batch-requests 1000
+.venv\Scripts\python.exe scripts\run_capped.py --max-gb 6 -- .venv\Scripts\python.exe scripts\exp4_label_sample.py analyze --set registry_sub --prompt-version v2
+.venv\Scripts\python.exe scripts\run_capped.py --max-gb 6 -- .venv\Scripts\python.exe scripts\exp4_label_sample.py verify
 ```
 
 Files:
 - `data/processed/stats/exp4/`: `validation.json` (training set, validations A, B, C), `estimates.json` (corrected shares with intervals for both models, overall, by polarity, year, group, distinct text), `registry_predictions.csv` (predicted-label counts and probability sums per subset), `apply_meta.json`, `cost_estimate.json`, `oof_A_five.parquet`, `oof_C_all.parquet`, `pred_B_cancer.parquet`, `models/`, `run_mem_*.json`, logs.
-- `data/processed/stats/exp4/label/` (git-ignored): `check_sample.csv`, `batches/check/` (batch file with the raw answers), `labels_check.csv`, `agreement.json`, `check_merged.csv`, `run_check.log`, `check_reading.csv` (our reading of 60 disagreements and 30 agreements), `check2_sample.csv`, `registry_sample.parquet` (drawn, not labelled).
+- `data/processed/stats/exp4/label/` (git-ignored): `check_sample.csv`, `batches/check/` (batch file with the raw answers), `labels_check.csv`, `agreement.json`, `check_merged.csv`, `run_check.log`, `check_reading.csv` (our reading of 60 disagreements and 30 agreements), `check2_sample.csv`, `batches/check2_v2/`, `labels_check2_v2.csv`, `agreement_check2_v2.json`, `merged_check2_v2.csv`, `run_check2_v2.log`, `registry_sample.parquet` (drawn, not labelled), `registry_sub.parquet` and `registry_sub_meta.json` (the 8,200-row subsample with each item's trial line), `analysis_plan_registry_sub_v2.json` (the fixed plan of section 7.8), `batches/registry_sub_v2/` (batch file with the raw answers), `labels_registry_sub_v2.csv`, `run_registry_sub_v2.log`, `direct_estimate_registry_sub_v2.json` (the result of section 7.9), `verify.json` (spend accounting).
 - `docs/figures/`: `exp4_classifier_validation`, `exp4_registry_rule_share` (`.png`; the script also writes `.svg` copies, which are not kept in the repository), `captions_exp4.txt`.
