@@ -4,14 +4,20 @@
 const NOTICE = "Synthetic patients (Synthea) · research prototype · not medical advice. " +
   "The system narrows and explains: a pair is either ruled out or a candidate with items left to confirm.";
 
+/* pair_status.breakdown counts a free-text item as "text" whether or not the model has answered it
+   ("unknown" answers leave it open), so the chip says "Free text (model)"; the opened pair splits it into
+   "Awaiting model answer" and "Model answer: cannot tell" (groups from the API). */
 const KIND_LABEL = {
-  text: "Awaiting model answer", human: "Needs a person", data_missing: "Not in the data",
-  partial_rule: "Opaque part of a rule", rule_unknown: "Rule result unknown", unclear_polarity: "Unclear inc/exc",
+  text: "Free text (model)", text_unknown: "Answered: cannot tell", human: "Needs a person",
+  data_missing: "Not in the data", partial_rule: "Opaque part of a rule", rule_unknown: "Rule result unknown",
+  unclear_polarity: "Unclear inc/exc",
 };
 const KIND_COLOR = {
-  text: "#7a4fb5", human: "#b26b00", data_missing: "#6d7883", partial_rule: "#2a8a8a",
+  text: "#7a4fb5", text_unknown: "#9b7fc8", human: "#b26b00", data_missing: "#6d7883", partial_rule: "#2a8a8a",
   rule_unknown: "#c0507a", unclear_polarity: "#8a8a2a",
 };
+const VERDICT_LABEL = { met: "met", not_met: "not met", unknown: "cannot tell" };
+function verdictLabel(v) { return VERDICT_LABEL[v] || (v == null ? "?" : String(v)); }
 const EVENT_COLOR = {
   observation: "#5b8fd0", procedure: "#2a8a8a", encounter: "#b8c2cc", medication_start: "#b26b00",
   medication_stop: "#e0b878", condition_onset: "#a63d32", condition_resolved: "#e3a39a", death: "#000",
@@ -27,15 +33,26 @@ let META = null;   // filled from /api/meta
 const metaReady = fetch("/api/meta").then((r) => (r.ok ? r.json() : null)).catch(() => null).then((m) => {
   META = m;
   if (!m) return m;
-  const chip = document.getElementById("schemaChip");
-  if (chip) chip.textContent = "schema " + m.schema;
   const a = m.answers || {};
+  const chip = document.getElementById("schemaChip");
+  if (chip) {
+    chip.textContent = "schema " + m.schema + (m.rules && m.rules.name ? " \u00b7 rules " + m.rules.name : "");
+    const real = (a.models || []).filter((x) => !/^stub/i.test(x));
+    chip.title = (a.models || []).length ? "model answers in this schema: " + a.models.join(", ") : "no model answers in this schema";
+    if (real.length) chip.textContent += " \u00b7 answers: " + real.join(", ");
+  }
+  const notice = document.querySelector(".notice");
   if (a.any_stub) {
     const txt = a.all_stub
       ? `All model answers in schema \u201c${esc(m.schema)}\u201d are TEST ANSWERS from the deterministic stub (${esc(a.models.join(", "))}), not a language model. Changes they caused are not real judgements.`
       : `Some model answers in schema \u201c${esc(m.schema)}\u201d come from the test stub; they are marked TEST ANSWER.`;
-    const notice = document.querySelector(".notice");
     if (notice) notice.insertAdjacentHTML("afterend", `<div class="stubbanner" role="alert">${txt}</div>`);
+  }
+  const ru = m.rules || {};
+  if (ru.ok === false && notice) {
+    notice.insertAdjacentHTML("afterend", `<div class="stubbanner" role="alert">Only ${pct(ru.share, 0)} of the ` +
+      `${n(ru.criteria)} criteria of schema \u201c${esc(m.schema)}\u201d are in the loaded rule set \u201c${esc(ru.name)}\u201d: ` +
+      `rule text and thresholds will be missing. Restart the service with the stream's rule set (jobs/12_serve.py --rules \u2026).</div>`);
   }
   return m;
 });

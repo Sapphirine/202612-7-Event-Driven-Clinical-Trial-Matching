@@ -183,7 +183,13 @@ Scripts also read `KAFKA_BOOTSTRAP`, `PG_HOST`, `PG_PORT` (already set in the sp
 ## 10. Common pitfalls
 
 - **To connect to Kafka from Windows, write `127.0.0.1:9092`, not `localhost:9092`.** `localhost` may resolve to IPv6 `::1` first, while the port is bound only on IPv4, so every connection stalls for 2 seconds before retrying.
-- **The PostgreSQL port is 5434, not 5432.** 5432 is another PostgreSQL on this machine; connecting to the wrong one gives a wrong-password or database-does-not-exist error.
+- **The PostgreSQL port is 5434, not 5432** (or whatever `POSTGRES_PORT` says, see the next item). 5432 is another PostgreSQL on this machine; connecting to the wrong one gives a wrong-password or database-does-not-exist error.
+- **Windows can reserve the PostgreSQL port.** On 2026-12-03, after a reboot, Windows had reserved the TCP range 5433–5532 on this laptop
+  (`netsh interface ipv4 show excludedportrange protocol=tcp` lists the reserved ranges), so Docker could not publish 5434 and the
+  PostgreSQL container did not come up. Fix: publish another host port. Set `POSTGRES_PORT` for the container
+  (`$env:POSTGRES_PORT="15434"; docker compose up -d postgres`, which recreates the container; the data volume is kept) and `PG_PORT`
+  for every host command that talks to the database (`$env:PG_PORT="15434"`, in each new PowerShell window; host tools fall back to
+  `POSTGRES_PORT`, then 5434). Inside the spark container nothing changes (`postgres:5432`). We are on 15434 since then.
 - **Do not run PySpark on the Windows host.** Writing Parquet fails (no winutils). pyspark is not installed in the host `.venv`.
 - **pandas is 2.3.3 in the container and 3.1.1 on the host.** Where Spark code uses pandas, the container version is the one that counts.
 - Checkpoints under `data/` (Windows disk) work fine; changing the checkpoint directory means reading from the beginning.

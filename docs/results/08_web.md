@@ -8,10 +8,10 @@ Code: `src/ctm/api/` (FastAPI), `web/` (pages, plain HTML/CSS/JS, no build step)
 
 - All three pages are done and were clicked through in a real browser, against both schemas (`web_dev`: 1,000 patients; `stream_demo_async`: all 22,901 patients):
   **dashboard** (auto-refresh), **patient page**, **query page** (trials + trial-registry statistics). The top of every page has one line of notice: synthetic patients, research prototype, not medical advice.
-  "eligible" never appears on a page: a (patient, trial) pair has only two labels, "Ruled out" and "Candidate — N to confirm" (the engine's `eligible` is shown as "Candidate — 0 to confirm").
+  "eligible" never appears on a page: a (patient, trial) pair has only two labels, "Ruled out" and "Candidate — N items left to confirm" (the engine's `eligible` is shown as "Candidate — 0 items left to confirm"; wording aligned with the rest of the project on 2026-12-03, Section 8).
 - **Stub answers are clearly marked**: whenever an answer comes from the test stub (model name `stub-v1`), every answer, every change caused by an answer, and every count affected by answers has a yellow, diagonally striped
   "TEST ANSWER · NOT A MODEL" badge next to it; when all answers in a schema are stubs, the top of every page gets one more yellow bar: "All model answers in schema … are TEST ANSWERS from the deterministic stub (stub-v1), not a language model".
-  Right now all answers in `stream` and `stream_demo_async` are stubs, so every page of both schemas shows this yellow bar.
+  All answers in `stream` and `stream_demo_async` are stubs, so every page of both schemas shows this yellow bar; `stream_judge_1000` holds real model answers and shows no bar (Section 8).
 - The API is read-only: the connection sets `default_transaction_read_only = on` and a 5-second statement timeout, and it binds only to 127.0.0.1 (setting any other address raises an error).
 - Development uses its own schema `web_dev` (a snapshot copied from `stream`, `scripts/web_snapshot.py`, 3 seconds). Which schema to use is a setting;
   `--schema stream` / `stream_demo_async` / `stream_demo` can all be read directly. An old schema missing new columns, or a new schema with extra columns or tables, does not matter (the code first checks which columns exist in the catalog).
@@ -32,6 +32,8 @@ Code: `src/ctm/api/` (FastAPI), `web/` (pages, plain HTML/CSS/JS, no build step)
 .venv\Scripts\python jobs\12_serve.py
 #    Read the tables written by stream processing directly (read-only):
 .venv\Scripts\python jobs\12_serve.py --schema stream_demo_async --events-schema web_dev --port 8894
+#    A schema made with the full rule set needs --rules full_a_conv3 (Section 8.6)
+.venv\Scripts\python jobs\12_serve.py --schema stream_judge_1000 --rules full_a_conv3
 ```
 
 Open http://127.0.0.1:8893/ (dashboard), `/patient`, `/query`; the API docs are at `/api/docs`.
@@ -185,7 +187,7 @@ Actually opened and clicked through in a browser (about 1,000–1,300 pixels wid
 - **`web_dev` (1,000 patients)**: all three pages were opened; the yellow bar, badges, evidence tables, record list and trial registry page work; the lab-based ruled-out example clicked in the first version (LDL) is still the same in the new snapshot.
 - Found and fixed: the page drew the patient page before it had the schema info, so the events table name in the notice was empty (changed to fetch schema info first, then draw).
 
-**Not seen in the browser**: dashboard auto-refresh while a replay is **actually running** (stream processing was not running this time). `scripts/web_simulate_live.py` can replay a finished run batch by batch into a temporary schema to test this,
+**Not seen in the browser** (in this version; done on 2026-12-03, Section 8.5): dashboard auto-refresh while a replay is **actually running** (stream processing was not running this time). `scripts/web_simulate_live.py` can replay a finished run batch by batch into a temporary schema to test this,
 but it has to create and drop schemas other than `web_dev`, so it was not run. The auto-refresh logic has only unit tests (cache invalidated per batch).
 
 Tests: 38 in `tests/api/` (labels never show eligible, stub detection and badges, use of `answer_grp` / `answer_requests` and the fallback for old schemas, evidence totals and pending evidence,
@@ -193,10 +195,145 @@ routes and error handling, 503 when the database is unavailable, per-batch cache
 
 ## 7. What the demo still lacks, and what needs deciding
 
-- **Real answers**: all current answers are stubs, so every answer-caused "candidate → ruled out" on the web is not a real judgment (the badges say so clearly). The demo should either use synchronous-mode results (no answers), or wait until the real judge is connected.
+- **Real answers** (stored real answers on `stream_judge_1000` were checked on 2026-12-03, Section 8; answers arriving during a live run were not): all answers in `stream` and `stream_demo_async` are stubs, so every answer-caused "candidate → ruled out" on the web is not a real judgment (the badges say so clearly). The demo should either use synchronous-mode results (no answers), or wait until the real judge is connected.
   The stub's effect is visible in the trial charts of `stream_demo_async`: in the last simulated month the candidate count drops sharply (for example NCT07577817 falls from about 280 to 99), which is the result of answers arriving in a large burst at once; this must be explained or avoided when presenting.
 - **Records for all patients**: whether to load the 26.6M events into `web_dev.events` (about 20 minutes, about 9 GB); without it only 1,000 patients have record charts.
 - **Schema for the demo**: the web can simply read the schema that stream processing is writing (read-only); the command is in Section 2; the schema name has to be fixed in advance, and the events table uses `--events-schema web_dev`.
-- **Live refresh**: check LIVE and the live list once more while the demo run is going.
+- **Live refresh**: done on 2026-12-03 during a live replay of 1,000 patients (Section 8.5).
 - Whether a 2-second dashboard refresh is right; whether "recommended patients" should include one or two hand-picked fixed examples.
 - Not done: trial updates (nobody reads `trial-updates` yet), login and permissions (binds to localhost only).
+
+## 8. Check before the workshop: real answers, full rule set, live refresh (2026-12-03)
+
+Goal: confirm the three pages on `stream_judge_1000` (1,000 patients, full rule set `full_a_conv3` with 1,795 trials, real Haiku answers),
+and watch the dashboard during a live replay into a new schema `stream_webdemo`. Both were run on the Windows laptop on 2026-12-03.
+
+### 8.1 What we ran
+
+- **Stored data**: every endpoint the pages call, against `stream_judge_1000`, with six patient shapes (most candidates, most real answers,
+  ruled out almost everywhere, most status changes, a patient who died, a median patient), 16 trials, the query filters, empty results and
+  unknown ids. Values were compared with SQL on the same schema; first-call and cached times measured. The three pages were opened in a
+  browser (console read, screenshots), also at 375 pixels wide. The 6 database tests passed with `CTM_WEB_TEST_SCHEMA=stream_judge_1000`.
+- **Live**: a 6-minute replay at 200 events per second into `stream_webdemo` with the API on that schema, the dashboard endpoint polled every
+  2.5 s for the whole run, and the pages watched in a browser (Section 8.5).
+- **PostgreSQL port**: after a reboot Windows had reserved the port range 5433–5532 on this laptop, so the published port 5434 could not
+  be bound. For this check the PostgreSQL container was recreated with `POSTGRES_PORT=15434` (data volume kept) and the host tools used
+  `PG_PORT=15434`. How to spot and fix this: `docs/setup/02_runtime.md`, Section 10.
+
+### 8.2 What `stream_judge_1000` holds (as the pages see it)
+
+156,262 pairs, of which 16,284 are no longer tracked (the patient died); 185,017 answers: 112,903 from Haiku, 4,502 from the answer cache,
+67,612 decided without a model call (no recorded facts: model "none", tier "rule"); 175,312 applied, 4,443 arrived stale, 5,262 for untracked
+pairs. All 21,007 text items still to confirm have an applied answer "unknown". Only 363 of the 1,000 patients have a status change after the
+initial state. The largest patient has 1,426 pairs and 31,339 status changes.
+
+All checks agreed with SQL: dashboard pair counts, totals and the items-left buckets; pair and change counts of the six patients; pending
+items and history of 89 opened pairs; for 8 pairs the shown answer is the newest applied row of `judge_answers` (verdict, model, reason);
+monthly counts of 16 trials. Header chip: "schema stream_judge_1000 · rules full_a_conv3 · answers: claude-haiku-5-5"; the rule file covers
+27,331 of the 27,331 criteria in the schema. No console errors on any page; no horizontal scrolling at 375 pixels.
+
+### 8.3 Found and fixed
+
+| Problem | Fix |
+|---|---|
+| `jobs/12_serve.py` loaded only the pilot rules (100 trials), so rule text, thresholds and categories of most of the 1,795 trials were empty | `--rules NAME|PATH` (same names as `jobs/08 --rules`: `pilot_v2`, `full_a_conv3`, `full_a_cancer`) and `--trials`; also `CTM_WEB_RULES`. Default unchanged (`pilot_v2`). `/api/meta` reports the share of the schema's criteria found in the loaded rule file; below 95 % every page shows a warning bar naming the fix |
+| **Patient detail was 10–18 MB and took up to 0.94 s** for the larger patients (every pair with its full history and evidence in one answer); the page then drew up to 1,426 cards, about 70,000 pixels tall | The patient answer now carries pair summaries only (state, items left, failed criteria, last change); a pair's details come from a new `GET /api/patients/{id}/pairs/{nct}` when it is opened. Each list shows 50 pairs and a "Show all N" button; a link to a pair further down opens the full list. Now at most 0.73 MB and 89 ms |
+| 67,612 answers given without a model call were shown as "Model answer (none, rule)" and counted as model answers | Shown as "Answer without model (no recorded facts, no model call)"; the header chip and the answer counts leave them out |
+| The answers of one pair were looked up with a range on the criterion id, which the database's language-aware sort order does not support, so opened pairs showed no answers | `starts_with(criterion_id, 'NCT…:')` |
+| Dashboard said "of 156,262 tracked pairs" although 16,284 are no longer tracked | "of N pairs (M still tracked)" |
+| "Last simulated month" counted the initial state: at the start of a live run it showed about +59,000 new candidates | The initial state is left out of that panel (and a database test checks its count against SQL) |
+| Wording "Candidate — N to confirm" differed from the project's "candidate, N items left to confirm" | "Candidate — N items left to confirm" (1 item) everywhere |
+| Changes caused by a real answer said only "Model answer: not_met (model, tier)" | The reason the model gave (`judge_answers.answer->>'evidence'`, 140 characters in the feed, 300 elsewhere) follows the verdict; verdicts read "met", "not met", "cannot tell" |
+| On the patient page the newest answer of a criterion won, even when it was not used | The newest **applied** answer is shown; an unused one only when nothing was applied, with the reason |
+| All pending text criteria were labelled "Awaiting model answer", although all 21,007 had been answered "unknown" | An opened pair splits them into "Awaiting model answer" and "Answered: cannot tell" (with the reason) |
+| A rule with an opaque part was shown as "Executable rule" | Category "Partial rule"; unclear inclusion/exclusion is noted |
+| With `--judge-rows latest` `judge_requests` is empty, so every pair said "Model requests issued: 0" | Falls back to `judge_latest` ("criteria sent to the model, latest request each") |
+| Registry tab text "pilot, N rows of 100 trials" was fixed | Read from the loaded rule set (27,331 rows of 1,795 trials) |
+| Dashboard: no sign of when the data was last new; errors only changed the small LIVE text; polls could overlap | "data of HH:MM:SS · batch N · checked HH:MM:SS"; on error the numbers are dimmed with the time they are from; back-off 2 → 10 s; one poll at a time; immediate poll when the tab becomes visible |
+| Patient page: during a live run only a full reload showed changes, closing the open pairs | "Reload" button (keeps open pairs and scroll position) and "loaded HH:MM:SS" |
+| Registry text with HTML entities showed them literally, e.g. the conditions of NCT07297342 as "Obesity &Amp; Overweight" (an `&amp;` title-cased upstream), and a few criteria with `&amp;#39;` | Entities are decoded once when the trial and rule files and the `trials` / `criteria` tables are loaded (`present.plain_text`: whole entity names only, a title-cased name tried in lower case, double encoding undone); the pages escape on output. The trial now reads "Obesity & Overweight" |
+
+The service is still read-only (`default_transaction_read_only = on`, 5-second statement timeout, loopback only).
+
+### 8.4 Response times on `stream_judge_1000` (ms, after the fixes)
+
+| Call | median | 95 % | max | size |
+|---|---|---|---|---|
+| `/api/meta`, first | 109 | | | 0.3 KB |
+| `/api/dashboard`, first / cached | 114 / 1.6 | – / 2.1 | – / 2.2 | 90 KB |
+| recommended patients, first / cached | 82 / 12 | | | 3 KB |
+| patient search | 4.6 | 5.9 | 10 | |
+| trial list, first / cached | 46 / 13 | | | 610 KB |
+| patient detail (16 calls) | 27 | 47 | 89 | up to 732 KB |
+| pair detail (89 calls) | 5.1 | 6.5 | 7.7 | up to 36 KB |
+| patient events and summary | 4–10 | 8–25 | 44 | |
+| trial detail, first / repeat | 8.9 / 5.4 | 11 / 8.3 | 12 / 9.1 | 56 KB |
+| unknown ids, bad parameters | about 1 | | | |
+
+Nothing is over 1 s; before the patient split the patient detail took a median of 371 ms and up to 942 ms. On the live schema the dashboard
+answered in a median of 4 ms (95 %: 93 ms, first call 166 ms) while batches were committed every 3 seconds.
+
+### 8.5 Live replay (run 2026-12-03)
+
+```powershell
+# PostgreSQL on host port 15434 on this laptop (8.1); elsewhere drop POSTGRES_PORT / PG_PORT
+$env:PG_PORT="15434"; $env:POSTGRES_PORT="15434"
+.venv\Scripts\python.exe -m ctm.store.apply --schema stream_webdemo
+# create only the new topic (never "07_replay_to_kafka.py topics --recreate": it empties the default topics)
+.venv\Scripts\python.exe -c "import sys; sys.path.insert(0,'src'); from ctm.stream.config import kafka_bootstrap; from ctm.stream.topics import ensure_topics; ensure_topics(kafka_bootstrap(), names=['patient-events-webdemo'])"
+docker compose run --rm --no-deps -e SPARK_DRIVER_MEMORY=4g spark python3 jobs/08_stream_match.py init-state --name webdemo --schema stream_webdemo --master "local[8]" --shuffle-partitions 48 --rules full_a_conv3 --judge-rows latest --async-judge --no-facts-view --sample 1000
+# window 1: the stream
+docker compose run --rm --no-deps --name ctm-stream-webdemo -e SPARK_DRIVER_MEMORY=4g spark python3 jobs/08_stream_match.py run --name webdemo --schema stream_webdemo --master "local[8]" --shuffle-partitions 48 --rules full_a_conv3 --judge-rows latest --topic patient-events-webdemo --max-offsets 50000 --trigger "0 seconds"
+# window 2: the pages on the live schema
+.venv\Scripts\python.exe jobs\12_serve.py --schema stream_webdemo --events-schema web_dev --rules full_a_conv3 --port 8894
+# window 3: once batch 0 is committed, a tick one second before the window, then 200 events per second for 6 minutes
+.venv\Scripts\python.exe jobs\07_replay_to_kafka.py tick --topic patient-events-webdemo --at 2016-10-31T23:59:59Z
+.venv\Scripts\python.exe jobs\07_replay_to_kafka.py run --topic patient-events-webdemo --sample 1000 --rate 200:360 --state data\processed\web_check\live\replayer_webdemo.json --fresh
+# clean up
+docker kill --signal TERM ctm-stream-webdemo
+docker compose run --rm --no-deps spark python3 jobs/08_stream_match.py clean --name webdemo
+.venv\Scripts\python.exe -c "import sys; sys.path.insert(0,'src'); from ctm.stream.config import kafka_bootstrap; from confluent_kafka.admin import AdminClient; [f.result() for f in AdminClient({'bootstrap.servers': kafka_bootstrap()}).delete_topics(['patient-events-webdemo']).values()]"
+```
+
+`--async-judge` sends text criteria to `judge_tasks` only; no judge bridge ran, so no model was called and no answers arrived during the run.
+
+Measured (time series and summary in `data/processed/web_check/live/`):
+
+- **Start**: initial state of the 1,000 patients in 38.6 s (31 s to build); 94,653 pairs. The first batch (loading that state into the stream) took 12 s.
+- **Throughput**: 72,000 events sent in 360 s (200 per second), simulated time from 2016-11-01 to 2017-11-15 (about 12.5 simulated months);
+  about 120 batches with events, a new one about every 3 s, a median of about 600 events (478–799) and about 3 s per batch. While events were
+  flowing the dashboard's recent rate had a median of 200 events per second.
+- **Delay**: the per-batch latency shown on the dashboard (Kafka append to PostgreSQL commit) had, over the polls, a median p50 of 4.7 s and a
+  median p95 of 6.1 s (largest p95 7.7 s); with a 2.5 s poll the number on screen was at most 3 s older than the newest commit (median 2 s).
+  Adding the two, we estimate that a new record shows on the dashboard about 5–8 s after it is sent (not timed end to end).
+- **Movement**: 226 polls, no failed request; the data changed 125 times, at a median of every 2.5 s (the poll interval). The only longer pauses
+  were before the first events (7.5 s) and after the last (17.5 s). Events applied, status changes, batch id, simulated clock and model requests
+  **never went backwards**; candidates and ruled-out counts move both ways, as they should (59,253 → 49,908 candidates, 35,400 → 51,822 ruled out;
+  pairs 94,653 → 101,730 as patients became eligible to new trials). No reset and no flicker were seen: the page redraws only on a new batch.
+- **End**: 71,991 of the 72,000 records applied; we did not trace where the other 9 went. After the last batch the LIVE mark turned to
+  "idle · last batch N s ago" after 10 s.
+- **Patient page**: a patient with records in the run (`4e84274e…`) opened at simulated 2017-07-31 and, after "Reload" at 2017-11-15, showed
+  429 → 428 candidates, 393 → 394 ruled out, 1,388 → 1,390 status changes and a new key moment (2017-10-21, ruled out as time passed).
+- **Hidden tab**: the dashboard skips polls while its tab is hidden (and browsers slow timers there), so a hidden tab showed old numbers;
+  on becoming visible it fetched at once and jumped to the current batch. In the demo keep the dashboard tab in front.
+- **Size**: `stream_webdemo` is 348 MiB after the run (kept; under 1 GB). The checkpoint and the topic were deleted.
+
+### 8.6 Demo on stored data
+
+```powershell
+docker compose up -d                       # Kafka + PostgreSQL (only PostgreSQL is needed for this part)
+.venv\Scripts\python.exe jobs\12_serve.py --schema stream_judge_1000 --events-schema web_dev --rules full_a_conv3
+# same thing: .venv\Scripts\python.exe scripts\demo_bundle.py serve
+# open http://127.0.0.1:8893/  /patient  /query
+```
+
+The header chip should read "schema stream_judge_1000 · rules full_a_conv3 · answers: claude-haiku-5-5", and no yellow bar should appear.
+Database tests on that schema: `$env:CTM_WEB_TEST_SCHEMA="stream_judge_1000"; .venv\Scripts\python.exe -m pytest -q tests\api\test_db.py`.
+Tests (after the entity fix in 8.3): `tests/api` 61 passed with the database up and `CTM_WEB_TEST_SCHEMA=stream_judge_1000`; full suite 1,012 passed, none skipped.
+
+### 8.7 Not verified
+
+- Real model answers arriving during a live run (no judge ran in the live replay; the answer display was checked on stored answers only).
+- macOS; only one Chromium-based browser was used; several viewers at once.
+- More than 1,000 patients with the full rule set; replay rates above 200 events per second with the pages open.
+- A live run at the Mac demo settings (`--speed 131500`, `local[6]`, 12 shuffle partitions).

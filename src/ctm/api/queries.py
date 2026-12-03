@@ -79,13 +79,13 @@ class Store:
     def trials_map(self, conn) -> dict[str, dict]:
         def make():
             rows = conn.execute(f"SELECT * FROM {self.R}.trials").fetchall()
-            return {r["nct_id"]: r for r in rows}
+            return {r["nct_id"]: {**r, "title": P.plain_text(r.get("title"))} for r in rows}
         return self._meta.get(("trials", self.R), make)
 
     def criteria_map(self, conn) -> dict[str, dict]:
         def make():
             rows = conn.execute(f"SELECT criterion_id, nct_id, polarity, status, text FROM {self.R}.criteria").fetchall()
-            return {r["criterion_id"]: r for r in rows}
+            return {r["criterion_id"]: {**r, "text": P.plain_text(r.get("text"))} for r in rows}
         return self._meta.get(("criteria", self.R), make)
 
     def version(self, conn) -> tuple:
@@ -118,9 +118,10 @@ class Store:
             if "model" not in self.columns(conn, self.R, "judge_answers"):
                 return {"models": [], "any_stub": False, "all_stub": False}
             rows = conn.execute(f"SELECT DISTINCT model FROM {self.R}.judge_answers").fetchall()
-            ms = sorted(r["model"] for r in rows if r["model"])
+            ms = sorted(r["model"] for r in rows if r["model"] and not P.is_no_facts(r["model"]))
             stub = [P.is_stub(m) for m in ms]
-            return {"models": ms, "any_stub": any(stub), "all_stub": bool(ms) and all(stub)}
+            return {"models": ms, "any_stub": any(stub), "all_stub": bool(ms) and all(stub),
+                    "no_facts": any(P.is_no_facts(r["model"]) for r in rows)}
         return self._meta.get(("models", self.R), make)
 
     def _answer_causes(self, conn, rows: list[dict]) -> dict:
@@ -137,9 +138,10 @@ class Store:
             want = [r for r in want if r.get("answer_grp") is not None]
             if not want:
                 return {}
+            reason = "answer->>'evidence'" if "answer" in ja else "NULL::text"
             res = conn.execute(
-                f"SELECT patient_id, grp, request_id, criterion_id, verdict, model, tier, outcome "
-                f"FROM {self.R}.judge_answers WHERE patient_id = ANY(%s) AND grp = ANY(%s)",
+                f"SELECT patient_id, grp, request_id, criterion_id, verdict, model, tier, outcome, "
+                f"{reason} AS reason FROM {self.R}.judge_answers WHERE patient_id = ANY(%s) AND grp = ANY(%s)",
                 (list({r["patient_id"] for r in want}), list({r["answer_grp"] for r in want}))).fetchall()
             out: dict = defaultdict(list)
             for x in res:
@@ -173,16 +175,30 @@ class Store:
         crits = [c for c in (r.get("criteria") or "").split("|") if c]
         got = self._answers_of_change(r, crits, answers) if answers else []
         if got:
-            models = sorted({x.get("model") for x in got if x.get("model")})
-            tiers = sorted({x.get("tier") for x in got if x.get("tier")})
+            srcs = {P.answer_source(x.get("model"), x.get("tier")) for x in got}
+            models = sorted({x.get("model") for x in got if x.get("model") and not P.is_no_facts(x.get("model"))})
+            who = [P.answer_who(m, "/".join(sorted({x.get("tier") for x in got if x.get("model") == m and x.get("tier")})))
+                   for m in models]
+            if "no_facts" in srcs:
+                who.append(P.answer_who("none", "rule"))
             if len(got) > 1:
-                what = ", ".join(f"{_short(x['criterion_id'])} {x['verdict']}" for x in got)
+                what = ", ".join(f"{_short(x['criterion_id'])} {P.verdict_label(x['verdict'])}" for x in got[:4])
+                if len(got) > 4:
+                    what += f" and {len(got) - 4} more"
             else:
-                what = str(got[0]["verdict"])
+                what = P.verdict_label(got[0]["verdict"])
+                if got[0].get("reason"):
+                    what += f" ({P.short(got[0]['reason'], 140)})"
             plural = "s" if len(got) > 1 else ""
+            head = "Answer without model" if srcs == {"no_facts"} else "Model answer"
             ev = {"event_id": None, "kind": "answer", "code": None,
                   "stub": any(P.is_stub(m) for m in models),
-                  "text": f"Model answer{plural}: {what} ({', '.join(models + tiers)})"}
+                  "text": f"{head}{plural}: {what} [{'; '.join(who)}]",
+                  "answers": [{"criterion_id": x["criterion_id"], "verdict": x.get("verdict"),
+                               "verdict_label": P.verdict_label(x.get("verdict")),
+                               "reason": P.short(x.get("reason"), 300), "model": x.get("model"),
+                               "tier": x.get("tier"), "stub": P.is_stub(x.get("model")),
+                               "source": P.answer_source(x.get("model"), x.get("tier"))} for x in got]}
         elif r.get("trigger") in ("answer", "judge"):
             ev = {"event_id": None, "kind": "answer", "code": None, "stub": None, "text": "Model answer"}
         elif r.get("event_id") or r.get("event_kind"):
@@ -303,9 +319,10 @@ class Store:
             f"SELECT status, tracked, coalesce(deceased, false) AS deceased, LEAST(coalesce(pending,0), 3) AS b, "
             f"count(*) AS n FROM {R}.pair_status GROUP BY 1, 2, 3, 4").fetchall()
         counts = {"ruled_out": 0, "ruled_out_deceased": 0, "candidates": 0,
-                  "candidates_by_items_left": {"0": 0, "1": 0, "2": 0, "3+": 0}, "pairs": 0}
+                  "candidates_by_items_left": {"0": 0, "1": 0, "2": 0, "3+": 0}, "pairs": 0, "tracked": 0}
         for r in pairs:
             counts["pairs"] += r["n"]
+            counts["tracked"] += r["n"] if r["tracked"] else 0
             if r["status"] == "ineligible":
                 counts["ruled_out"] += r["n"]
                 if r["deceased"]:
@@ -353,7 +370,8 @@ class Store:
                           (cutoff,)).fetchone()["b"]
         rows = conn.execute(
             f"SELECT from_status, to_status, trigger, event_kind, count(*) AS n FROM {R}.status_changes "
-            f"WHERE batch_id >= %s AND ts >= %s GROUP BY 1, 2, 3, 4", (b0, cutoff)).fetchall()
+            f"WHERE batch_id >= %s AND ts >= %s AND trigger IS DISTINCT FROM 'initial_load' GROUP BY 1, 2, 3, 4",
+            (b0, cutoff)).fetchall()
         by_change, by_trigger, ruled_out_by_kind = Counter(), Counter(), Counter()
         for r in rows:
             k = P.change_kind(r["from_status"], r["to_status"])
@@ -366,7 +384,7 @@ class Store:
             f"SELECT nct_id, "
             f"count(*) FILTER (WHERE to_status IN {CAND} AND (from_status IS NULL OR from_status = 'ineligible')) AS gained, "
             f"count(*) FILTER (WHERE from_status IN {CAND} AND to_status = 'ineligible') AS lost "
-            f"FROM {R}.status_changes WHERE batch_id >= %s AND ts >= %s GROUP BY 1 "
+            f"FROM {R}.status_changes WHERE batch_id >= %s AND ts >= %s AND trigger IS DISTINCT FROM 'initial_load' GROUP BY 1 "
             f"ORDER BY count(*) FILTER (WHERE (to_status IN {CAND}) <> (coalesce(from_status,'ineligible') IN {CAND})) DESC "
             f"LIMIT 5", (b0, cutoff)).fetchall()
         gained = by_change["admitted_candidate"] + by_change["back_to_candidate"]
@@ -440,40 +458,44 @@ class Store:
     def _clock(self, conn):
         return conn.execute(f"SELECT max(sim_ts_max) AS c FROM {self.R}.batch_metrics").fetchone()["c"]
 
+    # moments of a patient: a pair became a candidate or was ruled out after the initial load
+    _FLIP = (f"(sc.to_status IN {CAND} AND (sc.from_status IS NULL OR sc.from_status = 'ineligible')) OR "
+             f"(sc.from_status IN {CAND} AND sc.to_status = 'ineligible')")
+
     def patient(self, pid: str) -> dict:
+        """The patient and a one-line summary of every pair; the details of a pair (reasons, evidence, items
+        left, history) come from :meth:`patient_pair` when it is opened. With the full rule set a patient
+        has up to ~1,400 pairs and ~31,000 status changes: sending all details at once was 10-18 MB."""
         R = self.R
         with self.pool.connection() as conn:
             p = conn.execute(f"SELECT * FROM {R}.patients WHERE patient_id = %s", (pid,)).fetchone()
             if p is None:
                 raise NotFound(pid)
             clock = self._clock(conn)
-            pairs = conn.execute(f"SELECT * FROM {R}.pair_status WHERE patient_id = %s", (pid,)).fetchall()
+            pairs = conn.execute(
+                f"SELECT nct_id, status, pending, failed, breakdown, deceased, tracked, last_change_ts, sim_ts, "
+                f"(SELECT array_agg(f->>0) FROM jsonb_array_elements(coalesce(failed_criteria, '[]'::jsonb)) f) "
+                f"AS failed_ids FROM {R}.pair_status WHERE patient_id = %s", (pid,)).fetchall()
+            n_changes = conn.execute(f"SELECT count(*) AS n FROM {R}.status_changes WHERE patient_id = %s",
+                                     (pid,)).fetchone()["n"]
             sel, join = self._event_cols(conn)
-            changes = conn.execute(
+            moments = conn.execute(
                 f"SELECT sc.*, {sel} FROM {R}.status_changes sc {join} WHERE sc.patient_id = %s "
-                f"ORDER BY sc.ts, sc.batch_id, sc.src, sc.seq", (pid,)).fetchall()
-            judge = {r["nct_id"]: r for r in conn.execute(
-                f"SELECT nct_id, count(*) AS n, max(ts) AS last FROM {R}.judge_requests WHERE patient_id = %s "
-                f"GROUP BY 1", (pid,)).fetchall()}
-            answers = self._answers_for(conn, pid)
-            causes = self._answer_causes(conn, changes)
+                f"AND sc.trigger <> 'initial_load' AND ({self._FLIP}) "
+                f"ORDER BY sc.ts DESC, sc.batch_id DESC, sc.src DESC, sc.seq DESC LIMIT 40", (pid,)).fetchall()
+            moments.reverse()
+            judge = self._judge_requests(conn, pid)
+            n_answers = self._applied_answers(conn, pid)
+            causes = self._answer_causes(conn, moments)
             trials = self.trials_map(conn)
-            crit = self.criteria_map(conn)
 
         demo = self.ref.demographics.get(pid, {})
         died = p.get("death_date")
-        hist = defaultdict(list)
-        for r in changes:
-            hist[r["nct_id"]].append(self._change(r, None, causes))
-        out_pairs = [self._pair(r, trials, crit, hist.get(r["nct_id"], []), judge.get(r["nct_id"]), answers)
-                     for r in pairs]
+        out_pairs = [self._pair_summary(r, trials, judge.get(r["nct_id"])) for r in pairs]
         cands = sorted((x for x in out_pairs if x["state"] == "candidate"),
                        key=lambda x: (x["pending"], x["nct_id"]))
         ruled = sorted((x for x in out_pairs if x["state"] == "ruled_out"),
                        key=lambda x: (x["last_change_ts"] or "", x["nct_id"]), reverse=True)
-        moments = [c for r in changes for c in [self._change(r, trials, causes)]
-                   if c["change"] in ("ruled_out", "back_to_candidate", "admitted_candidate")
-                   and c["trigger"] != "initial_load"]
         return {
             "patient": {"patient_id": pid, "cohort": p.get("cohort"), "sex": p.get("sex"),
                         "birth_date": P.iso(p.get("birth_date")), "death_date": P.iso(died),
@@ -484,32 +506,92 @@ class Store:
             "clock": P.iso(clock),
             "counts": {"candidates": len(cands), "ruled_out": len(ruled),
                        "candidates_by_items_left": dict(Counter(P.bucket(x["pending"]) for x in cands)),
-                       "status_changes": len(changes),
-                       "judge_requests": sum(j["n"] for j in judge.values())},
+                       "status_changes": n_changes,
+                       "judge_requests": sum(j["n"] for j in judge.values()),
+                       "judge_latest_only": any(j.get("latest_only") for j in judge.values()),
+                       "answers": n_answers},
             "candidates": cands,
             "ruled_out": ruled,
-            "moments": moments[-40:],
-            "answers_available": answers is not None,
+            "moments": [self._change(r, trials, causes) for r in moments],
+            "answers_available": n_answers is not None,
+            "pair_details": "/api/patients/{patient_id}/pairs/{nct_id}",
         }
 
-    def _answers_for(self, conn, pid: str) -> dict | None:
-        """criterion_id -> the latest model answer for this patient, when the stream writes answers."""
+    def _pair_summary(self, r: dict, trials: dict, judge: dict | None) -> dict:
+        t = trials.get(r["nct_id"]) or {}
+        return {"nct_id": r["nct_id"], "title": t.get("title"), "diseases": t.get("diseases"),
+                "state": P.state_of(r["status"]), "label": P.pair_label(r["status"], r.get("pending")),
+                "pending": int(r.get("pending") or 0), "failed_n": int(r.get("failed") or 0),
+                "failed_ids": [c for c in (r.get("failed_ids") or []) if c],
+                "breakdown": r.get("breakdown") or {}, "deceased": bool(r.get("deceased")),
+                "tracked": bool(r.get("tracked")), "last_change_ts": P.iso(r.get("last_change_ts")),
+                "judge": ({"requests": judge["n"], "last": P.iso(judge["last"]), "latest_only": bool(judge.get("latest_only"))}
+                          if judge else {"requests": 0, "last": None, "latest_only": False})}
+
+    def patient_pair(self, pid: str, nct: str) -> dict:
+        """One pair in full: failed criteria with evidence, items left by kind with answers, its history."""
+        R = self.R
+        with self.pool.connection() as conn:
+            r = conn.execute(f"SELECT * FROM {R}.pair_status WHERE patient_id = %s AND nct_id = %s",
+                             (pid, nct)).fetchone()
+            if r is None:
+                raise NotFound(f"{pid} {nct}")
+            sel, join = self._event_cols(conn)
+            changes = conn.execute(
+                f"SELECT sc.*, {sel} FROM {R}.status_changes sc {join} WHERE sc.patient_id = %s AND sc.nct_id = %s "
+                f"ORDER BY sc.ts, sc.batch_id, sc.src, sc.seq", (pid, nct)).fetchall()
+            judge = self._judge_requests(conn, pid, nct)
+            answers = self._answers_for(conn, pid, nct)
+            causes = self._answer_causes(conn, changes)
+            trials = self.trials_map(conn)
+            crit = self.criteria_map(conn)
+        hist = [self._change(c, None, causes) for c in changes]
+        return {**self._pair(r, trials, crit, hist, judge.get(nct), answers), "patient_id": pid}
+
+    def _applied_answers(self, conn, pid: str) -> int | None:
+        cols = self.columns(conn, self.R, "judge_answers")
+        if not {"patient_id", "outcome"} <= cols:
+            return None
+        return conn.execute(f"SELECT count(*) AS n FROM {self.R}.judge_answers WHERE patient_id = %s "
+                            f"AND outcome = 'applied'", (pid,)).fetchone()["n"]
+
+    def _judge_requests(self, conn, pid: str, nct: str | None = None) -> dict:
+        """nct_id -> {n, last}: model requests of this patient's pairs.
+
+        Runs with ``--judge-rows latest`` (the full rule set, e.g. ``stream_judge_1000``) do not keep every
+        request, only the newest per (patient, criterion) in ``judge_latest``; then ``n`` counts criteria
+        sent to the model (``latest_only``), not requests.
+        """
+        R = self.R
+        out = {}
+        where, args = "patient_id = %s", [pid]
+        if nct:
+            where += " AND nct_id = %s"
+            args.append(nct)
+        if self.columns(conn, R, "judge_requests"):
+            out = {r["nct_id"]: dict(r) for r in conn.execute(
+                f"SELECT nct_id, count(*) AS n, max(ts) AS last FROM {R}.judge_requests WHERE {where} "
+                f"GROUP BY 1", args).fetchall()}
+        if not out and {"patient_id", "nct_id", "ts"} <= self.columns(conn, R, "judge_latest"):
+            out = {r["nct_id"]: {**r, "latest_only": True} for r in conn.execute(
+                f"SELECT nct_id, count(*) AS n, max(ts) AS last FROM {R}.judge_latest WHERE {where} "
+                f"GROUP BY 1", args).fetchall()}
+        return out
+
+    def _answers_for(self, conn, pid: str, nct: str | None = None) -> dict | None:
+        """criterion_id -> the latest model answer for this patient (one trial's criteria with ``nct``)."""
         for t in ANSWER_TABLES:
             cols = self.columns(conn, self.R, t)
             if {"patient_id", "criterion_id"} <= cols:
                 order = [c for c in ("batch_id", "seq", "answered_at", "at") if c in cols]
-                rows = conn.execute(f"SELECT * FROM {self.R}.{t} WHERE patient_id = %s"
-                                    + (f" ORDER BY {', '.join(order)}" if order else ""), (pid,)).fetchall()
-                out = {}
-                for r in rows:
-                    a = dict(r.get("answer") or {}) if isinstance(r.get("answer"), dict) else {}
-                    a.update({k: r[k] for k in ("verdict", "tier", "model", "evidence", "confidence", "outcome")
-                              if r.get(k) is not None})
-                    out[r["criterion_id"]] = {k: P.iso(a.get(k)) for k in
-                                              ("verdict", "confidence", "tier", "model", "evidence", "outcome",
-                                               "answered_at") if a.get(k) is not None}
-                    out[r["criterion_id"]]["stub"] = P.is_stub(a.get("model"))
-                return out
+                where, args = "patient_id = %s", [pid]
+                if nct:  # criterion ids are "<nct>:<inc|exc>:<n>". Not a range test: the database collation is
+                    # linguistic, so ':' / ';' bounds do not order as in C (that version found no answers at all)
+                    where += " AND starts_with(criterion_id, %s)"
+                    args.append(nct + ":")
+                rows = conn.execute(f"SELECT * FROM {self.R}.{t} WHERE {where}"
+                                    + (f" ORDER BY {', '.join(order)}" if order else ""), args).fetchall()
+                return latest_answers(rows)
         return None
 
     def _criterion(self, cid: str, crit: dict) -> dict:
@@ -517,10 +599,13 @@ class Store:
         rr = self.ref.rules.get(cid) or {}
         pol = c.get("polarity") or rr.get("polarity") or {"inc": "inclusion", "exc": "exclusion"}.get(
             (cid.split(":") + ["", ""])[1], "unknown")
-        return {"criterion_id": cid, "polarity": pol, "status": c.get("status") or rr.get("status"),
+        status = c.get("status") or rr.get("status")
+        category = P.criterion_category(status, rr.get("opaque"))
+        return {"criterion_id": cid, "polarity": pol, "status": status,
+                "category": category, "category_label": P.CRITERION_STATUS_LABELS.get(category, category),
                 "text": c.get("text") or rr.get("text"), "rule_text": rr.get("rule_text"),
                 "reason": rr.get("reason"), "missing_concepts": rr.get("missing_concepts") or [],
-                "opaque": rr.get("opaque") or []}
+                "opaque": rr.get("opaque") or [], "in_rule_file": bool(rr)}
 
     def _pair(self, r: dict, trials: dict, crit: dict, history: list, judge: dict | None,
               answers: dict | None) -> dict:
@@ -553,8 +638,13 @@ class Store:
                     e = P.evidence_text(ev)
                     e["threshold"] = P.threshold_for(expr, ev)
                     pev.append(e)
-            groups[kind or "?"].append({**self._criterion(cid, crit), "answer": (answers or {}).get(cid),
-                                        "evidence": pev})
+            ans = (answers or {}).get(cid)
+            if (kind == "text" and ans and ans.get("outcome", "applied") == "applied"
+                    and ans.get("verdict") == "unknown"):
+                # answered, and the answer left it open: not "awaiting" any more. (A met / not met answer on a
+                # still-pending item means the facts changed since, and a new answer is awaited.)
+                kind = "text_unknown"
+            groups[kind or "?"].append({**self._criterion(cid, crit), "answer": ans, "evidence": pev})
         pending_groups = [{"kind": k, "label": P.KIND_LABELS.get(k, k), "items": groups[k]}
                           for k in P.KIND_ORDER + sorted(set(groups) - set(P.KIND_ORDER)) if k in groups]
         t = trials.get(nct) or {}
@@ -567,7 +657,8 @@ class Store:
             "last_change_ts": P.iso(r.get("last_change_ts")), "sim_ts": P.iso(r.get("sim_ts")),
             "failed": failed, "pending_groups": pending_groups,
             "history": history,
-            "judge": {"requests": judge["n"], "last": P.iso(judge["last"])} if judge else {"requests": 0, "last": None},
+            "judge": ({"requests": judge["n"], "last": P.iso(judge["last"]), "latest_only": bool(judge.get("latest_only"))}
+                      if judge else {"requests": 0, "last": None, "latest_only": False}),
         }
 
     def patient_events(self, pid: str, phase: str = "replay", kind: str | None = None,
@@ -716,7 +807,7 @@ class Store:
         criteria = []
         for cid in sorted((c for c, v in crit.items() if v["nct_id"] == nct), key=ckey):
             c = self._criterion(cid, crit)
-            c["status_label"] = P.CRITERION_STATUS_LABELS.get(c["status"], c["status"])
+            c["status_label"] = c["category_label"]
             c["rules_out_n"] = failed_n.get(cid, 0)
             c["open_for_candidates_n"] = pending_n.get(cid, 0)
             criteria.append(c)
@@ -746,7 +837,22 @@ class Store:
         """What every page needs to know about the schema (for the stub-answer banner)."""
         with self.pool.connection() as conn:
             return {"schema": self.R, "events_schema": self.E, "events_table": self.has_events(conn),
-                    "answers": self.answer_models(conn)}
+                    "answers": self.answer_models(conn), "rules": self.rules_coverage(conn)}
+
+    def rules_coverage(self, conn) -> dict:
+        """Share of the schema's criteria found in the rule file the service loaded (cached 30 s).
+
+        Below 95 % the service was most likely started with another rule set than the stream's
+        (``jobs/12_serve.py --rules``); the pages then show a warning bar.
+        """
+        def make():
+            crit = self.criteria_map(conn)
+            rules = getattr(self.ref, "rules", None) or {}
+            hit = sum(1 for c in crit if c in rules)
+            share = round(hit / len(crit), 4) if crit else None
+            return {"name": getattr(self.s, "rules_name", None), "criteria": len(crit), "in_rule_file": hit,
+                    "share": share, "ok": share is None or share >= 0.95}
+        return self._meta.get(("rules", self.R), make)
 
     def health(self) -> dict:
         with self.pool.connection() as conn:
@@ -755,6 +861,34 @@ class Store:
                 "SELECT table_name FROM information_schema.tables WHERE table_schema = %s", (self.R,)).fetchall())
             ev = self.has_events(conn)
         return {"db": ok, "schema": self.R, "events_schema": self.E, "tables": tables, "events_table": ev}
+
+
+def latest_answers(rows: list[dict]) -> dict:
+    """criterion_id -> the answer to show (rows in arrival order).
+
+    The newest *applied* answer wins: it is the one the pair's status is built on. An answer that arrived
+    stale (facts changed), for an untracked pair or as a duplicate is shown only when no answer was applied.
+    """
+    out: dict = {}
+    for r in rows:
+        a = dict(r.get("answer") or {}) if isinstance(r.get("answer"), dict) else {}
+        a.update({k: r[k] for k in ("verdict", "tier", "model", "evidence", "confidence", "outcome")
+                  if r.get(k) is not None})
+        cid = r["criterion_id"]
+        prev = out.get(cid)
+        if prev is not None and prev.get("outcome", "applied") == "applied" and a.get("outcome", "applied") != "applied":
+            continue
+        x = {k: P.iso(a.get(k)) for k in ("verdict", "confidence", "tier", "model", "evidence", "outcome", "answered_at")
+             if a.get(k) is not None}
+        if isinstance(x.get("confidence"), (int, float)):
+            x["confidence"] = round(float(x["confidence"]), 2)
+        if "evidence" in x:
+            x["evidence"] = P.short(x["evidence"], 300)
+        x["verdict_label"] = P.verdict_label(x.get("verdict"))
+        x["stub"] = P.is_stub(a.get("model"))
+        x["source"] = P.answer_source(a.get("model"), a.get("tier"))
+        out[cid] = x
+    return out
 
 
 def monthly_counts(deltas: list[dict], clock) -> list[dict]:

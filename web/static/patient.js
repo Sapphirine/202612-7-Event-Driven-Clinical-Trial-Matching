@@ -53,13 +53,21 @@ function evidenceTable(evs) {
     `</tbody></table></div>`;
 }
 
+const OUTCOME_NOTE = {
+  stale: "not used: the facts changed before it arrived",
+  untracked: "not used: the pair was no longer tracked",
+  duplicate: "ignored: a copy of an answer already applied",
+};
+
 function answerLine(a) {
   if (!a) return "";
-  return `<div class="small" style="margin-top:2px">Model answer: <b>${esc(a.verdict || "?")}</b>${stubTag(a.stub)}` +
-    (a.confidence != null ? ` (confidence ${esc(a.confidence)})` : "") +
-    (a.model ? ` · ${esc(a.tier || "")} ${esc(a.model)}` : "") +
-    (a.outcome && a.outcome !== "applied" ? ` · <span class="muted">${esc(a.outcome)} (facts changed before it arrived)</span>` : "") +
-    (a.evidence ? ` — <span class="muted">${esc(a.evidence)}</span>` : "") + `</div>`;
+  const conf = typeof a.confidence === "number" ? a.confidence.toFixed(2) : a.confidence;
+  const noModel = a.source === "no_facts";
+  return `<div class="small" style="margin-top:2px">${noModel ? "Answer without model" : "Model answer"}: <b>${esc(a.verdict_label || verdictLabel(a.verdict))}</b>${stubTag(a.stub)}` +
+    (a.evidence ? ` — “${esc(a.evidence)}”` : "") +
+    `<span class="muted">` + (conf != null && !noModel ? ` · confidence ${esc(conf)}` : "") +
+    (noModel ? " · decided by rule, no model call" : a.model ? ` · ${esc(a.model)}${a.tier ? " (" + esc(a.tier) + ")" : ""}` : "") + `</span>` +
+    (a.outcome && a.outcome !== "applied" ? ` · <span class="muted">${esc(OUTCOME_NOTE[a.outcome] || a.outcome)}</span>` : "") + `</div>`;
 }
 
 function failedBlock(p) {
@@ -95,8 +103,9 @@ function historyBlock(h) {
 }
 
 function pairCard(p) {
+  const ids = p.failed_ids || (p.failed || []).map((c) => c.criterion_id);
   const reason = p.state === "ruled_out"
-    ? `<span class="small muted">${p.deceased ? "patient died" : p.failed.map((c) => critShort(c.criterion_id)).join(", ")}</span>`
+    ? `<span class="small muted">${p.deceased ? "patient died" : ids.slice(0, 6).map(critShort).map(esc).join(", ") + (ids.length > 6 ? ` +${ids.length - 6}` : "")}</span>`
     : kindChips(p.breakdown);
   return `<div class="pair" id="pair-${esc(p.nct_id)}" data-nct="${esc(p.nct_id)}">` +
     `<div class="hd">${stateBadge(p.state, p.label)} <span class="mono">${esc(p.nct_id)}</span>` +
@@ -111,23 +120,61 @@ function pairBody(p) {
     : `<h3>Items left to confirm: ${p.pending}</h3>${pendingBlock(p)}`;
   return left +
     `<h3>History of this pair (${p.history.length})</h3>${historyBlock(p.history)}` +
-    `<div class="small muted mt">Model requests issued for this pair: <b>${n(p.judge.requests)}</b>${p.judge.last ? ` (last ${day(p.judge.last)})` : ""} · ` +
+    `<div class="small muted mt">${p.judge.latest_only ? "Criteria of this pair sent to the model (latest request each)" : "Model requests issued for this pair"}: ` +
+    `<b>${n(p.judge.requests)}</b>${p.judge.last ? ` (last ${day(p.judge.last)})` : ""} · ` +
     `<a href="/query?trial=${encodeURIComponent(p.nct_id)}">trial criteria and candidates</a></div>`;
 }
 
+/* a patient can have ~1,400 pairs: show the first PAIRS_SHOWN of each column (all of them when a linked
+   pair is further down), and a button for the rest */
+const PAIRS_SHOWN = 50;
+function pairList(id, list, target, empty) {
+  const el = document.getElementById(id);
+  if (!list.length) { el.innerHTML = empty; return; }
+  const k = target ? list.findIndex((p) => p.nct_id === target) : -1;
+  const shown = k >= PAIRS_SHOWN ? list.length : Math.min(PAIRS_SHOWN, list.length);
+  el.innerHTML = list.slice(0, shown).map(pairCard).join("") +
+    (shown < list.length ? `<button class="more mt">Show all ${n(list.length)} (${n(list.length - shown)} more)</button>` : "");
+  const btn = el.querySelector("button.more");
+  if (btn) btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    btn.insertAdjacentHTML("beforebegin", list.slice(shown).map(pairCard).join(""));
+    btn.remove();
+  });
+}
+
+/* the details of a pair are fetched when it is opened (a patient can have ~1,400 pairs) */
+async function fillPair(nct, body) {
+  const pid = current.patient.patient_id;
+  body.innerHTML = `<div class="empty">loading…</div>`;
+  body.dataset.filled = "1";
+  try {
+    const p = await api(`/api/patients/${encodeURIComponent(pid)}/pairs/${encodeURIComponent(nct)}`);
+    if (!current || current.patient.patient_id !== pid) return;
+    body.innerHTML = pairBody(p);
+  } catch (e) {
+    body.innerHTML = `<div class="err">${esc(e.message)}</div>`;
+    delete body.dataset.filled;   // try again on the next open
+  }
+}
+
 function togglePair(nct, open, scroll) {
-  const el = document.getElementById("pair-" + nct);
-  if (!el || !current) return;
-  const p = current._pairs[nct];
+  let el = document.getElementById("pair-" + nct);
+  if (!el && current && current._pairs[nct]) {   // a pair behind "Show all": render the rest first
+    document.querySelectorAll("#content button.more").forEach((b) => b.click());
+    el = document.getElementById("pair-" + nct);
+  }
+  if (!el || !current) return Promise.resolve();
   const body = el.querySelector("[data-body]");
   const willOpen = open === undefined ? !el.classList.contains("open") : open;
-  if (willOpen && !body.dataset.filled) { body.innerHTML = pairBody(p); body.dataset.filled = "1"; }
+  const done = willOpen && !body.dataset.filled ? fillPair(nct, body) : Promise.resolve();
   el.classList.toggle("open", willOpen);
   if (willOpen && scroll) {
     el.scrollIntoView({ behavior: "smooth", block: "start" });
     el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash");
     history.replaceState(null, "", location.pathname + location.search + "#" + nct);
   }
+  return done;
 }
 
 /* ------------------------------------------------------------------ timeline */
@@ -224,7 +271,9 @@ async function openPatient(pid, nctFromHash) {
   const kindOpts = Object.entries(sum.kinds || {}).map(([k, v]) => `<option value="${esc(k)}">${esc(v.label)}</option>`).join("");
   content.innerHTML =
     `<div class="panel"><div class="row" style="justify-content:space-between">` +
-    `<h1 style="margin:0">Patient <span class="mono">${esc(pt.patient_id)}</span></h1><span class="muted small">simulated clock ${day(d.clock)}</span></div>` +
+    `<h1 style="margin:0">Patient <span class="mono">${esc(pt.patient_id)}</span></h1>` +
+    `<span class="row small"><span class="muted">simulated clock ${day(d.clock)} · loaded ${new Date().toTimeString().slice(0, 8)}</span>` +
+    `<button id="reload" title="fetch this patient again (during a live replay the pairs change)">Reload</button></span></div>` +
     `<div class="row small" style="gap:16px;margin-top:6px">` +
     `<span><b>${esc(pt.sex === "F" ? "Female" : pt.sex === "M" ? "Male" : pt.sex || "?")}</b>, ${pt.age_at_clock != null ? pt.age_at_clock + " years" : "age ?"}${pt.deceased_by_clock ? " at death" : ""}</span>` +
     `<span>born ${esc(pt.birth_date || "?")}</span>` + (pt.death_date ? `<span style="color:var(--out)">died ${esc(pt.death_date)}</span>` : "") +
@@ -232,7 +281,9 @@ async function openPatient(pid, nctFromHash) {
     `<span>${n((sum.phases && sum.phases.history || {}).events)} history + ${n((sum.phases && sum.phases.replay || {}).events)} replayed records</span></div>` +
     `<div class="row" style="gap:8px;margin-top:8px"><span class="badge b-cand">${c.candidates} candidates</span>` +
     ["0", "1", "2", "3+"].map((k) => `<span class="muted small">${k} left: <b>${b[k] || 0}</b></span>`).join("") +
-    `<span class="badge b-out">${c.ruled_out} ruled out</span><span class="muted small">${n(c.status_changes)} status changes · ${n(c.judge_requests)} model requests</span></div></div>` +
+    `<span class="badge b-out">${c.ruled_out} ruled out</span><span class="muted small">${n(c.status_changes)} status changes · ` +
+    `${n(c.judge_requests)} ${c.judge_latest_only ? "criteria sent to the model" : "model requests"}` +
+    (c.answers != null ? ` · ${n(c.answers)} model answers applied` : "") + `</span></div></div>` +
 
     `<div class="panel mt"><h2>Records per month in the replay window, and pair changes <span class="muted small">(hover for numbers)</span></h2>${!sum.available ? '<div class="empty">Events table not loaded.</div>' : noEvents ? `<div class="empty">This patient's records are not in ${esc((META && META.events_schema) || "the")}.events (only the patients loaded by scripts/web_load_events.py are). Status changes, reasons and history below come from the stream and are complete.</div>` : timelineSvg(sum, d.clock)}</div>` +
     `<div class="panel mt"><h2>Key moments: a new record or the passing of time changed a pair <span class="muted small">(newest first; click to open the pair)</span></h2><div id="moments" class="scroll" style="max-height:240px"></div></div>` +
@@ -254,13 +305,20 @@ async function openPatient(pid, nctFromHash) {
     `<span class="mono small muted">${m.criteria.map(critShort).map(esc).join(", ")}</span></div>` +
     `<div class="small">${m.event ? "caused by " + esc(m.event.text) + stubTag(m.event.stub) : `<span class="muted">${esc(m.trigger_label)}</span>`}</div></div>`).join("")
     : `<div class="empty">No status flips after the initial load.</div>`;
-  document.getElementById("cands").innerHTML = d.candidates.map(pairCard).join("") || `<div class="empty">No candidate trials.</div>`;
-  document.getElementById("outs").innerHTML = d.ruled_out.map(pairCard).join("") || `<div class="empty">None.</div>`;
+  const target0 = nctFromHash || decodeURIComponent((location.hash || "").slice(1));
+  pairList("cands", d.candidates, target0, `<div class="empty">No candidate trials.</div>`);
+  pairList("outs", d.ruled_out, target0, `<div class="empty">None.</div>`);
 
   document.getElementById("evPhase").addEventListener("change", (e) => { evState.phase = e.target.value; loadEvents(true); });
   document.getElementById("evKind").addEventListener("change", (e) => { evState.kind = e.target.value; loadEvents(true); });
   document.getElementById("evOnly").addEventListener("change", (e) => { evState.only = e.target.checked; loadEvents(true); });
   document.getElementById("evMore").addEventListener("click", () => loadEvents(false));
+  document.getElementById("reload").addEventListener("click", () => {
+    const open = [...document.querySelectorAll(".pair.open")].map((el) => el.dataset.nct);
+    const y = window.scrollY;
+    openPatient(pid).then(() => Promise.all(open.map((nct) => togglePair(nct, true, false))))
+      .then(() => window.scrollTo(0, y));
+  });
   evState = { before: null, kind: "", phase: "replay", only: false, rows: [] };
   loadEvents(true);
 

@@ -144,6 +144,10 @@ cannot run on an Apple Silicon Mac. The static part does not need the Spark imag
        --name live --schema stream_live --sample 1000 --rules full_a_conv3 --master "local[6]" --shuffle-partitions 12
    ```
 
+   **Warning:** `topics --recreate` deletes and recreates the default topics (`patient-events`, `trial-updates`)
+   with everything in them. It must only ever be run on a machine whose default topics hold nothing we need (the
+   demo Mac). Never run it on the Windows laptop, where those topics hold the recorded runs.
+
    The bundle holds events only for the 1,000 sample patients, so `--sample 1000` (seed 6893) must stay as is:
    another sample size draws other patients, whose events are not on the Mac.
 
@@ -156,8 +160,9 @@ docker compose up -d                                  # Kafka + PostgreSQL
 .venv/bin/python scripts/demo_bundle.py serve         # static part: http://127.0.0.1:8893/  (schema stream_judge_1000, full rules)
 ```
 
-`scripts/demo_bundle.py serve` is `jobs/12_serve.py` with the full rule set: `jobs/12_serve.py` reads only the
-pilot rules, so the rule text and thresholds of most of the 1,795 trials would be empty there.
+`scripts/demo_bundle.py serve` is the same as `jobs/12_serve.py --schema stream_judge_1000 --rules full_a_conv3`.
+Without `--rules full_a_conv3`, `jobs/12_serve.py` loads the pilot rules, and the rule text and thresholds of most of
+the 1,795 trials would be empty (the pages then show a warning bar).
 
 Live segment, three terminal windows **[verified on Windows only, with other schemas and sample sizes]**:
 
@@ -198,7 +203,9 @@ rm -f data/processed/stream/replayer/live.json
 # then step 7's init-state again
 ```
 
-The static part needs no reset (the web service is read-only).
+The `topics --recreate` line carries the same warning as in step 7: it empties the default topics, so it must only
+ever be run on a machine whose default topics hold nothing we need. The static part needs no reset (the web service
+is read-only).
 
 ## 6. Host memory cap on macOS
 

@@ -45,6 +45,10 @@ class FakeStore:
             raise NotFound(pid)
         return {"patient": {"patient_id": pid}}
 
+    def patient_pair(self, pid, nct):
+        self._hit("pair", pid, nct)
+        return {"nct_id": nct}
+
     def patient_events(self, *a):
         self._hit("events", *a)
         return {"events": []}
@@ -93,6 +97,8 @@ def test_api_routes_and_notice(client):
     assert client.get("/api/patients/abc-123").json()["patient"]["patient_id"] == "abc-123"
     assert client.get("/api/patients/abc-123/events?phase=all&limit=5").status_code == 200
     assert client.get("/api/patients/abc-123/event_summary").status_code == 200
+    assert client.get("/api/patients/abc-123/pairs/NCT00000001").json() == {"nct_id": "NCT00000001"}
+    assert client.get("/api/patients/abc-123/pairs/DROP").status_code == 404
     assert client.get("/api/trials").status_code == 200
     assert client.get("/api/trials/NCT00000001").json()["trial"]["nct_id"] == "NCT00000001"
     assert client.get("/api/registry").status_code == 200

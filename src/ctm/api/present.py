@@ -8,14 +8,51 @@ candidate with 0 items left).
 from __future__ import annotations
 
 import copy
+import html
+import html.entities
+import re
 from datetime import date, datetime, timezone
 from typing import Any, Iterable
 
 from ctm.convert.render import render as _render
 
+_HTML5 = html.entities.html5
+_ENTITY = re.compile(r"&(#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
+
+
+def _decode_entity(m: re.Match) -> str:
+    raw, name = m.group(0), m.group(1)
+    if name.startswith("#"):
+        return html.unescape(raw)
+    # whole names only (html.unescape would also read "&notin" inside "&notanentity;"). An entity name
+    # that went through title-casing upstream ("&Amp;") is tried in lower case; names are case-sensitive,
+    # so the exact spelling comes first.
+    return _HTML5.get(name + ";") or _HTML5.get(name.lower() + ";") or raw
+
+
+def plain_text(s: Any) -> Any:
+    """Registry text as plain characters: HTML entities decoded when the text is loaded.
+
+    Some registry strings carry entities (``&amp;``), a few of them encoded twice (``&amp;#39;``) or
+    title-cased with the condition name (``Obesity &Amp; Overweight``). The pages escape on output,
+    so text must reach them decoded. Up to three passes cover the double encoding; anything that is
+    not a string is returned as it is.
+    """
+    if not isinstance(s, str) or "&" not in s:
+        return s
+    for _ in range(3):
+        nxt = _ENTITY.sub(_decode_entity, s)
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
 # pending kinds written by the stream (pair_status.breakdown / pending_criteria)
 KIND_LABELS = {
     "text": "Awaiting model answer",
+    # not a stream kind: a pending text item whose applied model answer was "unknown" (the page splits it
+    # off from "text", so a real answer is never shown as still awaited)
+    "text_unknown": "Answered: cannot tell",
     "human": "Needs a person",
     "data_missing": "Not in the data",
     "partial_rule": "Opaque part of a rule",
@@ -26,11 +63,32 @@ KIND_ORDER = list(KIND_LABELS)
 
 CRITERION_STATUS_LABELS = {
     "rule": "Executable rule",
+    "partial_rule": "Partial rule",
     "text": "Free text (model)",
     "unobservable": "Not in the data",
     "human": "Needs a person",
     "not_patient": "Not about the patient",
 }
+
+VERDICT_LABELS = {"met": "met", "not_met": "not met", "unknown": "cannot tell"}
+
+
+def verdict_label(v) -> str:
+    return VERDICT_LABELS.get(v, str(v) if v is not None else "?")
+
+
+def criterion_category(status: str | None, opaque) -> str | None:
+    """The category shown on the pages: a rule with an opaque part is a *partial rule*."""
+    if status == "rule" and opaque:
+        return "partial_rule"
+    return status
+
+
+def short(text, n: int = 160) -> str | None:
+    if text is None:
+        return None
+    s = " ".join(str(text).split())
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
 
 TRIGGER_LABELS = {
     "initial_load": "initial load",
@@ -58,6 +116,28 @@ def is_stub(model) -> bool:
     return bool(model) and str(model).lower().startswith("stub")
 
 
+def is_no_facts(model, tier=None) -> bool:
+    """An answer the judging service gave without calling a model (model ``none``, tier ``rule``): the patient
+    has no recorded facts behind the criterion's dependencies, so the verdict follows from that rule."""
+    return str(model or "").lower() == "none" or (tier == "rule" and not model)
+
+
+def answer_source(model, tier=None) -> str:
+    """``model`` (a language model), ``stub`` (test stub) or ``no_facts`` (decided without a model call)."""
+    if is_stub(model):
+        return "stub"
+    if is_no_facts(model, tier):
+        return "no_facts"
+    return "model"
+
+
+def answer_who(model, tier=None) -> str:
+    """How the pages name the source of an answer."""
+    if is_no_facts(model, tier):
+        return "no recorded facts, no model call"
+    return ", ".join(x for x in (model, tier) if x)
+
+
 def is_candidate(status: str | None) -> bool:
     return status in ("possible", "eligible")
 
@@ -73,7 +153,8 @@ def pair_label(status: str | None, pending: int | None) -> str:
         return "Not tracked"
     if status == "ineligible":
         return "Ruled out"
-    return f"Candidate — {int(pending or 0)} to confirm"
+    n = int(pending or 0)
+    return f"Candidate — {n} item{'' if n == 1 else 's'} left to confirm"
 
 
 def bucket(pending: int | None) -> str:
@@ -182,10 +263,15 @@ def evidence_text(ev: dict) -> dict:
     """One evidence row -> ``{fact, value, when, note, status}`` (plain strings)."""
     a = ev.get("atom")
     if a == "text":  # the answer of the judging model to a free-text criterion
-        who = ", ".join(x for x in (ev.get("model"), ev.get("tier")) if x)
-        return {"atom": a, "fact": "Model answer" + (f" ({who})" if who else ""), "value": ev.get("status"),
-                "when": None, "code": None, "note": ev.get("reason"), "status": ev.get("status"),
-                "stub": is_stub(ev.get("model"))}
+        st = ev.get("status")
+        answered = bool(ev.get("model") or ev.get("tier"))  # "awaiting model" / "not judged yet" rows have neither
+        src = answer_source(ev.get("model"), ev.get("tier"))
+        who = answer_who(ev.get("model"), ev.get("tier"))
+        fact = ("Answer without model" if src == "no_facts" else "Model answer") + (f" ({who})" if who else "")
+        return {"atom": a, "fact": fact if answered else "Free-text criterion", "source": src if answered else None,
+                "value": verdict_label(st) if answered else None,
+                "when": None, "code": None, "note": short(ev.get("reason"), 300), "status": st,
+                "stub": is_stub(ev.get("model")), "model_answer": answered and src != "no_facts"}
     fact = ev.get("concept") or {"age": "Age", "sex": "Sex", "race": "Race", "ethnicity": "Ethnicity"}.get(a, a)
     value = None
     if "value" in ev:

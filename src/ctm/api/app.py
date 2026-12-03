@@ -97,6 +97,13 @@ def create_app(settings: Settings | None = None, store: Store | None = None, web
         _check_id(pid)
         return J({**store.patient(pid), "notice": NOTICE})
 
+    @app.get("/api/patients/{pid}/pairs/{nct}")
+    def patient_pair(pid: str, nct: str):
+        _check_id(pid)
+        if not nct.startswith("NCT") or len(nct) > 16 or not nct[3:].isalnum():
+            raise HTTPException(404, "not a trial id")
+        return J(store.patient_pair(pid, nct))
+
     @app.get("/api/patients/{pid}/events")
     def patient_events(pid: str, phase: str = Query("replay", pattern="^(replay|history|all)$"),
                        kind: str | None = Query(None, max_length=32), before: str | None = Query(None, max_length=32),

@@ -10,10 +10,11 @@
 <main>
   <div class="row" style="justify-content:space-between;margin-bottom:8px">
     <h1 style="margin:0">Live dashboard <span class="muted small" id="runInfo"></span></h1>
-    <span class="live" id="live"><span class="dot"></span><span id="liveText">connecting…</span></span>
+    <span class="row" style="gap:12px"><span class="muted small num" id="updated" title="when this page last received new data from the API"></span>
+      <span class="live" id="live"><span class="dot"></span><span id="liveText">connecting…</span></span></span>
   </div>
 
-  <div class="kpis">
+  <div class="kpis" id="kpis">
     <div class="kpi clock"><div class="k">Simulated clock</div><div class="v" id="kClock">–</div><div class="s" id="kClockS">&nbsp;</div></div>
     <div class="kpi"><div class="k">Events processed</div><div class="v" id="kEvents">–</div><div class="s" id="kEventsS">&nbsp;</div></div>
     <div class="kpi"><div class="k">Events / s</div><div class="v" id="kRate">–</div><div class="s" id="kRateS">&nbsp;</div></div>
@@ -58,7 +59,7 @@
       </table>
     </div>
   </div>
-  <div class="foot">Updates by polling <code>/api/dashboard</code> every 2 s (paused while the tab is hidden). Source schema: <span id="schema">–</span>.</div>
+  <div class="foot">Updates by polling <code>/api/dashboard</code> every 2 s (paused while the tab is hidden); the page redraws only when a new micro-batch has been committed. Source schema: <span id="schema">–</span>.</div>
 </main>
 <script src="/static/common.js"></script>
 <script src="/static/dashboard.js"></script>

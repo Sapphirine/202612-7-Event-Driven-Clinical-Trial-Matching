@@ -59,7 +59,6 @@ function renderMonth(m) {
 
 function render(d) {
   document.getElementById("schema").textContent = d.schema;
-  document.getElementById("schemaChip").textContent = "schema " + d.schema;
   document.getElementById("runInfo").textContent = d.run.query_name ? `run “${d.run.query_name}”, ${n(d.run.batches)} micro-batches, ${n(d.patients)} patients` : "";
   // live indicator: a batch committed in the last 10 s of wall time
   const age = d.run.last_commit ? (Date.parse(d.server_time) - Date.parse(d.run.last_commit)) / 1000 : null;
@@ -91,11 +90,12 @@ function render(d) {
   document.getElementById("pOut").textContent = n(p.ruled_out);
   document.getElementById("pOutS").textContent = `${n(p.ruled_out_deceased)} because the patient died`;
   document.getElementById("pCand").textContent = n(p.candidates);
-  document.getElementById("pCandS").textContent = `of ${n(p.pairs)} tracked pairs`;
+  document.getElementById("pCandS").textContent = p.tracked != null
+    ? `of ${n(p.pairs)} pairs (${n(p.tracked)} still tracked)` : `of ${n(p.pairs)} pairs`;
   const b = p.candidates_by_items_left;
   document.getElementById("pBuckets").innerHTML = stackBar(["0", "1", "2", "3+"].map((k) => ({ label: `${k} left`, value: b[k], color: BUCKET_COLOR[k] })));
   document.getElementById("pBucketTable").innerHTML = ["0", "1", "2", "3+"].map((k) =>
-    `<tr><td>Candidate — ${k} to confirm</td><td class="right num">${n(b[k])}</td><td class="right muted num">${pct(b[k] / (p.candidates || 1), 1)}</td></tr>`).join("");
+    `<tr><td>Candidate — ${k} item${k === "1" ? "" : "s"} left to confirm</td><td class="right num">${n(b[k])}</td><td class="right muted num">${pct(b[k] / (p.candidates || 1), 1)}</td></tr>`).join("");
 
   const bs = d.batches || [];
   document.getElementById("tpNote").textContent = bs.length ? `(last ${bs.length})` : "";
@@ -111,23 +111,53 @@ function render(d) {
   firstLoad = false;
 }
 
+let lastNewData = null;   // wall time (browser) when a new batch was last drawn
+let failures = 0;
+let timer = null;
+
+function clockText(t) { return t.toTimeString().slice(0, 8); }
+
+function showUpdated(d) {
+  const el = document.getElementById("updated");
+  if (!lastNewData) { el.textContent = ""; return; }
+  const lb = d && d.last_batch;
+  el.textContent = `data of ${clockText(lastNewData)}` + (lb && lb.batch_id != null ? ` · batch ${lb.batch_id}` : "") +
+    ` · checked ${clockText(new Date())}`;
+}
+
+let inflight = false;
 async function poll() {
+  if (inflight) return;      // one request at a time; the running one schedules the next tick
+  clearTimeout(timer);
+  inflight = true;
   if (!document.hidden) {
     try {
       const d = await api("/api/dashboard");
       const v = JSON.stringify(d.version);
-      if (v !== lastVersion) { render(d); lastVersion = v; }
+      if (v !== lastVersion) { render(d); lastVersion = v; lastNewData = new Date(); }
       else {  // only the idle/live text depends on the wall clock
         const age = d.run.last_commit ? (Date.parse(d.server_time) - Date.parse(d.run.last_commit)) / 1000 : null;
         const live = age !== null && age < 10;
         document.getElementById("live").className = "live" + (live ? " on" : "");
-        document.getElementById("liveText").textContent = live ? "LIVE · replay running" : `idle · last batch ${ago(d.run.last_commit, d.server_time)}`;
+        document.getElementById("liveText").textContent = live ? "LIVE · replay running" : (d.run.last_commit ? `idle · last batch ${ago(d.run.last_commit, d.server_time)}` : "no batches yet");
       }
+      failures = 0;
+      document.getElementById("kpis").classList.remove("stale");
+      showUpdated(d);
     } catch (e) {
-      document.getElementById("live").className = "live";
-      document.getElementById("liveText").textContent = "API unreachable: " + e.message;
+      // keep the last numbers on screen, but dim them and say since when they are old
+      failures += 1;
+      document.getElementById("kpis").classList.add("stale");
+      document.getElementById("live").className = "live err";
+      document.getElementById("liveText").textContent = `update failed (${failures}× in a row): ${e.message}` +
+        (lastNewData ? ` · numbers shown are from ${clockText(lastNewData)}` : "");
+      if (failures === 1) console.warn("dashboard poll failed:", e);
     }
   }
-  setTimeout(poll, POLL_MS);
+  inflight = false;
+  // back off while the API is down (2 s, 4 s, ... up to 10 s), so a stopped server is not hammered
+  timer = setTimeout(poll, failures ? Math.min(10000, POLL_MS * (1 + failures)) : POLL_MS);
 }
+// a tab that becomes visible again refreshes at once instead of waiting for the next tick
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 metaReady.then(poll);

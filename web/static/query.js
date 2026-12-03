@@ -33,11 +33,12 @@ async function loadTrials() {
 
 function critRow(c) {
   let rule;
-  if (c.status === "rule") rule = `<div>${esc(c.rule_text || "")}</div>` + (c.opaque && c.opaque.length ? `<div class="muted small">Opaque part: ${esc(c.opaque.map((o) => (o.concept || o[0] || JSON.stringify(o))).join("; "))}</div>` : "");
+  if (c.status === "rule") rule = `<div>${esc(c.rule_text || "")}</div>` + (c.opaque && c.opaque.length ? `<div class="muted small">Part a rule cannot check: ${esc(c.opaque.map((o) => (o.concept || o[0] || JSON.stringify(o)) + (o.why === "human" ? " (a person)" : o.why === "data" ? " (not in the data)" : "")).join("; "))}</div>` : "");
   else if (c.status === "not_patient") rule = `<span class="muted">Skipped: ${esc(c.reason || "not about the patient")}</span>`;
   else rule = `<span class="muted">${esc(c.reason || "")}</span>` + (c.missing_concepts && c.missing_concepts.length ? `<div class="small muted">Missing in the data: ${esc(c.missing_concepts.join("; "))}</div>` : "");
   return `<tr><td class="mono nowrap">${esc(critShort(c.criterion_id))}</td>` +
-    `<td>${esc(c.text)}</td><td><span class="st st-${esc(c.status)}">${esc(c.status_label)}</span></td>` +
+    `<td>${esc(c.text)}</td><td><span class="st st-${esc(c.category || c.status)}">${esc(c.status_label)}</span>` +
+    (c.polarity === "unknown" ? `<div class="small muted">inclusion/exclusion unclear</div>` : "") + `</td>` +
     `<td class="small">${rule}</td>` +
     `<td class="right num">${c.rules_out_n ? `<b style="color:var(--out)">${n(c.rules_out_n)}</b>` : `<span class="muted">0</span>`}</td>` +
     `<td class="right num">${c.open_for_candidates_n ? n(c.open_for_candidates_n) : `<span class="muted">0</span>`}</td></tr>`;
@@ -109,7 +110,7 @@ async function loadRegistry() {
     kpi("Trials in the registry", n(tt.trials), "ClinicalTrials.gov snapshot 2026-11-24") +
     kpi("Single criteria", n(tt.criteria_rows), `split by Spark · ${n1(tt.mean_criteria_per_trial)} per trial`) +
     kpi("Distinct criterion texts", n(tt.distinct_texts), `${pct(tt.share_exclusion)} exclusion rows`) +
-    kpi("Pilot rows converted", n(sr.n), `${pct((sr.rule_pct || 0) / 100)} became executable rules`) +
+    kpi("Criteria rows converted", n(sr.n), `${pct((sr.rule_pct || 0) / 100)} became executable rules`) +
     kpi("Synthetic patients", n(pop.patients), `${n(pop.replay_events)} replayed records`) +
     kpi("Pairs at the end", n((pop.candidates || 0) + (pop.ruled_out || 0)), `${n(pop.candidates)} candidates · ${n(pop.ruled_out)} ruled out`) +
     `</div>` +
@@ -121,7 +122,7 @@ async function loadRegistry() {
 
     `<div class="grid g2 mt"><div class="panel"><h2>All 22,901 patients, offline replay: pairs per simulated month</h2><div id="popChart"></div>` +
     `<div class="small muted">Rule set pilot_v2 (100 trials), R4 configuration; the stream reproduces these numbers exactly. At the end: candidates with 0 / 1 / 2 / 3+ items left = ${["0", "1", "2", "3+"].map((k) => n(cbl[k])).join(" / ")}.</div></div>` +
-    `<div class="panel"><h2>Converting criteria into rules (pilot, ${n(sr.n)} rows of 100 trials)</h2>` +
+    `<div class="panel"><h2>Converting criteria into rules (loaded rule set: ${n(sr.n)} rows of ${n((pilot.trials || {}).n)} trials)</h2>` +
     stackBar([{ label: "Executable rule", value: sr.rule, color: "#1f5fae" }, { label: "Free text (model)", value: sr.text, color: "#7a4fb5" },
               { label: "Not in the data", value: sr.unobservable, color: "#6d7883" }, { label: "Needs a person", value: sr.human, color: "#b26b00" },
               { label: "Not about the patient", value: sr.not_patient, color: "#c9ced4" }]) +

@@ -17,8 +17,9 @@ WEB = Path(__file__).resolve().parents[2] / "web"
 
 @pytest.mark.parametrize("status,pending,label", [
     ("ineligible", 4, "Ruled out"),
-    ("possible", 3, "Candidate — 3 to confirm"),
-    ("eligible", 0, "Candidate — 0 to confirm"),   # an engine "eligible" is shown as a candidate
+    ("possible", 3, "Candidate — 3 items left to confirm"),
+    ("possible", 1, "Candidate — 1 item left to confirm"),
+    ("eligible", 0, "Candidate — 0 items left to confirm"),   # an engine "eligible" is shown as a candidate
     (None, None, "Not tracked"),
 ])
 def test_pair_label(status, pending, label):
@@ -127,3 +128,41 @@ def test_settings_guard():
         Settings(host="0.0.0.0")
     s = Settings.from_env(schema="stream_demo", port=9000)
     assert (s.schema, s.port, s.host) == ("stream_demo", 9000, "127.0.0.1")
+
+
+@pytest.mark.parametrize("raw,plain", [
+    ("Obesity &Amp; Overweight", "Obesity & Overweight"),          # entity name title-cased upstream
+    ("Heart &amp; lung", "Heart & lung"),
+    ("the patient&amp;#39;s participation", "the patient's participation"),   # encoded twice
+    ("&lt;18 years &#8805; 2 &#x3b1;", "<18 years ≥ 2 α"),
+    ("A & B; C&D", "A & B; C&D"),                                    # a bare ampersand stays
+    ("&Eacute;tude", "Étude"),                                  # a real upper-case name is kept as such
+    ("&notanentity;", "&notanentity;"),
+    ("no entities", "no entities"),
+])
+def test_plain_text_decodes_registry_entities(raw, plain):
+    assert P.plain_text(raw) == plain
+    assert P.plain_text(plain) == plain                              # decoding is idempotent on clean text
+
+
+def test_plain_text_leaves_non_strings():
+    assert P.plain_text(None) is None
+    assert P.plain_text(["x"]) == ["x"]
+
+
+def test_reference_decodes_trial_and_criterion_text(tmp_path):
+    import json
+
+    from ctm.api.reference import Reference
+
+    trials = tmp_path / "trials.json"
+    trials.write_text(json.dumps([{"nct_id": "NCT1", "title": "Diet &amp; exercise",
+                                   "conditions": ["Obesity &Amp; Overweight", "Hypertension"]}]), encoding="utf-8")
+    rules = tmp_path / "criteria_rules.jsonl"
+    rules.write_text(json.dumps({"criterion_id": "NCT1:exc:1", "status": "text",
+                                 "text": "the patient&amp;#39;s consent"}) + "\n", encoding="utf-8")
+    ref = Reference(tmp_path, rules, trials)
+    t = ref.trials["NCT1"]
+    assert t["title"] == "Diet & exercise"
+    assert t["conditions"] == ["Obesity & Overweight", "Hypertension"]
+    assert ref.rules["NCT1:exc:1"]["text"] == "the patient's consent"

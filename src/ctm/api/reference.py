@@ -20,7 +20,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
-from ctm.api.present import render_expr
+from ctm.api.present import plain_text, render_expr
 
 R4_RUN = "replay/R4_pilot_v2_now_untrack_cascade"
 
@@ -78,7 +78,7 @@ class Reference:
                 out[r["criterion_id"]] = {
                     "criterion_id": r["criterion_id"],
                     "status": r.get("status"),
-                    "text": r.get("text"),
+                    "text": plain_text(r.get("text")),
                     "expr": r.get("expr"),
                     "rule_text": render_expr(r.get("expr")),
                     "reason": meta.get("reason"),
@@ -95,7 +95,7 @@ class Reference:
         raw = _read_json(self.trials_path) or []
         if isinstance(raw, dict):
             raw = raw.get("trials", list(raw.values()))
-        return {t["nct_id"]: t for t in raw if isinstance(t, dict) and "nct_id" in t}
+        return {t["nct_id"]: _plain_trial(t) for t in raw if isinstance(t, dict) and "nct_id" in t}
 
     @cached_property
     def demographics(self) -> dict[str, dict]:
@@ -174,6 +174,15 @@ class Reference:
                       "batch_ms": _dig(paced, "summary", "batch_ms"),
                       "latency_ms": _dig(paced, "summary", "latency_ms")},
         }
+
+
+def _plain_trial(t: dict) -> dict:
+    """Trial metadata with registry entities decoded in the title and condition names."""
+    out = dict(t)
+    out["title"] = plain_text(t.get("title"))
+    if isinstance(t.get("conditions"), list):
+        out["conditions"] = [plain_text(c) for c in t["conditions"]]
+    return out
 
 
 def _dig(d: Any, *keys) -> Any:

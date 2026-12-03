@@ -63,6 +63,15 @@ def test_dashboard(client):
         assert c["to"] == "Ruled out" or c["to"].startswith("Candidate — ")
         assert c["change"] != "reasons_changed"      # the feed hides ruled-out -> ruled-out rows
     assert not re.search(r'"[^"]*\beligible[^"]*"\s*[,}]', str(d["feed"]))
+    m = d["last_month"]
+    if m:   # the initial state is not a change of the last month (it would show as tens of thousands of new candidates)
+        assert "initial load" not in m["by_trigger"]
+        with psycopg.connect(pg_dsn()) as c:
+            n = c.execute(
+                f"SELECT count(*) FROM {SCHEMA}.status_changes WHERE ts >= %s AND trigger IS DISTINCT FROM 'initial_load' "
+                f"AND batch_id >= (SELECT coalesce(min(batch_id), -1) FROM {SCHEMA}.batch_metrics WHERE sim_ts_max >= %s)",
+                (m["from"], m["from"])).fetchone()[0]
+        assert m["changes"] == n
 
 
 def test_patient_flow(client):
@@ -74,11 +83,19 @@ def test_patient_flow(client):
     assert d["patient"]["patient_id"] == pid
     assert d["counts"]["candidates"] == len(d["candidates"])
     for p in d["candidates"]:
-        assert p["state"] == "candidate" and p["label"] == f"Candidate — {p['pending']} to confirm"
-        assert sum(len(g["items"]) for g in p["pending_groups"]) == p["pending"]
+        assert p["state"] == "candidate" and p["label"].startswith(f"Candidate — {p['pending']} item")
     for p in d["ruled_out"]:
         assert p["label"] == "Ruled out"
-        assert p["failed"] or p["deceased"]
+        assert p["failed_ids"] or p["deceased"]
+    # the details of a pair come separately
+    for p in d["candidates"][:3] + d["ruled_out"][:3]:
+        x, _ = _get(client, f"/api/patients/{pid}/pairs/{p['nct_id']}")
+        assert x["nct_id"] == p["nct_id"] and x["label"] == p["label"] and x["pending"] == p["pending"]
+        if x["state"] == "candidate":
+            assert sum(len(g["items"]) for g in x["pending_groups"]) == x["pending"]
+        else:
+            assert x["failed"] or x["deceased"]
+    assert client.get(f"/api/patients/{pid}/pairs/NCT99999999").status_code == 404
     ev, _ = _get(client, f"/api/patients/{pid}/events?limit=20")
     if ev["available"]:
         assert len(ev["events"]) <= 20
