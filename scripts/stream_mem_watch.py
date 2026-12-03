@@ -9,10 +9,10 @@ Every sample (one JSON line):
   ``ctm.store.staging.partition_writer``; they mark themselves in ``CTM_SINK_PID_DIR``), the other Python
   workers (the transformWithState workers), and all PostgreSQL processes; swap per group;
 - the Docker VM's memory (``free``: used, available, swap used) and the containers' memory (docker stats);
-- the run's progress from ``batch_metrics`` and D: free space.
+- the run's progress from ``batch_metrics`` and the free space of the data volume (``--disk-path``).
 
 ``--stop``: send SIGTERM to the container (jobs/08 then stops the query after the running batch) when
-available VM memory stays under ``--min-avail-gib`` for ``--min-avail-s`` seconds, D: free drops under
+available VM memory stays under ``--min-avail-gib`` for ``--min-avail-s`` seconds, disk free drops under
 ``--min-disk-gb``, the projected total wall time passes ``--max-hours`` (or the projected remaining time
 ``--max-remaining-hours``), or Docker's virtual disk file (``--vhdx``) grew by more than
 ``--max-vhdx-growth-gb`` since the watch started.
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -123,11 +124,15 @@ def main(argv=None) -> int:
     ap.add_argument("--min-disk-gb", type=float, default=60)
     ap.add_argument("--max-hours", type=float, default=3.5, help="projected total wall time (incl. --elapsed-before-s)")
     ap.add_argument("--max-remaining-hours", type=float, default=None, help="projected remaining time")
+    ap.add_argument("--disk-path", default=os.getenv("CTM_DISK_PATH") or str(REPO),
+                    help="free space of the volume holding this path is logged and checked "
+                         "(default: $CTM_DISK_PATH, else the repository)")
     ap.add_argument("--vhdx", default=None, help="Docker's virtual disk file: size logged with every sample")
     ap.add_argument("--max-vhdx-growth-gb", type=float, default=None,
                     help="stop when the virtual disk file grew more than this since the watch started")
     ap.add_argument("--wait-start-s", type=float, default=900, help="give up if the container never appears")
     a = ap.parse_args(argv)
+    disk_label = Path(a.disk_path).resolve().drive or a.disk_path  # "D:" on Windows
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -153,7 +158,7 @@ def main(argv=None) -> int:
             rec["containers"] = docker_stats()
         except Exception as e:  # noqa: BLE001
             rec["sample_error"] = repr(e)
-        rec["d_free_gb"] = round(shutil.disk_usage("D:\\").free / 1e9, 1)
+        rec["d_free_gb"] = round(shutil.disk_usage(a.disk_path).free / 1e9, 1)  # key name kept for old logs
         if a.vhdx:
             try:
                 rec["vhdx_gb"] = round(Path(a.vhdx).stat().st_size / 1e9, 2)
@@ -185,7 +190,7 @@ def main(argv=None) -> int:
         else:
             low_since = None
         if rec["d_free_gb"] < a.min_disk_gb:
-            reason = f"D: free {rec['d_free_gb']} GB < {a.min_disk_gb}"
+            reason = f"{disk_label} free {rec['d_free_gb']} GB < {a.min_disk_gb}"
         if reason:
             rec["stop_reason"] = reason
         with out.open("a", encoding="utf-8") as f:

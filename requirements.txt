@@ -1,7 +1,8 @@
-# Host-side Python tools (Windows, Python 3.13, .venv).
+# Host-side Python tools (.venv). Lock file: exact pins; the loose ranges are in pyproject.toml.
+# Python >= 3.12 (numpy / scipy floor); developed on Windows with 3.13, CI runs Linux with 3.13.
 # Spark is NOT here: it runs in the `spark` container (docker/spark/, PySpark 4.2.1).
-# Install:  "D:\Program Files\python\python.exe" -m venv .venv
-#           .venv\Scripts\python -m pip install -r requirements.txt
+# Install:  python3.13 -m venv .venv          (Windows: py -3.13 -m venv .venv)
+#           .venv/bin/python -m pip install -r requirements.txt -e .      (Windows: .venv\Scripts\python)
 # Python 3.13 support checked on PyPI (requires_python + cp313 win_amd64 wheels or pure wheels), 2026-11-24.
 
 # --- direct dependencies ---

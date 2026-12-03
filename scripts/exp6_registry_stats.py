@@ -25,7 +25,7 @@ import json
 import os
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -40,7 +40,7 @@ import pyarrow as pa  # noqa: E402
 import pyarrow.compute as pc  # noqa: E402
 import pyarrow.dataset as ds  # noqa: E402
 
-from ctm.analysis.conditions import PERIODS, focus_matcher, period_of  # noqa: E402
+from ctm.analysis.conditions import focus_matcher, period_of  # noqa: E402
 from ctm.analysis.populations import POPULATIONS, arrow_match, sample_key  # noqa: E402
 from ctm.analysis.thresholds import lab_limits  # noqa: E402
 from ctm.analysis.translatable import iter_jsonl  # noqa: E402

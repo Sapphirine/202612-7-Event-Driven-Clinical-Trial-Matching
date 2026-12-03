@@ -24,7 +24,6 @@ counted for the same patients; every number must be identical.
 
 from __future__ import annotations
 
-import hashlib
 import heapq
 from collections import Counter
 from typing import Any

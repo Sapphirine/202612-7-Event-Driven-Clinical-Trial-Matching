@@ -15,7 +15,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Callable
 
-from .llm import DEFAULT_MODEL, PRICES, cost_usd, message_text, parse_json_object, request_params, usage_dict
+from .llm import DEFAULT_MODEL, PRICES, message_text, parse_json_object, request_params, usage_dict
 from .pipeline import USAGE_KEYS, read_done
 from .prompt import SECOND_LOOK_SYSTEM, format_second_look
 from .render import render

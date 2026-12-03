@@ -12,8 +12,8 @@ from ctm.match.facts import FactHasher, criterion_facts, fact_view, facts_hash, 
 from ctm.match.judging import stub_answer, stub_verdict
 from ctm.replay.partition import Partition
 from ctm.replay.rulesets import load_ruleset
-from ctm.replay.source import iter_bursts, iter_events, load_patients
-from ctm.replay.step import StepContext, new_patient, patient_answers, patient_step
+from ctm.replay.source import iter_events, load_patients
+from ctm.replay.step import StepContext, new_patient, patient_answers
 from ctm.state import to_epoch
 
 

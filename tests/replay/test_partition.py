@@ -6,7 +6,7 @@ from collections import Counter
 
 import pytest
 
-from ctm.replay.partition import B_STRATS, EVAL_STATUSES, STRATEGIES, Partition
+from ctm.replay.partition import B_STRATS, EVAL_STATUSES, Partition
 from ctm.replay.rulesets import load_ruleset
 from ctm.replay.runner import build_metrics, merge
 from ctm.replay.source import load_patients

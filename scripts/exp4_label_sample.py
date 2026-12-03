@@ -59,7 +59,7 @@ import pandas as pd  # noqa: E402
 
 from ctm.analysis.populations import sample_key, wilson  # noqa: E402
 from ctm.analysis.translatable import (  # noqa: E402
-    LABELS, adjusted_shares, bootstrap_groups, confusion_rates, iter_jsonl, rogan_gladen,
+    LABELS, adjusted_shares, bootstrap_groups, confusion_rates, rogan_gladen,
 )
 
 PROC = REPO / "data" / "processed"

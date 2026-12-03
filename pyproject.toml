@@ -1,13 +1,39 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctm"
 version = "0.1.0"
 description = "Event-driven clinical trial matching (Columbia EECS E6893 course project)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Zihan Deng" }, { name = "Yuxi Luo" }, { name = "Wentao Li" }]
+# 3.12 is the floor of the pinned numpy / scipy; development, CI and the Spark image use 3.13.
 requires-python = ">=3.12"
-dependencies = []
+# Direct runtime dependencies, as lower bounds. Exact versions are pinned in requirements.txt (the lock).
+# PySpark is not listed: Spark jobs run in the spark container (docker/spark/requirements.txt).
+# pandas and numpy floors cover the container's pandas 2.x / numpy 2.3 as well as the host's pandas 3.x.
+dependencies = [
+    "anthropic>=2.13",
+    "confluent-kafka>=2.16",
+    "fastapi>=0.165",
+    "httpx>=0.28",
+    "matplotlib>=3.11",
+    "numpy>=2.3",
+    "pandas>=2.3",
+    "psycopg[binary]>=3.3",
+    "pyarrow>=26",
+    "pydantic>=2.14",
+    "python-dotenv>=1.2",
+    "scikit-learn>=1.9",
+    "scipy>=1.18",
+    "uvicorn>=0.54",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.2", "ruff>=0.15,<0.16"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -19,3 +45,22 @@ where = ["src"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "--import-mode=importlib"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B"]
+# Style rules the code base does not follow; fixing them would touch most files.
+# B905 (zip strict) and B904 (raise from) would change behaviour or tracebacks, so they are left off.
+ignore = ["E501", "E702", "E731", "E741", "B007", "B904", "B905"]
+
+[tool.ruff.lint.per-file-ignores]
+# B023 here is a false positive: the closure is called within the same loop iteration.
+"jobs/05_convert_criteria.py" = ["B023"]
+"scripts/stream_perf.py" = ["B023"]
+"tests/replay/conftest.py" = ["B023"]
+# F821: a string annotation naming a class imported inside the function.
+"src/ctm/judge/bridge_adapter.py" = ["F821"]

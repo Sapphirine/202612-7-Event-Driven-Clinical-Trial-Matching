@@ -41,8 +41,6 @@ def adapter_key_parts():
 
 
 def main(argv=None) -> int:
-    import psycopg
-
     from ctm.judge.batch_judge import request_from_dict
     from ctm.store import sink
     from ctm.stream.config import pg_dsn

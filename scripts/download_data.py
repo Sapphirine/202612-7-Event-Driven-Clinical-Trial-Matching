@@ -196,7 +196,7 @@ def cmd_eval(args) -> None:
         log["files"].append(fetch_small(url, out / rel, args.force))
         time.sleep(0.3)
     (out / "DOWNLOAD_LOG.json").write_text(json.dumps(log, indent=2), encoding="utf-8")
-    failed = [f for f in log["files"] if not f["status"] in ("downloaded", "exists")]
+    failed = [f for f in log["files"] if f["status"] not in ("downloaded", "exists")]
     print(f"[eval] done; {len(failed)} failed")
     if failed:
         sys.exit(1)

@@ -20,7 +20,6 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -261,7 +260,7 @@ def cmd_scale(a):
         subprocess.run(["docker", "compose", "run", "--rm", "--no-deps", "spark", "rm", "-rf", ck], cwd=REPO)
         args = ["--master", master, "--shuffle-partitions", str(sp), "--max-offsets", str(a.max_offsets),
                 "--checkpoint", ck, "--api", a.api]
-        s, extra = run_stream(args, f"ctm-stream-scale", "stream_perf_scale")
+        s, extra = run_stream(args, "ctm-stream-scale", "stream_perf_scale")
         row = {"master": master, "shuffle_partitions": sp, "api": a.api, "max_offsets": a.max_offsets,
                **{k: s.get(k) for k in (
             "events", "wall_s", "events_per_s", "steady", "first_batch_ms", "batch_ms", "batches")},

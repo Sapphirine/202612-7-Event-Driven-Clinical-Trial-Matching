@@ -46,7 +46,26 @@ from ctm.state.timeutil import to_epoch  # noqa: E402
 from ctm.stream.config import EVENTS_DIR, WINDOW_START, kafka_bootstrap, pg_dsn, repo_path  # noqa: E402
 
 OUT = REPO / "data/processed/stream/exp5"
-VHDX = os.getenv("CTM_DOCKER_VHDX", r"D:\Program Files\Docker\data\disk\docker_data.vhdx")  # size logged only
+DISK = Path(os.getenv("CTM_DISK_PATH") or REPO)  # free space logged for the volume holding this path
+
+
+def docker_vhdx() -> str | None:
+    """Docker Desktop's virtual disk file on Windows (size logged only): $CTM_DOCKER_VHDX, else the data folder
+    in Docker Desktop's settings (CustomWslDistroDir), else its default folder. None elsewhere."""
+    if os.getenv("CTM_DOCKER_VHDX"):
+        return os.environ["CTM_DOCKER_VHDX"]
+    if sys.platform != "win32":
+        return None
+    base = Path(os.getenv("LOCALAPPDATA", "")) / "Docker" / "wsl"
+    try:
+        cfg = json.loads((Path(os.environ["APPDATA"]) / "Docker" / "settings-store.json").read_text(encoding="utf-8"))
+        base = Path(cfg.get("CustomWslDistroDir") or base)
+    except (KeyError, OSError, ValueError):
+        pass
+    return str(base / "disk" / "docker_data.vhdx")
+
+
+VHDX = docker_vhdx()
 ENV = {"SPARK_DRIVER_MEMORY": "4g", "MALLOC_ARENA_MAX": "2", "CTM_MIN_BATCHES_TO_RETAIN": "3",
        "CTM_MIN_DELTAS_FOR_SNAPSHOT": "5", "CTM_PARQUET_READER_BATCH": "256"}
 COMMON = ["--master", "local[16]", "--shuffle-partitions", "48", "--rules", "full_a_conv3", "--judge-rows", "latest"]
@@ -75,7 +94,7 @@ def compose_run(container: str, args: list[str]) -> list[str]:
 def mem_watch(container: str, schema: str, out: Path, interval: float) -> subprocess.Popen:
     cmd = [sys.executable, str(REPO / "scripts/stream_mem_watch.py"), "--container", container, "--schema", schema,
            "--out", str(out), "--interval", str(interval), "--stop", "--min-avail-gib", "1.0", "--min-avail-s", "30",
-           "--min-disk-gb", "102", "--max-hours", "4", "--vhdx", VHDX]
+           "--min-disk-gb", "102", "--max-hours", "4", "--disk-path", str(DISK)] + (["--vhdx", VHDX] if VHDX else [])
     f = open(out.with_suffix(".console.log"), "a", encoding="utf-8")
     return subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=REPO)
 
@@ -113,7 +132,9 @@ def scratch_sizes(name: str) -> dict:
 
 
 def host_avail_mib() -> int | None:
-    """Available physical memory of the Windows host (MiB)."""
+    """Available physical memory of the Windows host (MiB); None on other systems."""
+    if sys.platform != "win32":
+        return None
     try:
         import ctypes
 
@@ -138,6 +159,8 @@ class HostMem:
     def __init__(self, interval: float = 15):
         import threading
 
+        if sys.platform != "win32":
+            log("host memory sampling needs Windows (GlobalMemoryStatusEx); samples are recorded as null")
         self.samples: list[tuple[float, int | None]] = []
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._loop, args=(interval,), daemon=True)
@@ -155,9 +178,9 @@ class HostMem:
 
 
 def disk_state() -> dict:
-    d = shutil.disk_usage("D:\\")
+    d = shutil.disk_usage(DISK)
     try:
-        vh = Path(VHDX).stat().st_size
+        vh = Path(VHDX).stat().st_size if VHDX else None
     except OSError:
         vh = None
     return {"d_free_gib": round(d.free / 2 ** 30, 2), "vhdx_gib": round(vh / 2 ** 30, 2) if vh else None}
@@ -296,7 +319,7 @@ def cmd_run(a) -> int:
             "%Y-%m-%dT%H:%M:%SZ")]
     rec["stream_args"] = args
     console = open(OUT / f"{a.name}_stream_console.log", "w", encoding="utf-8")
-    stream = subprocess.Popen(compose_run(container, args), stdout=console, stderr=subprocess.STDOUT, cwd=REPO)
+    subprocess.Popen(compose_run(container, args), stdout=console, stderr=subprocess.STDOUT, cwd=REPO)
     watch = mem_watch(container, a.schema, OUT / f"{a.name}_mem.jsonl", a.mem_interval)
     host = HostMem(a.mem_interval)
     status = "ok"

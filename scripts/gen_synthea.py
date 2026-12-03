@@ -10,7 +10,7 @@ Usage (from the repo root):
     python scripts/gen_synthea.py generate -p 20000 --out data/synthea/full_20k
 
 The jar is tools/synthea/synthea-with-dependencies.jar (Synthea v4.0.0) and is
-run with the JDK 21 at D:/android-dev/jdk-21 (override with --java or $SYNTHEA_JAVA).
+run with Java 17 or newer (we use 21): --java, else $SYNTHEA_JAVA, else $JAVA_HOME/bin/java, else `java` on PATH.
 All settings that change the output are written to <out>/run_meta.json.
 """
 from __future__ import annotations
@@ -26,7 +26,20 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 JAR = REPO / "tools" / "synthea" / "synthea-with-dependencies.jar"
-DEFAULT_JAVA = os.environ.get("SYNTHEA_JAVA", r"D:\android-dev\jdk-21\bin\java.exe")
+
+
+def default_java() -> str:
+    """$SYNTHEA_JAVA, else java under $JAVA_HOME, else `java` on PATH."""
+    if os.environ.get("SYNTHEA_JAVA"):
+        return os.environ["SYNTHEA_JAVA"]
+    exe = "java.exe" if sys.platform == "win32" else "java"
+    home = os.environ.get("JAVA_HOME")
+    if home and (Path(home) / "bin" / exe).is_file():
+        return str(Path(home) / "bin" / exe)
+    return shutil.which("java") or "java"
+
+
+DEFAULT_JAVA = default_java()
 SYNTHEA_VERSION = "v4.0.0"
 JAR_SHA256 = "ed43c20ad40ba5c3bc724503a5af032715fe3c491620b766148e7c2361e6ecc1"
 

@@ -214,7 +214,6 @@ class MultiBatches:
 
 def test_pipelined_batches_respect_guard_and_resume(cat, tmp_path):
     def answer(params):
-        n = params["messages"][0]["content"].count("\n") - 1
         return _msg(json.dumps({"results": [{"id": i, "status": "not_patient"} for i in range(1, 12)]}), cr=4000)
 
     batches = MultiBatches(answer)
