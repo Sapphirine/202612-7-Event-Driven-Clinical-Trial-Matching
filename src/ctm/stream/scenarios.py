@@ -281,7 +281,9 @@ def classify(ctx, pr: Probe, before: Mapping[str, dict], allowed: set[str] | Non
         if crit is None or crit.status != "text":
             continue
         out.append({"kind": "model_question", "nct_id": n, "criterion_id": r["criterion_id"],
-                    "facts_hash": r["facts_hash"], "criteria": [r["criterion_id"]]})
+                    "facts_hash": r["facts_hash"], "criteria": [r["criterion_id"]],
+                    # reads a whole family ("cond:*", "enc:*"): any later record of the patient changes its facts
+                    "broad": any(str(d).endswith("*") for d in getattr(crit, "depends_on", ()) or ())})
     return out
 
 
@@ -360,9 +362,37 @@ def short_label(display: str | None, code: str | None = None) -> str:
     return t or (code or "")
 
 
+def has_name(rec: Mapping[str, Any]) -> bool:
+    d = str(rec.get("display") or "").strip()
+    return bool(d) and d != str(rec.get("code") or "") and not d.replace(".", "").replace("-", "").isdigit()
+
+
+def load_names(vocab_path: str | Path) -> dict[tuple[str, str, str], str]:
+    """(record kind, system, code) -> display, from the patients' vocabulary (``data/processed/vocab``)."""
+    import pyarrow.parquet as pq
+
+    p = Path(vocab_path)
+    if not p.exists():
+        return {}
+    t = pq.read_table(p, columns=["kind_group", "system", "code", "display"]).to_pydict()
+    return {(FAMILY_KIND[g], s, c): d for g, s, c, d in zip(t["kind_group"], t["system"], t["code"], t["display"])
+            if g in FAMILY_KIND and d}
+
+
+def named(rec: Mapping[str, Any], names: Mapping[tuple[str, str, str], str]) -> dict:
+    """The record with a human name: the rule's concept if it has one, else the vocabulary's display."""
+    r = dict(rec)
+    if not has_name(r):
+        d = names.get((r.get("kind"), r.get("system"), r.get("code")))
+        if d:
+            r["display"] = d
+    return r
+
+
 def public_record(rec: Mapping[str, Any]) -> dict:
     v = rec.get("value_num") if rec.get("value_num") is not None else rec.get("value_text")
-    return {"type": RECORD_TYPE.get(rec["kind"], rec["kind"]), "label": short_label(rec.get("display"), rec.get("code")),
+    label = short_label(rec.get("display"), rec.get("code")) if has_name(rec) else None
+    return {"type": RECORD_TYPE.get(rec["kind"], rec["kind"]), "label": label or None,
             "code_system": rec.get("system"), "code": rec.get("code"),
             "value": v if rec["kind"] == "observation" else None,
             "unit": rec.get("unit") if rec["kind"] == "observation" else None}
@@ -376,7 +406,8 @@ def _describe(kind: str, pid: str, rec: Mapping[str, Any], exp: Mapping[str, Any
         val += f" {pr['unit']}" if pr.get("unit") else ""
     label = {"diagnosis": "new diagnosis", "drug": "new drug", "procedure": "procedure", "visit": "visit",
              "lab": "lab result"}.get(pr["type"], pr["type"])
-    rec_s = f"{label}: {pr['label']}{val} ({pr['code_system']} {pr['code']})"
+    rec_s = (f"{label}: {pr['label']}{val} ({pr['code_system']} {pr['code']})" if pr["label"] else
+             f"{label}: {pr['code_system']} {pr['code']}{val}")
     short = pid[:8]
     n = exp["nct_id"]
     crit = f" Criterion: {_short(crit_text)}" if crit_text else ""
@@ -407,6 +438,7 @@ class ScenarioFinder:
     time_budget_s: float = 120.0
     probes_per_patient: int = 60
     log: Callable[[str], None] = print
+    names: Mapping = field(default_factory=dict)        # (kind, system, code) -> display (load_names)
     copies: dict = field(default_factory=dict)
     lock: Any = field(default_factory=threading.RLock)
     stats: dict = field(default_factory=lambda: defaultdict(int))
@@ -467,7 +499,6 @@ class ScenarioFinder:
                 max_probes: int | None = None) -> list[Scenario]:
         """At most one scenario per wanted kind for one patient (each from a different record when possible),
         from the patient's copy as it is now. Stops when every wanted kind is found or the probes run out."""
-        crits = self.ctx.index.criteria
         out: list[Scenario] = []
         want = set(want)
         with self.lock:
@@ -477,6 +508,9 @@ class ScenarioFinder:
             if not allowed:
                 return out
             n = 0
+            # per kind, a hit that is a weaker promise (a model question on a broad criterion) or shows only a
+            # code (no name in the rule or the vocabulary): used only if no better one is found
+            backup: dict[str, tuple] = {}
             for nct, cid, rec in self._plan(pid, before, allowed):
                 if not want or n >= (max_probes or self.probes_per_patient) \
                         or time.perf_counter() - t_start > self.time_budget_s:
@@ -493,22 +527,38 @@ class ScenarioFinder:
                 self.stats["probes"] += 1
                 self.stats["probe_ms_total"] += int(pr.ms)
                 hits = [f for f in classify(self.ctx, pr, before, allowed) if f["kind"] in want]
-                if not hits:
+                rec = named(rec, self.names)
+                good = [h for h in hits if not h.get("broad")] if has_name(rec) else []
+                for h in hits:
+                    if h not in good:
+                        backup.setdefault(h["kind"], (h, rec, pr, cid))
+                if not good:
                     continue
                 # one kind per record, the rarest first (rule-outs are the hardest to find)
-                f = min(hits, key=lambda h: KINDS.index(h["kind"]))
-                k = f["kind"]
-                if k == "model_question":      # the pair keeps its status; the question is the effect
-                    b = before[f["nct_id"]]
-                    f = dict(f, from_status=b["status"], to_status=b["status"], from_blocking=b.get("blocking"),
-                             to_blocking=b.get("blocking"))
-                main_cid = (f.get("criteria") or [cid])[0]
-                ctext = getattr(crits.get(main_cid), "text", None)
-                title, desc = _describe(k, pid, rec, f, ctext)
-                out.append(Scenario(f"{k}-{pid[:8]}", k, title, desc, pid, f["nct_id"], dict(rec), f, cp.clock,
-                                    round(pr.ms, 1), pr.evaluations, main_cid, ctext))
-                want.discard(k)
+                f = min(good, key=lambda h: KINDS.index(h["kind"]))
+                out.append(self._scenario(pid, before, f, rec, pr, cid, cp.clock))
+                want.discard(f["kind"])
+            used = {record_id(pid, s.record) for s in out}
+            for k in KINDS:
+                if k in want and k in backup and record_id(pid, backup[k][1]) not in used:
+                    h, rec, pr, cid = backup[k]
+                    out.append(self._scenario(pid, before, h, rec, pr, cid, cp.clock))
+                    used.add(record_id(pid, rec))
         return out
+
+    def _scenario(self, pid: str, before: Mapping[str, dict], f: dict, rec: dict, pr: Probe, cid: str,
+                  clock: int) -> Scenario:
+        k = f["kind"]
+        f = {x: v for x, v in f.items() if x != "broad"}
+        if k == "model_question":      # the pair keeps its status; the question is the effect
+            b = before[f["nct_id"]]
+            f = dict(f, from_status=b["status"], to_status=b["status"], from_blocking=b.get("blocking"),
+                     to_blocking=b.get("blocking"))
+        main_cid = (f.get("criteria") or [cid])[0]
+        ctext = getattr(self.ctx.index.criteria.get(main_cid), "text", None)
+        title, desc = _describe(k, pid, rec, f, ctext)
+        return Scenario(f"{k}-{pid[:8]}", k, title, desc, pid, f["nct_id"], dict(rec), f, clock,
+                        round(pr.ms, 1), pr.evaluations, main_cid, ctext)
 
     def find_one(self, pid: str, kind: str, db: Mapping[str, Any], until: int, demo_events: Iterable[dict] = (),
                  max_probes: int = 30) -> Scenario | None:
@@ -593,5 +643,5 @@ def scenarios_from_json(rows: list[dict]) -> list[Scenario]:
 
 
 __all__ = ["KINDS", "PatientCopy", "Probe", "Scenario", "ScenarioFinder", "classify", "holds", "probe",
-           "public_record", "read_history", "read_replay", "record_id", "records_for", "scenarios_from_json",
+           "has_name", "load_names", "named", "public_record", "read_history", "read_replay", "record_id", "records_for", "scenarios_from_json",
            "scenarios_json", "short_label"]

@@ -90,6 +90,25 @@ def test_classify_and_holds():
     assert not holds({"kind": "model_question", "nct_id": "N1", "criterion_id": "N1:inc:9"}, got)
     assert not holds({"kind": "fewer_items", "nct_id": "N1"}, got)
     assert classify(Ctx, pr, before, allowed={"N1"}) == [g for g in got if g["nct_id"] == "N1"]
+    # a text criterion that reads a whole family (any diagnosis, any visit) is marked broad: the patient's next
+    # record changes its facts again, so such a question is a poor promise for the demo
+    assert [g["broad"] for g in got if g["kind"] == "model_question"] == [False]
+    Ctx.index.criteria["N1:inc:3"].depends_on = ["cond:*", "lab:LOINC:1"]
+    assert [g["broad"] for g in classify(Ctx, pr, before) if g["kind"] == "model_question"] == [True]
+
+
+def test_the_finder_prefers_narrow_model_questions(live):
+    pcfg, ctx, pats, w0, f = live
+    t = to_epoch(T)
+    cands = _candidates(f, t)
+    for s in f.find(cands, t):
+        assert "broad" not in s.expect
+        if s.kind == "model_question":
+            deps = ctx.index.criteria[s.criterion_id].depends_on
+            others = [sc for sc in f._search(s.patient_id, cands[s.patient_id], {"model_question"}, time.perf_counter())]
+            # a broad criterion is promised only when the patient has no narrow one
+            assert not any(str(d).endswith("*") for d in deps) or all(
+                any(str(d).endswith("*") for d in ctx.index.criteria[o.criterion_id].depends_on) for o in others)
 
 
 def test_processor_writes_a_trace_row_for_demo_events_only(live):

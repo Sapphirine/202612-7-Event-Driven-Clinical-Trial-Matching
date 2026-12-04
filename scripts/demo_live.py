@@ -1,15 +1,18 @@
 """Live demo: the whole pipeline running on 1,000 patients, with records sent from the web page.
 
+    .venv\\Scripts\\python.exe scripts\\demo_live.py preflight        # checks only; exit 1 if anything fails
     .venv\\Scripts\\python.exe scripts\\demo_live.py start            # -> http://127.0.0.1:8893/
     .venv\\Scripts\\python.exe scripts\\demo_live.py start --port 8896 --minutes 30
+    .venv\\Scripts\\python.exe scripts\\demo_live.py judge --mode live --max-usd 0.50   # switch the worker
     .venv\\Scripts\\python.exe scripts\\demo_live.py status
     .venv\\Scripts\\python.exe scripts\\demo_live.py stop
     .venv\\Scripts\\python.exe scripts\\demo_live.py reset           # after stop: drop what start created
 
 ``start`` (re-runnable; each step is skipped when already done):
 
-1. checks: Docker containers ``ctm-kafka`` / ``ctm-postgres`` up, no other Spark job running, the port free,
-   at least 90 GiB free on the data drive;
+1. checks (``preflight``, also on its own): Docker reachable, ``ctm-kafka`` / ``ctm-postgres`` healthy, the
+   Spark image, the rule set and processed data, ``web_dev.events``, no other Spark job running, memory in the
+   Docker VM, the port free, at least 90 GiB free on the data drive;
 2. topic ``patient-events-live`` (one partition, like ``patient-events``);
 3. first start only: the starting state of the 1,000-patient sample on the ``full_a_conv3`` rules in schema
    ``stream_live`` (``jobs/08_stream_match.py init-state``, async judging, no fact views, latest requests only);
@@ -18,7 +21,9 @@
 5. first start only: once batch 0 is committed, a tick one second before the replay window;
 6. the paced producer (``produce``, below): the replay of the sample at ``--rate`` events per second
    (default 200) for ``--minutes`` (default 60; the whole ten years take about 66 minutes);
-7. the stub judge (``scripts/demo_live_judge.py --mode stub``; ``--judge off`` leaves it out);
+7. the judge worker (``scripts/demo_live_judge.py``): ``--judge stub`` (default, no model call), ``--judge live``
+   (the real model; ``--max-usd`` required, at most 1.00, ``--max-requests`` default 240, ``--max-minutes``
+   optional; refused before anything starts if a cap is not allowed) or ``--judge off``;
 8. the web service on schema ``stream_live`` with the demo controls on, waits until the scenarios are
    computed, and prints the address.
 
@@ -223,28 +228,126 @@ def check_names(a) -> None:
             raise SystemExit(f"[demo_live] refused: --{opt} must be {want!r} (got {got!r}); the names are fixed")
 
 
+# ------------------------------------------------------------------ preflight
+
+SPARK_IMAGE = "ctm-spark:4.2.1"
+# the stream's Spark container peaks near 10 GB on the 1,000-patient sample; keep 1 GB for the rest of the VM
+MIN_VM_AVAILABLE_GIB = 11.0
+DATA_FILES = ("data/processed/rules/full_a/criteria_rules.jsonl", "data/processed/rules/full_a/trials.json")
+DATA_DIRS = ("data/processed/events", "data/processed/patients")
+
+
+def _docker_state(name: str) -> str | None:
+    """``running healthy`` / ``running`` / ``exited`` ... of a container, None if there is none."""
+    r = run(["docker", "inspect", "-f", "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",
+             name], timeout=30)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def vm_available_gib() -> float | None:
+    """Memory available in the Docker VM (read from inside the running database container)."""
+    r = run(["docker", "exec", "ctm-postgres", "cat", "/proc/meminfo"], timeout=30)
+    for ln in r.stdout.splitlines():
+        if ln.startswith("MemAvailable:"):
+            return int(ln.split()[1]) / 2 ** 20
+    return None
+
+
+def preflight(port: int, st: dict | None = None, adopt_schema: bool = False) -> list[tuple[bool, str, str]]:
+    """Every precondition of ``start``, without starting anything: ``[(ok, item, detail or fix)]``.
+
+    Checks that ``start`` itself makes good (an existing topic, a stream or web service it started before) are
+    reported as OK."""
+    st = load_state() if st is None else st
+    out: list[tuple[bool, str, str]] = []
+
+    def add(ok: bool, item: str, detail: str) -> None:
+        out.append((ok, item, detail))
+
+    try:
+        r = run(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=30)
+        docker_ok = r.returncode == 0 and bool(r.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        docker_ok = False
+    add(docker_ok, "docker", "reachable" if docker_ok else "Docker is not reachable: start Docker Desktop and wait "
+                                                            "until 'docker info' answers")
+    if docker_ok:
+        for c, svc in (("ctm-kafka", "kafka"), ("ctm-postgres", "postgres")):
+            s = _docker_state(c)
+            ok = s is not None and s.startswith("running") and "unhealthy" not in s and "starting" not in s
+            add(ok, c, s if ok else f"{s or 'no such container'}: docker compose up -d {svc} (and wait for 'healthy')")
+        img = run(["docker", "image", "inspect", "-f", "{{.Id}}", SPARK_IMAGE], timeout=30)
+        add(img.returncode == 0, "spark image", f"{SPARK_IMAGE} present" if img.returncode == 0
+            else f"{SPARK_IMAGE} missing: docker compose build spark")
+        others = [c for c in spark_containers() if c != CONTAINER]
+        add(not others, "spark jobs", "none running" if not others else
+            f"another Spark job is running ({', '.join(others)}): wait for it or stop it; one at a time")
+        stream_up = container_running(CONTAINER)
+        if stream_up:
+            add(True, "docker vm memory", f"stream {CONTAINER} already running")
+        else:
+            gib = vm_available_gib()
+            ok = gib is not None and gib >= MIN_VM_AVAILABLE_GIB
+            add(ok, "docker vm memory", (f"{gib:.1f} GiB available (needs {MIN_VM_AVAILABLE_GIB:.0f})" if ok else
+                                         f"{'unknown' if gib is None else f'{gib:.1f} GiB'} available, the stream "
+                                         f"needs {MIN_VM_AVAILABLE_GIB:.0f}: stop other containers or give the "
+                                         f"Docker VM more memory"))
+    missing = [p for p in DATA_FILES if not (REPO / p).is_file()] + \
+              [p for p in DATA_DIRS if not (REPO / p).is_dir() or not any((REPO / p).iterdir())]
+    add(not missing, "data files", f"rule set {RULES}, events and patients present" if not missing else
+        f"missing {', '.join(missing)}: restore the processed data (docs/setup/01_data.md)")
+    try:
+        with pg() as c:
+            ev = c.execute("SELECT to_regclass('web_dev.events') IS NOT NULL").fetchone()[0]
+            own = c.execute("SELECT to_regnamespace(%s) IS NOT NULL", (SCHEMA,)).fetchone()[0]
+        add(bool(ev), "patient records", "web_dev.events present" if ev else
+            "web_dev.events missing (the patient page reads it): restore it (docs/setup/05_demo_on_mac.md)")
+        clash = own and not st.get("init_done") and not adopt_schema
+        add(not clash, "schema", (f"{SCHEMA} " + ("in use by this demo" if own else "will be created")) if not clash
+            else f"{SCHEMA} exists but this script did not make it: demo_live.py reset")
+    except Exception as e:  # noqa: BLE001 - any connection problem is the finding
+        add(False, "postgresql", f"cannot connect ({type(e).__name__}): check ctm-postgres and .env")
+    api_up = ours(st.get("pids", {}).get("api"), "12_serve.py")
+    if api_up:
+        add(True, "port", f"{st.get('port', port)} used by the demo's own web service")
+    else:
+        free_port = port_free(port)
+        add(free_port, "port", f"{port} free" if free_port else
+            f"{port} is in use by another program: use --port, e.g. --port {port + 3}")
+    free = disk_free_gib()
+    add(free >= MIN_FREE_GIB, "disk", f"{free:.1f} GiB free on the data drive (needs {MIN_FREE_GIB})"
+        if free >= MIN_FREE_GIB else f"{free:.1f} GiB free, needs {MIN_FREE_GIB}: free space on the data drive")
+    return out
+
+
+def print_preflight(rows: list[tuple[bool, str, str]]) -> bool:
+    for ok, item, detail in rows:
+        print(f"{'OK  ' if ok else 'FAIL'} {item:<17} {detail}", flush=True)
+    return all(ok for ok, _, _ in rows)
+
+
+def cmd_preflight(a) -> int:
+    return 0 if print_preflight(preflight(a.port)) else 1
+
+
 # ------------------------------------------------------------------ start
 
 
 def cmd_start(a) -> int:
     check_names(a)
+    a.mode = a.judge
+    why = check_judge_args(a) if a.judge != "off" else None
+    if why:
+        log(f"refused: {why}")
+        return 2
     st = load_state()
+    rows = preflight(a.port, st, adopt_schema=a.adopt_schema)
+    if not all(ok for ok, _, _ in rows):
+        print_preflight(rows)
+        log("refused: fix the FAIL lines above (demo_live.py preflight checks them again)")
+        return 2
     free = disk_free_gib()
-    if free < MIN_FREE_GIB:
-        log(f"refused: {free:.1f} GiB free on the data drive (needs {MIN_FREE_GIB})")
-        return 2
-    for c in ("ctm-kafka", "ctm-postgres"):
-        if not container_running(c):
-            log(f"refused: container {c} is not running (docker compose up -d kafka postgres)")
-            return 2
-    others = [c for c in spark_containers() if c != CONTAINER]
-    if others:
-        log(f"refused: another Spark job is running ({', '.join(others)}); one at a time")
-        return 2
     api_up = ours(st.get("pids", {}).get("api"), "12_serve.py")
-    if not api_up and not port_free(a.port):
-        log(f"refused: port {a.port} is in use by another program; use --port")
-        return 2
     st.setdefault("pids", {})
     st.update(port=a.port if not api_up else st.get("port", a.port), schema=SCHEMA, topic=TOPIC, run=RUN,
               container=CONTAINER)
@@ -333,18 +436,9 @@ def cmd_start(a) -> int:
         log(f"producer {'running' if producer_alive(paths, 15) else 'NOT running (see logs/producer.log)'} "
             f"({a.rate} events/s for up to {a.minutes} min)")
 
-    # 7. stub judge
-    if a.judge == "stub":
-        if ours(st["pids"].get("judge"), "demo_live_judge.py"):
-            log("stub judge already running")
-        else:
-            (DEMO_DIR / "judge.stop").unlink(missing_ok=True)
-            st["pids"]["judge"] = spawn("judge", CAPPED + ["--max-gb", "2", "--", PY,
-                                                           str(REPO / "scripts" / "demo_live_judge.py"), "--mode", "stub",
-                                                           # stub calls cost nothing: keep answering for the whole run
-                                                           "--max-requests", "100000"])
-            save_state(st)
-            log("stub judge started (no model calls)")
+    # 7. judge worker (stub, or the real model with its caps)
+    if a.judge != "off":
+        ensure_judge(st, a)
 
     # 8. web service
     port = st["port"]
@@ -371,7 +465,7 @@ def cmd_start(a) -> int:
             for s in body:
                 log(f"  {s['id']}: {s['title']}")
             break
-        if body and body.get("status") == "failed":
+        if isinstance(body, dict) and body.get("status") == "failed":
             log(f"scenario search failed: {body.get('error')}")
             break
         if time.time() - t0 > 600:
@@ -414,6 +508,107 @@ def cmd_produce(a) -> int:
     finally:
         inj.heartbeat(stopped=True, sent=pos.sent if pos else None)
     print(f"[produce] stopped: {rp.stats}; simulated time {inj.last_ts}", flush=True)
+    return 0
+
+
+# ------------------------------------------------------------------ judge worker
+
+JUDGE_STATUS = DEMO_DIR / "judge_status.json"
+JUDGE_STOP = DEMO_DIR / "judge.stop"
+LIVE_DEFAULT_REQUESTS = 240
+
+
+def judge_args(a) -> list[str]:
+    """The worker's arguments for ``--judge`` / ``judge --mode``; stub calls cost nothing, so a stub worker keeps
+    answering for the whole run."""
+    if a.mode == "stub":
+        return ["--mode", "stub", "--max-requests", "100000"]
+    out = ["--mode", "live", "--max-usd", f"{a.max_usd:.2f}", "--max-requests", str(a.max_requests)]
+    if a.max_minutes:
+        out += ["--max-minutes", f"{a.max_minutes:g}"]
+    return out
+
+
+def check_judge_args(a) -> str | None:
+    """Why the judge options are refused (None: fine). Live needs ``--max-usd``, within the worker's own caps."""
+    from ctm.judge.live import check_caps
+
+    if a.mode != "live":
+        if getattr(a, "max_usd", None) is not None:
+            return "--max-usd is for --judge live / --mode live only"
+        return None
+    if a.max_usd is None:
+        return "--max-usd is required with the real model (at most 1.00)"
+    if a.max_requests is None:
+        a.max_requests = LIVE_DEFAULT_REQUESTS
+    try:
+        check_caps("live", a.max_usd, a.max_requests, 1.0)
+    except ValueError as e:
+        return str(e)
+    if a.max_minutes is not None and a.max_minutes <= 0:
+        return "--max-minutes must be positive"
+    return None
+
+
+def running_judge_mode(st: dict) -> str | None:
+    if not ours(st.get("pids", {}).get("judge"), "demo_live_judge.py"):
+        return None
+    try:
+        return json.loads(JUDGE_STATUS.read_text(encoding="utf-8")).get("mode")
+    except (OSError, json.JSONDecodeError):
+        return "unknown"
+
+
+def stop_judge(st: dict, wait_s: float = 30.0) -> None:
+    """Ask the worker to stop (stop file), wait until it has, then make sure its process tree is gone."""
+    pid = st.get("pids", {}).get("judge")
+    if not ours(pid, "demo_live_judge.py"):
+        return
+    DEMO_DIR.mkdir(parents=True, exist_ok=True)
+    JUDGE_STOP.write_text(now_iso(), encoding="utf-8")
+    t0 = time.time()
+    while time.time() - t0 < wait_s and ours(pid, "demo_live_judge.py"):
+        time.sleep(1)
+    if ours(pid, "demo_live_judge.py"):
+        kill_tree(pid)
+    JUDGE_STOP.unlink(missing_ok=True)
+    log(f"judge worker stopped (pid {pid})")
+
+
+def ensure_judge(st: dict, a) -> None:
+    """Start the worker in ``a.mode``; a worker in the other mode is stopped first."""
+    now = running_judge_mode(st)
+    if now == a.mode and a.mode == "stub":
+        log("stub judge already running")
+        return
+    if now is not None:
+        stop_judge(st)
+    JUDGE_STOP.unlink(missing_ok=True)
+    st.setdefault("pids", {})["judge"] = spawn(
+        "judge", CAPPED + ["--max-gb", "2", "--", PY, str(REPO / "scripts" / "demo_live_judge.py")] + judge_args(a))
+    st["judge_mode"] = a.mode
+    save_state(st)
+    if a.mode == "stub":
+        log("stub judge started (no model calls)")
+    else:
+        log(f"live judge started: cap US${a.max_usd:.2f}, at most {a.max_requests} calls"
+            + (f", {a.max_minutes:g} min" if a.max_minutes else "") + "; see logs/judge.log for the ledger total")
+
+
+def cmd_judge(a) -> int:
+    """Switch the judge worker of a running stack (``--mode stub|live|off``)."""
+    st = load_state()
+    if not st.get("init_done") or not container_running(CONTAINER):
+        log("refused: the live stack is not running (demo_live.py start first)")
+        return 2
+    if a.mode == "off":
+        stop_judge(st)
+        return 0
+    why = check_judge_args(a)
+    if why:
+        log(f"refused: {why}")
+        return 2
+    ensure_judge(st, a)
     return 0
 
 
@@ -661,6 +856,12 @@ def summarize(sent: list[dict], series: list[dict], t_start: float) -> dict:
 # ------------------------------------------------------------------ main
 
 
+def judge_opts(p) -> None:
+    p.add_argument("--max-usd", type=float, default=None, help="live only, required: spending cap of this run (at most 1.00)")
+    p.add_argument("--max-requests", type=int, default=None, help=f"live only: call cap (default {LIVE_DEFAULT_REQUESTS})")
+    p.add_argument("--max-minutes", type=float, default=None, help="live only: stop the worker after this many minutes")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -668,14 +869,19 @@ def main(argv=None) -> int:
     p.add_argument("--port", type=int, default=8893)
     p.add_argument("--rate", type=int, default=200, help="events per second")
     p.add_argument("--minutes", type=float, default=60, help="wall minutes of replay (at least 20)")
-    p.add_argument("--judge", choices=("stub", "off"), default="stub",
-                   help="stub: start the stub judge (no model calls); live judging is started by hand "
-                        "(scripts/demo_live_judge.py --mode live)")
+    p.add_argument("--judge", choices=("stub", "live", "off"), default="stub",
+                   help="stub: no model calls; live: the real model, within --max-usd")
     p.add_argument("--adopt-schema", action="store_true", help=argparse.SUPPRESS)
+    judge_opts(p)
     for q in (p,):
         q.add_argument("--schema", default=None, help=f"fixed: {SCHEMA}")
         q.add_argument("--topic", default=None, help=f"fixed: {TOPIC}")
         q.add_argument("--name", default=None, help=f"fixed: {RUN}")
+    p = sub.add_parser("preflight", help="check every precondition of 'start' without starting anything")
+    p.add_argument("--port", type=int, default=8893)
+    p = sub.add_parser("judge", help="switch the judge worker of the running stack")
+    p.add_argument("--mode", choices=("stub", "live", "off"), required=True)
+    judge_opts(p)
     sub.add_parser("status")
     sub.add_parser("stop")
     sub.add_parser("reset")
@@ -691,8 +897,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "start" and a.minutes < 20:
         ap.error("--minutes must be at least 20")
-    return {"start": cmd_start, "status": cmd_status, "stop": cmd_stop, "reset": cmd_reset, "produce": cmd_produce,
-            "check": cmd_check}[a.cmd](a)
+    return {"start": cmd_start, "preflight": cmd_preflight, "status": cmd_status, "stop": cmd_stop, "reset": cmd_reset, "produce": cmd_produce,
+            "check": cmd_check, "judge": cmd_judge}[a.cmd](a)
 
 
 if __name__ == "__main__":
