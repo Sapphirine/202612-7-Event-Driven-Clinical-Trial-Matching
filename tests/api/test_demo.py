@@ -70,16 +70,32 @@ def test_pipeline_reports_the_judge_worker(tmp_path):
          "stop_reason": "max_usd: ..."}))
     j = client(tmp_path).get("/api/pipeline").json()["judge"]
     assert j["mode"] == "live" and j["spent_usd"] == 0.4991 and j["running"] is False and "max_usd" in j["stop_reason"]
-    # a worker that died without saying so: off
+    assert j["stopped_at"].endswith("Z") and j["model"] == "claude-haiku-5-5"
+    # spent keeps six decimals
+    (tmp_path / "judge_status.json").write_text(json.dumps(
+        {"wall": time.time() - 60, "mode": "live", "model": "claude-haiku-5-5", "spent_usd": 0.0044127,
+         "stopped": True, "stopped_at": "2026-12-04T20:30:00.123+00:00"}))
+    j = client(tmp_path).get("/api/pipeline").json()["judge"]
+    assert j["spent_usd"] == 0.004413 and j["stopped_at"] == "2026-12-04T20:30:00.123Z"
+    # a worker that died without saying so: the last run is still described, not running
     (tmp_path / "judge_status.json").write_text(json.dumps({"wall": time.time() - 3600, "mode": "stub",
-                                                            "stopped": False}))
-    assert client(tmp_path).get("/api/pipeline").json()["judge"]["mode"] == "off"
+                                                            "model": "stub-live-v1", "stopped": False}))
+    j = client(tmp_path).get("/api/pipeline").json()["judge"]
+    assert (j["mode"], j["model"], j["running"]) == ("stub", "stub-live-v1", False)
+    assert j["stopped_at"].endswith("Z") and j["stop_reason"] == "the worker stopped answering"
+    # no worker ever started: off
+    (tmp_path / "judge_status.json").unlink()
+    j = client(tmp_path).get("/api/pipeline").json()["judge"]
+    assert (j["mode"], j["running"], j["stopped_at"]) == ("off", False, None)
 
 
 def test_scenarios_and_sending_one(tmp_path, monkeypatch):
     c = client(tmp_path, demo_controls=True, topic="patient-events-live")
     d = c.app.state.demo
-    assert c.get("/api/demo/scenarios").status_code == 503          # not computed yet
+    r = c.get("/api/demo/scenarios")                                # still being computed: "preparing"
+    assert r.status_code == 202 and r.json() == [] and r.headers["Retry-After"] == "2"
+    d.scenarios_info = {"status": "failed", "error": "RuntimeError: x"}
+    assert c.get("/api/demo/scenarios").status_code == 503          # a real failure stays an error
     d.scenarios = [scenario()]
     d.scenarios_info = {"status": "ready"}
     got = c.get("/api/demo/scenarios").json()
@@ -199,6 +215,38 @@ def test_trace_shape_for_the_page():
                         [{"nct_id": "NCT1", "to_status": "ineligible", "criteria": "NCT1:exc:3", "ts": 1483228800}], [])
     assert t2["status_changes"][0]["criteria"] == ["NCT1:exc:3"] and t2["consequence"]["detail"]["criteria"] == ["NCT1:exc:3"]
     assert t2["status_changes"][0]["ts"] == "2017-01-01T00:00:00.000Z"          # simulated time, same format
+
+
+def test_trace_model_questions_carry_the_answer_and_the_promise():
+    inj = {"event_id": "demo-2", "patient_id": "p1", "nct_id": "NCT2", "offset": 1, "ts": 1483228800,
+           "produced_at": "2026-12-03T10:00:00.000Z", "topic": "t",
+           "expect": {"kind": "model_question", "nct_id": "NCT2", "criterion_id": "NCT2:inc:1", "facts_hash": "h"}}
+    qs = [{"nct_id": "NCT2", "criterion_id": "NCT2:inc:7", "request_id": "r7"},
+          {"nct_id": "NCT2", "criterion_id": "NCT2:inc:1", "request_id": "r1", "verdict": "met", "confidence": 0.9,
+           "evidence": "Creatinine 1.1 mg/dL on the latest panel.", "criterion_text": "Stable renal function",
+           "asked_at": "2026-12-03T10:00:06+00:00", "applied_at": "2026-12-03T10:00:12.5Z"}]
+    t = assemble_trace(inj, None, None, [], qs)
+    a, b = t["model_questions"]
+    for q in (a, b):
+        assert {"verdict", "confidence", "evidence", "criterion_text", "promised"} <= set(q)
+    assert (a["promised"], b["promised"]) == (False, True)
+    assert (b["evidence"], b["confidence"], b["criterion_text"]) == ("Creatinine 1.1 mg/dL on the latest panel.", 0.9,
+                                                                     "Stable renal function")
+    assert a["evidence"] is None and b["asked_at"] == "2026-12-03T10:00:06.000Z"
+    # a record of another kind promised no question
+    t = assemble_trace({**inj, "expect": {"kind": "rule_out", "nct_id": "NCT2"}}, None, None, [], qs)
+    assert not any(q["promised"] for q in t["model_questions"])
+
+
+def test_scenario_labels_come_from_the_vocabulary():
+    from ctm.stream.scenarios import named, public_record
+
+    rec = {"kind": "condition_onset", "system": "SNOMED", "code": "129574000", "display": "129574000",
+           "value_num": None, "value_text": None, "unit": None}
+    names = {("condition_onset", "SNOMED", "129574000"): "Postoperative myocardial infarction (disorder)"}
+    assert public_record(named(rec, names))["label"] == "Postoperative myocardial infarction"
+    assert public_record(rec)["label"] is None                       # no name anywhere: the page shows the code
+    assert public_record(named(dict(rec, display="Myocardial infarction"), names))["label"] == "Myocardial infarction"
 
 
 def test_scenario_public_view():

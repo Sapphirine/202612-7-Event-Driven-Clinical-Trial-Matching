@@ -43,7 +43,7 @@ def parse(argv=None) -> argparse.Namespace:
 def main(argv=None) -> int:
     a = parse(argv)
     from ctm.api.settings import load_env
-    from ctm.judge.live import LiveJudge, LiveJudgeConfig, check_caps, make_asker
+    from ctm.judge.live import LiveJudge, LiveJudgeConfig, cap_line, check_caps, make_asker
 
     try:
         check_caps(a.mode, a.max_usd, a.max_requests, a.rate)
@@ -62,7 +62,13 @@ def main(argv=None) -> int:
     conn = sink.connect(pg_dsn(), SCHEMA)
     prod = Producer({"bootstrap.servers": kafka_bootstrap(), "enable.idempotence": True, "acks": "all",
                      "linger.ms": 5, "partitioner": "murmur2_random"})
-    asker = make_asker(a.mode, a.max_usd)
+    try:
+        asker = make_asker(a.mode, a.max_usd)
+    except ValueError as e:
+        print(f"[live-judge] refused: {e}", file=sys.stderr)
+        return 2
+    if a.mode == "live":
+        print(cap_line(asker, a.max_usd, a.max_requests), flush=True)
     cfg = LiveJudgeConfig(mode=a.mode, max_usd=a.max_usd, max_requests=a.max_requests, rate=a.rate,
                           select_limit=a.select_limit, status_path=DEMO_DIR / "judge_status.json",
                           asked_path=DEMO_DIR / f"asked_{a.mode}.jsonl", label=f"live-demo-{a.mode}",

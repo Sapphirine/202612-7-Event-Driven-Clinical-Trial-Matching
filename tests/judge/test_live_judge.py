@@ -138,6 +138,7 @@ class FakeDrain:
         self.updates: list[tuple] = []
         self.producer = self
         self.on_ask = None                  # called before each question is judged
+        self.active: set[str] = set()       # patients with a record in the last quiet_s of simulated time
 
     def flush(self, timeout=None):
         return 0
@@ -165,8 +166,12 @@ class FakeDrain:
             return [(p,) for p in self.demo_payloads]
         if "l.request_id = ANY" in sql:
             return [r for r in self.demo_rows if r[4] in params[0]]
-        if "ORDER BY p.blocking" in sql:
-            return [r for r in self.main_rows if (r[1], r[3]) not in {(x[0], x[1]) for x in self.judged}][:params[0]]
+        if "max(sim_ts)" in sql:
+            self.quiet_s = params[0]
+            return [(p,) for p in sorted(self.active)]
+        if "ORDER BY (l.patient_id = ANY(%s)), p.blocking" in sql:
+            rows = [r for r in self.main_rows if (r[1], r[3]) not in {(x[0], x[1]) for x in self.judged}]
+            return sorted(rows, key=lambda r: r[0] in params[0])[:params[1]]   # stable: the rest keeps its order
         if "FROM judge_tasks t LEFT JOIN criteria" in sql:
             rows = self.demo_rows + self.main_rows
             return [(r[1], r[3], None, r[5], "text of " + r[1]) for r in rows if (r[1], r[3]) not in self.no_view]
@@ -214,6 +219,24 @@ def test_demo_questions_first_then_fewest_items_and_never_twice(tmp_path):
     assert lj.step() == 0
     lines = (tmp_path / "asked.jsonl").read_text().splitlines()
     assert len(lines) == 4 and len({(json.loads(x)["criterion_id"], json.loads(x)["facts_hash"]) for x in lines}) == 4
+
+
+def test_background_questions_of_recently_active_patients_go_last(tmp_path):
+    lj = make(tmp_path)
+    main = [row("busy", "N1:inc:1", "a", "r1", 0), row("calm", "N2:inc:1", "b", "r2", 3),
+            row("busy", "N1:inc:2", "c", "r3", 1), row("calm2", "N3:inc:1", "d", "r4", 5)]
+    demo = [row("busy", "N9:inc:4", "z", "rd", 7)]
+    lj.drain = FakeDrain(lj, [json.dumps({"requests": [{"request_id": "rd"}]})], demo, main)
+    lj.drain.active = {"busy"}
+    assert lj.step() == 5
+    assert lj.drain.quiet_s == 7 * 86400 and lj.stats["active_patients"] == 1
+    assert lj.drain.judged == [("N9:inc:4", "z"),                       # a demo question is never deferred
+                               ("N2:inc:1", "b"), ("N3:inc:1", "d"),    # quiet patients first
+                               ("N1:inc:1", "a"), ("N1:inc:2", "c")]    # then the active one, still asked
+    lj2 = make(tmp_path / "off", quiet_s=0)
+    lj2.drain = FakeDrain(lj2, [], [], [row("busy", "N1:inc:1", "a", "r1", 0)])
+    lj2.drain.active = {"busy"}
+    assert lj2.active_patients() == set()                              # 0 turns the preference off
 
 
 def test_newest_demo_event_and_promised_criterion_first(tmp_path):

@@ -167,7 +167,11 @@ def assemble_trace(inj: dict, trace_row: dict | None, batch: dict | None, change
     if trace_row is not None:
         p = trace_row.get("payload")
         tr = p if isinstance(p, dict) else json.loads(p) if p else None
-    questions = [dict(q, **{k: _iso(q[k]) for k in _Q_TIMES if q.get(k) is not None}) for q in questions]
+    promised_cid = (inj.get("expect") or {}).get("criterion_id") if (inj.get("expect") or {}).get("kind") == \
+        "model_question" else None
+    questions = [{"verdict": None, "confidence": None, "evidence": None, "criterion_text": None, **q,
+                  **{k: _iso(q[k]) for k in _Q_TIMES if q.get(k) is not None},
+                  "promised": promised_cid is not None and q.get("criterion_id") == promised_cid} for q in questions]
     for q in questions:
         if isinstance(q.get("change"), dict):
             q["change"] = _norm_change(q["change"])
@@ -341,15 +345,20 @@ class Demo:
             out["kafka"] = {"topic": topic, "end_offset": end, "read_offset": read,
                             "lag": (end - read) if end is not None and read is not None else None}
         st = read_status(self.paths.root / "judge_status.json")
-        judge = {"mode": "off", "model": None, "pending": None, "answered_last_min": None, "spent_usd": 0.0}
+        judge = {"mode": "off", "model": None, "pending": None, "answered_last_min": None, "spent_usd": 0.0,
+                 "running": False, "stopped_at": None}
         if st:
+            # the last run is described also when its worker is gone (mode and model stay; running says false)
             fresh = time.time() - float(st.get("wall") or 0) <= JUDGE_STALE_S
-            if st.get("stopped") or fresh:
-                judge = {"mode": st.get("mode"), "model": st.get("model"), "pending": st.get("pending"),
-                         "answered_last_min": None, "spent_usd": st.get("spent_usd", 0.0),
-                         "max_usd": st.get("max_usd"), "model_calls": st.get("model_calls"),
-                         "max_requests": st.get("max_requests"), "rate_per_s": st.get("rate"),
-                         "running": bool(fresh and not st.get("stopped")), "stop_reason": st.get("stop_reason")}
+            running = bool(fresh and not st.get("stopped"))
+            stopped_at = None if running else _iso(st.get("stopped_at") or st.get("wall"))
+            judge = {"mode": st.get("mode"), "model": st.get("model"), "pending": st.get("pending"),
+                     "answered_last_min": None, "spent_usd": round(float(st.get("spent_usd") or 0.0), 6),
+                     "max_usd": st.get("max_usd"), "model_calls": st.get("model_calls"),
+                     "max_requests": st.get("max_requests"), "rate_per_s": st.get("rate"),
+                     "running": running, "stopped_at": stopped_at,
+                     "stop_reason": st.get("stop_reason") or (None if running or st.get("stopped")
+                                                              else "the worker stopped answering")}
         try:
             if self.has("judge_tasks"):
                 judge["answered_last_min"] = self.q(
@@ -555,11 +564,15 @@ class Demo:
             return [{**r, "asked_at": None} for r in reqs]
         R = self.R
         out = []
+        has_criteria = self.has("criteria")
         for r in reqs:
-            t = self.q(f"SELECT t.status, t.verdict, t.model, t.tier, t.answered_at, t.stored_at, c.created_at AS asked_at "
+            t = self.q(f"SELECT t.status, t.verdict, t.confidence, t.evidence, t.model, t.tier, t.answered_at, "
+                       f"t.stored_at, c.created_at AS asked_at "
                        f"FROM {R}.judge_tasks t LEFT JOIN {R}.judge_chunks c ON c.chunk_id = t.chunk_id "
                        f"WHERE t.criterion_id = %s AND t.facts_hash = %s", (r["criterion_id"], r["facts_hash"]))
             t = t[0] if t else {}
+            ct = self.q(f"SELECT text FROM {R}.criteria WHERE criterion_id = %s", (r["criterion_id"],)) \
+                if has_criteria else []
             d = self.q(f"SELECT produced_at FROM {R}.judge_deliveries WHERE request_id = %s", (r["request_id"],))
             a = self.q(f"SELECT a.batch_id, a.outcome, b.committed_at FROM {R}.judge_answers a "
                        f"LEFT JOIN {R}.batch_metrics b ON b.batch_id = a.batch_id WHERE a.request_id = %s "
@@ -573,7 +586,10 @@ class Demo:
                 c = ch[0]
                 chs = (f"{r['nct_id']} {c['from_status']} -> {c['to_status']}, items left {c['from_blocking']} -> "
                        f"{c['to_blocking']}")
-            out.append({**r, "task_status": t.get("status"), "verdict": t.get("verdict"), "model": t.get("model"),
+            out.append({**r, "task_status": t.get("status"), "verdict": t.get("verdict"),
+                        "confidence": float(t["confidence"]) if t.get("confidence") is not None else None,
+                        "evidence": t.get("evidence"), "criterion_text": ct[0]["text"] if ct else None,
+                        "model": t.get("model"),
                         "tier": t.get("tier"), "asked_at": _iso(t.get("asked_at")),
                         "answered_at": _iso(t.get("answered_at") or t.get("stored_at")),
                         "delivered_at": _iso(d[0]["produced_at"]) if d else None,
@@ -589,14 +605,15 @@ def default_finder(settings):
     from ctm.state import to_epoch
     from ctm.stream.config import EVENTS_DIR, PATIENTS_DIR, WINDOW_START, EngineConfig, ProcessorConfig, repo_path
     from ctm.stream.processor import build_context
-    from ctm.stream.scenarios import ScenarioFinder
+    from ctm.stream.scenarios import ScenarioFinder, load_names
 
     cfg = ProcessorConfig(engine=EngineConfig(rules=str(settings.rules), trials=str(settings.trials)),
                           async_judge=True, facts_view=False)
     ctx = build_context(cfg)
     pats = {p["patient_id"]: p for p in sample_patients(load_patients(repo_path(PATIENTS_DIR)), 1000, 6893)}
     return ScenarioFinder(ctx, repo_path(EVENTS_DIR), pats, to_epoch(WINDOW_START), probes_per_patient=40,
-                          time_budget_s=120.0, log=lambda m: print(m, flush=True))
+                          time_budget_s=120.0, log=lambda m: print(m, flush=True),
+                          names=load_names(repo_path("data/processed/vocab/vocab.parquet")))
 
 
 class EventIn(BaseModel):
@@ -617,12 +634,17 @@ def install(app, settings, store, demo: Demo | None = None, start: bool = True) 
 
     @app.get("/api/demo/scenarios")
     def scenarios():
-        """``[{id, title, description, patient_id, nct_id, kind, record, expect, checked_at_sim}]``; 503 while the
-        first list is being computed (the ``X-Scenarios`` header says how the list was made)."""
+        """``[{id, title, description, patient_id, nct_id, kind, record, expect, checked_at_sim}]``. While the first
+        list is being computed: 202 with ``[]`` and ``Retry-After: 2``; 503 only if computing it failed. The
+        ``X-Scenarios`` header says how the list was made."""
         info = json.dumps({k: v for k, v in d.scenarios_info.items() if k != "stats"}, default=str)
         if not d.scenarios and d.scenarios_info.get("status") != "ready":
-            return Response(json.dumps({"detail": "scenarios are not ready", **d.scenarios_info}, default=str),
-                            status_code=503, media_type="application/json", headers={"X-Scenarios": info})
+            if d.scenarios_info.get("status") == "failed":
+                return Response(json.dumps({"detail": "the scenarios could not be computed", **d.scenarios_info},
+                                           default=str), status_code=503, media_type="application/json",
+                                headers={"X-Scenarios": info})
+            return Response("[]", status_code=202, media_type="application/json",
+                            headers={"X-Scenarios": info, "Retry-After": "2"})
         r = _j([s.public() for s in d.scenarios])
         r.headers["X-Scenarios"] = info
         return r

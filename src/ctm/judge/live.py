@@ -13,7 +13,9 @@ Order of questions:
    - the newest demo event first, and within it the criterion its scenario promised a question for;
    - at most ``select_limit`` per look-up, so a newer demo event is reached within one look-up;
 2. then (when fewer than ``select_limit`` demo questions are waiting) candidate pairs with the fewest items
-   left (``pair_status.blocking``), newest request first.
+   left (``pair_status.blocking``), newest request first; questions of patients with a record in the last
+   ``quiet_s`` of simulated time come after all others, since a further record of such a patient often lands
+   between the question and its answer and makes the answer stale.
 
 Speed for the demo (the path is: record committed -> question selected -> fact view from the stream -> asked
 -> answer back through the stream):
@@ -177,6 +179,9 @@ class LiveJudgeConfig:
     select_limit: int = 20                # questions taken per look-up (after the demo ones)
     view_timeout_s: float = 30.0          # a fact view not back after this long is asked for again
     poll_s: float = 0.25                  # how often new demo records and new demo traces are looked for
+    # background questions of patients with a record in the last quiet_s simulated seconds go last: their next
+    # record often arrives before the answer, which then comes back stale (0 = no such preference)
+    quiet_s: float = 7 * 86400.0
     status_path: Path = Path("judge_status.json")
     asked_path: Path = Path("asked.jsonl")
     injections_path: Path | None = None   # demo injection log: the criteria scenarios promised a question for
@@ -343,8 +348,10 @@ class LiveJudge:
             # a step takes at most select_limit demo questions, so a newer demo event is seen within one step
             self.stats["demo_questions_pending"] = len({(r[1], r[3]) for r in pend})
         self._demo_keys = set(seen)
-        rows = self.drain._q(self._COLS + f"WHERE {self._PENDING} ORDER BY p.blocking, l.ts DESC, l.patient_id, "
-                             "l.criterion_id LIMIT %s", (self.cfg.select_limit + len(self.asked),))
+        active = self.active_patients()
+        rows = self.drain._q(self._COLS + f"WHERE {self._PENDING} ORDER BY (l.patient_id = ANY(%s)), p.blocking, "
+                             "l.ts DESC, l.patient_id, l.criterion_id LIMIT %s",
+                             (sorted(active), self.cfg.select_limit + len(self.asked)))
         for r in rows:
             k = (r[1], r[3])
             if k in self.asked:
@@ -356,6 +363,16 @@ class LiveJudge:
             if len(out) >= self.cfg.select_limit:
                 break
         return out
+
+    def active_patients(self) -> set[str]:
+        """Patients with a record in the last ``quiet_s`` of simulated time (the stream's clock)."""
+        if not self.cfg.quiet_s:
+            return set()
+        rows = self.drain._q("SELECT patient_id FROM pair_status WHERE tracked GROUP BY patient_id HAVING max(sim_ts) "
+                             ">= (SELECT max(sim_ts_max) FROM batch_metrics) - make_interval(secs => %s)",
+                             (float(self.cfg.quiet_s),))
+        self.stats["active_patients"] = len(rows)
+        return {r[0] for r in rows}
 
     def count_pending(self) -> int:
         return int(self.drain._q(self._COLS.replace(
@@ -529,7 +546,8 @@ class LiveJudge:
         return {"pid": os.getpid(), "wall": self.clock(), "started": self.started, "mode": self.cfg.mode,
                 "model": self.asker.model, "spent_usd": round(self.spent, 6), "max_usd": self.cfg.max_usd,
                 "max_requests": self.cfg.max_requests, "rate": self.cfg.rate, "pending": self.pending,
-                "asked_total": len(self.asked), "stopped": stopped, "stop_reason": self.stop_reason,
+                "asked_total": len(self.asked), "stopped": stopped, "stopped_at": _now_iso() if stopped else None,
+                "stop_reason": self.stop_reason,
                 **{k: v for k, v in self.stats.items()}}
 
     def _write_status(self, stopped: bool = False) -> None:
@@ -551,7 +569,17 @@ def make_asker(mode: str, max_usd: float, ledger: Path | None = None, client_fac
     limit = min(total + float(max_usd), PROJECT_JUDGE_CAP_USD)
     if limit <= total:
         raise ValueError(f"the judge ledger is at US${total:.2f}, at or above its project cap")
-    return CloudAsker(SpendGuard(ledger, limit), client_factory=client_factory)
+    asker = CloudAsker(SpendGuard(ledger, limit), client_factory=client_factory)
+    asker.ledger_total, asker.ledger_limit = total, limit
+    return asker
+
+
+def cap_line(asker, max_usd: float, max_requests: int) -> str:
+    """The one line a live run prints before its first call: this run's cap and the ledger it is charged to."""
+    total = getattr(asker, "ledger_total", None)
+    limit = getattr(asker, "ledger_limit", None)
+    ledger = f"ledger US${total:.4f}, stops at US${limit:.4f}" if total is not None else "no ledger (stub)"
+    return f"[live-judge] cap US${max_usd:.2f} / {max_requests} calls this run; {ledger}"
 
 
 def read_status(path: Path) -> dict | None:
@@ -561,5 +589,5 @@ def read_status(path: Path) -> dict | None:
         return None
 
 
-__all__ = ["CapReached", "CloudAsker", "HARD_MAX_USD", "LiveJudge", "LiveJudgeConfig", "STUB_LIVE_MODEL",
+__all__ = ["CapReached", "CloudAsker", "HARD_MAX_USD", "cap_line","LiveJudge", "LiveJudgeConfig", "STUB_LIVE_MODEL",
            "StubAsker", "check_caps", "make_asker", "read_status", "shortcut_verdict"]
