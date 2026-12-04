@@ -65,6 +65,7 @@ from ctm.analysis.translatable import (  # noqa: E402
 PROC = REPO / "data" / "processed"
 EXP4 = PROC / "stats" / "exp4"
 OUT = EXP4 / "label"
+CAPTIONS = EXP4 / "captions_exp4.txt"   # figure captions (git-ignored); the figures go to docs/figures/
 LEDGER = PROC / "judge" / "spend_ledger.jsonl"
 CATALOGUE = PROC / "rules" / "catalogue_v3.txt"
 SEED = 6893
@@ -1137,7 +1138,8 @@ def figures() -> None:
         "least 300 sampled rows get a direct point); condition groups from the trial's MeSH terms and ancestors. "
         "Both labellers are models: the converter's own output and a second model's reading of it, not ground "
         "truth.\n")
-    (fig_dir / "captions_exp4.txt").write_text(cap, encoding="utf-8", newline="\n")
+    CAPTIONS.parent.mkdir(parents=True, exist_ok=True)
+    CAPTIONS.write_text(cap, encoding="utf-8", newline="\n")
 
 
 # ------------------------------------------------------------------------------------------------ verify

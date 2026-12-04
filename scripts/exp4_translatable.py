@@ -20,7 +20,8 @@
           tokens from the measured conversion requests and the registry's real text lengths.
 * charts: two figures into docs/figures/ and the corrected estimates with intervals.
 
-Outputs: data/processed/stats/exp4/ (git-ignored) and docs/figures/exp4_*.png/svg, docs/figures/captions_exp4.txt.
+Outputs: data/processed/stats/exp4/ (git-ignored, with the figure captions captions_exp4.txt) and
+docs/figures/exp4_*.png/svg.
 """
 
 from __future__ import annotations
@@ -50,6 +51,7 @@ PROC = REPO / "data" / "processed"
 RULES = PROC / "rules" / "full_a"
 OUT = PROC / "stats" / "exp4"
 FIG = REPO / "docs" / "figures"
+CAPTIONS = OUT / "captions_exp4.txt"    # figure captions (git-ignored); the figures go to docs/figures/
 SEED = 6893
 K = len(LABELS)
 RULE_IDX = [LABELS.index("rule_full"), LABELS.index("rule_partial")]
@@ -547,7 +549,8 @@ def cmd_charts(a) -> int:
         "trials, many in the old cancer format, so those points are noisy); per-year counts are in "
         "registry_predictions.csv and estimates.json. Condition groups from the trial's MeSH terms and ancestors (a trial can "
         "belong to several groups).\n")
-    (FIG / "captions_exp4.txt").write_text(cap, encoding="utf-8", newline="\n")
+    CAPTIONS.parent.mkdir(parents=True, exist_ok=True)
+    CAPTIONS.write_text(cap, encoding="utf-8", newline="\n")
     keys = ["all", "interventional", "distinct_text", "polarity|inclusion", "polarity|exclusion"]
     for name in ("final", "five"):
         print(name, {k: est[name]["estimates"][k]["rule_any"] for k in keys if k in est[name]["estimates"]})

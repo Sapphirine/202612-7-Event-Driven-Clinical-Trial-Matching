@@ -21,6 +21,20 @@ def mod(tmp_path, monkeypatch):
     return m
 
 
+@pytest.mark.parametrize("script", ["exp4_label_sample.py", "exp4_translatable.py", "exp6_registry_charts.py"])
+def test_captions_are_written_outside_the_repository_docs(script):
+    """The figure scripts write their caption text next to the experiment's numbers under data/processed/
+    (git-ignored); only the figures themselves go to docs/figures/."""
+    spec = importlib.util.spec_from_file_location(f"captions_{script[:-3]}", REPO / "scripts" / script)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    cap = Path(m.CAPTIONS).resolve()
+    assert cap.is_relative_to(REPO / "data" / "processed") and cap.name.startswith("captions_exp")
+    assert "docs" not in cap.relative_to(REPO).parts
+    src = (REPO / "scripts" / script).read_text(encoding="utf-8")
+    assert '"captions_exp' not in src.replace(f'/ "{cap.name}"', "")      # no other caption path in the script
+
+
 def test_spend_limit_unchanged(mod):
     assert abs(mod.START_LEDGER_USD + mod.STEP_CAP_USD - 28.068436) < 1e-9
     mod.check_spend_limit(28.068436)                                  # at the limit: allowed
