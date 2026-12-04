@@ -62,14 +62,19 @@ function pipeFacts(d) {
     : { rows: [["matches", d.pairs.pairs], ["candidates", d.pairs.candidates, "acc"], ["changes", d.status_changes], ["last write", `<tspan data-since-commit data-short="1"></tspan>`]] };
   if (j) {
     const mode = j.mode || "off";
+    // "open questions": asked but not answered; only a share of pairs is ever judged, so this stays large
+    const stub = mode === "stub" || /^stub/i.test(j.model || "");
+    const spent = j.spent_usd != null ? usd(j.spent_usd) + (mode === "live" && j.max_usd != null ? " of $" + Number(j.max_usd).toString() : "") : "–";
     f.model = mode === "off" ? { state: "Model off", off: true }
-      : { rows: [["mode", mode], ["model", j.model || "–"], ["queue", j.pending], ["answers / min", j.answered_last_min, "mod"], ["spent", j.spent_usd != null ? "$" + Number(j.spent_usd).toFixed(2) : "–"]] };
+      : { sub: stub ? "stub, no model call" : "free-text criteria",
+        rows: [["model", stub ? "stub" : j.model || mode, stub ? "" : "mod"], ["open questions", j.pending],
+          ["answers / min", j.running === false ? "stopped" : j.answered_last_min, j.running === false ? "" : "mod"], ["spent", spent]] };
     f.modelLive = mode !== "off" && !!j.running;
     f.answersMin = j.answered_last_min;
   } else {
     const jj = d.judge || {};
     f.model = (ans.models || []).length
-      ? { rows: [["mode", "stored"], ["model", real.length ? real[0] : "stub"], ["answers", jj.answered, "mod"], ["applied", jj.applied], ["stale", jj.stale]] }
+      ? { sub: real.length ? real[0] : "stub, no model call", rows: [["answers", jj.answered, "mod"], ["applied", jj.applied], ["stale", jj.stale]] }
       : { state: "Model off", off: true };
     f.modelLive = false;
   }
@@ -84,12 +89,17 @@ function pipeFacts(d) {
   return f;
 }
 
+/* money with enough digits to be true: $0.0044, $1.27 */
+function usd(x) { const v = Number(x); return Number.isFinite(v) ? "$" + (Math.abs(v) < 1 ? v.toFixed(4) : v.toFixed(2)) : "–"; }
+
 function sparkPath(vals, x0, y0, w, h) {
   const v = vals.filter((x) => x !== null && x !== undefined && Number.isFinite(x));
-  if (v.length < 2) return null;
-  // scaled to its own range so a steady stream still shows its small changes; a flat series sits mid-height
+  if (v.length < 5) return null;    // too few readings to say anything yet
+  // scaled to its own min-max with a little room; a flat series sits mid-height
   let mx = Math.max(...v), mn = Math.min(...v);
   if (mx - mn < Math.abs(mx) * 0.02 || mx === mn) { const c = (mx + mn) / 2, d = Math.max(1, Math.abs(c) * 0.5); mn = c - d; mx = c + d; }
+  const pad = (mx - mn) * 0.12;
+  mn -= pad; mx += pad;
   const span = mx - mn;
   const X = (i) => x0 + (i * w) / (v.length - 1), Y = (a) => y0 + h - ((a - mn) / span) * h;
   const d = v.map((a, i) => (i ? "L" : "M") + X(i).toFixed(1) + "," + Y(a).toFixed(1)).join("");
@@ -126,7 +136,7 @@ function particles(d, durS, model) {
   return s;
 }
 
-let PIPE = { key: null, lit: new Set() };
+let PIPE = { key: null, lit: new Set(), grow: 0 };
 function renderPipe(d) {
   const el = document.getElementById("pipe");
   const f = pipeFacts(d);
@@ -137,7 +147,8 @@ function renderPipe(d) {
   const on = f.live;
   const speed = Math.max(0.6, Math.min(4, 30 / Math.sqrt(f.rate + 1)));
   const rows = (x) => (x.rows || []).length;
-  const key = [wide, Math.round(W), on, f.modelLive, rows(f.kafka), rows(f.model), f.model.state, f.kafka.state, f.kafka.sub, Math.round(speed * 4)].join("|");
+  const key = [wide, Math.round(W), on, f.modelLive, rows(f.kafka), rows(f.model), f.model.state, f.model.sub, f.kafka.state, f.kafka.sub, Math.round(speed * 4)].join("|");
+  let slots = null;
   if (key !== PIPE.key) {
     PIPE.key = key;
     const defs = `<defs><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">` +
@@ -146,9 +157,11 @@ function renderPipe(d) {
     const h = Math.max(...nodes.map((id) => nodeH(f[id])));
     let svg;
     if (wide) {
-      const w = Math.min(204, (W - 3 * 96) / 4), gap = (W - 4 * w) / 3;
+      const w = Math.min(204, (W - 240) / 4), gap = (W - 4 * w) / 3;
       const X = [0, w + gap, 2 * (w + gap), 3 * (w + gap)];
-      const mY = h + 64, mH = nodeH(f.model) - (f.modelLive ? 0 : 30), mx = X[2], H = mY + mH + 2, cy = 70;
+      // the lower row: trace stages | model node | trace result; one fixed height so nothing jumps
+      const mY = h + 64, mH = nodeH(f.model) - (f.modelLive ? 0 : 30), rowH = Math.max(TRACE_H + PIPE.grow, mH), mx = X[2], H = mY + rowH + 2, cy = 70;
+      slots = { k, l: [0, mY, mx - 40, rowH], r: [mx + w + 40, mY, W - (mx + w + 40), rowH] };
       const e1 = `M${X[0] + w},${cy} L${X[1] - 2},${cy}`, e2 = `M${X[1] + w},${cy} L${X[2] - 2},${cy}`, e3 = `M${X[2] + w},${cy} L${X[3] - 2},${cy}`;
       const q = `M${mx + 56},${h} L${mx + 56},${mY - 2}`, a = `M${mx + w - 56},${mY} L${mx + w - 56},${h + 2}`;
       svg = `<svg viewBox="0 0 ${W.toFixed(0)} ${H}" role="img" aria-label="Pipeline: producer, Kafka, Spark, PostgreSQL, model">${defs}` +
@@ -164,7 +177,8 @@ function renderPipe(d) {
         nodeSvg("spark", X[2], 0, w, h, f.spark, { spark: true }) +
         nodeSvg("pg", X[3], 0, w, h, f.pg, { spark: true }) +
         nodeSvg("model", mx, mY, w, mH, f.model, { spark: !f.model.state && f.modelLive }) +
-        (on ? "" : `<text class="badge" x="${W.toFixed(0)}" y="${H - 6}" text-anchor="end">Stored run</text>`) + `</svg>`;
+        (on ? "" : `<text class="badge" x="${W.toFixed(0)}" y="${H - 6}" text-anchor="end">Stored run</text>`) + `</svg>` +
+        `<div class="pslot l" id="psl"></div><div class="pslot r" id="psr"></div>`;
     } else {
       // one column; the model sits indented between Spark and PostgreSQL
       const w = W - 44, g = 34, ind = 28;
@@ -190,7 +204,10 @@ function renderPipe(d) {
         `<text class="elab" x="22" y="${(Y[4] - g / 2 + 4).toFixed(0)}">commit</text>` + `</svg>`;
     }
     el.innerHTML = svg;
+    PIPE.slots = slots;
+    placeSlots();
   }
+  if (!TRACE.parts) paintTrace(d);
   el.className = "dia" + (on ? " live" : " stored");
   // values in place
   for (const id of ["producer", "kafka", "spark", "pg", "model"]) {
@@ -217,6 +234,57 @@ function renderPipe(d) {
   PIPE.lit.forEach((id) => { const nd = document.getElementById("nd-" + id); if (nd) nd.classList.add("lit"); });
   Run.render();
 }
+/* The trace of the last sent record lives in the diagram's lower row: stages left of the model node, the result
+   right of it. Narrow screens get it as a card under the diagram. Before a Send the row holds a quiet stand-in;
+   without demo controls it shows the last committed batch. */
+const TRACE_H = 178;
+const TRACE = { parts: null, demo: false };
+function placeSlots() {
+  const s = PIPE.slots;
+  for (const [id, r] of [["psl", s && s.l], ["psr", s && s.r]]) {
+    const e = document.getElementById(id);
+    if (!e || !r) continue;
+    e.style.left = r[0] * s.k + "px"; e.style.top = r[1] * s.k + "px"; e.style.width = r[2] * s.k + "px"; e.style.height = r[3] * s.k + "px";
+  }
+  paintTrace(lastDash);
+}
+function batchParts(d) {
+  const lb = (d && d.last_batch) || {};
+  if (lb.batch_id === undefined || lb.batch_id === null) return null;
+  return { head: `<span class="faint">Last batch with records</span> <span class="mono">#${n(lb.batch_id)}</span>`, total: "",
+    stages: [{ label: "Read by Spark", cls: "done", fact: `<b>${n(lb.events)}</b> records` },
+      { label: "Evaluated", cls: "done", fact: `<b>${ms(lb.batch_ms)}</b> batch` },
+      { label: "Committed", cls: "done", fact: `<b>${esc(localDT(lb.committed_at))}</b>` },
+      { label: "Latency", cls: "done", fact: lb.latency_p50_ms != null ? `p50 <b>${ms(lb.latency_p50_ms)}</b>` : "–" }] };
+}
+function paintTrace(d) {
+  const p = TRACE.parts || (TRACE.demo ? TryIt.placeholderParts() : batchParts(d));
+  const card = document.getElementById("traceCard");
+  const l = document.getElementById("psl"), r = document.getElementById("psr");
+  if (PIPE.slots && l && r) {
+    const h = p ? TryIt.slotHtml(p) : { l: "", r: "" };
+    if (l._h !== h.l) { l.innerHTML = h.l; l._h = h.l; }
+    if (r._h !== h.r) { r.innerHTML = h.r; r._h = h.r; }
+    // the result (with the model's reasoning) may need more room: the row grows once, it never shrinks
+    const need = Math.max(r.scrollHeight, l.scrollHeight) / PIPE.slots.k - PIPE.slots.r[3];
+    if (need > 1 && PIPE.grow < 400 && lastDash) { PIPE.grow += Math.ceil(need) + 6; PIPE.key = null; renderPipe(lastDash); return; }
+    l.classList.toggle("idle", !TRACE.parts);
+    if (card) card.hidden = true;
+  } else if (card) {
+    card.hidden = !TRACE.parts;
+    if (TRACE.parts) card.innerHTML = TryIt.cardHtml(TRACE.parts);
+  }
+}
+window.PipeTrace = (parts, demo) => {
+  if (demo) TRACE.demo = true;
+  if (parts === "clear") {
+    TRACE.parts = null; TRACE.demo = true;
+    if (PIPE.grow) { PIPE.grow = 0; PIPE.key = null; if (lastDash) { renderPipe(lastDash); return; } }
+  }
+  else if (parts) TRACE.parts = parts;
+  paintTrace(lastDash);
+};
+
 /* the trace of a sent record lights the nodes it has passed */
 window.PipeLight = (ids) => {
   PIPE.lit = new Set(ids || []);

@@ -1,17 +1,17 @@
 /* "Send a record": send one new record for a demo patient and watch it pass through the pipeline.
 
    Uses the demo endpoints, which exist only when the service runs with demo controls:
-     GET  /api/demo/scenarios            -> [{id, kind, patient_id, nct_id, record, expect}]   (503 while being computed)
+     GET  /api/demo/scenarios            -> [{id, kind, patient_id, nct_id, record, expect}]   (202 or 503 while computed)
      POST /api/demo/events {scenario_id} -> {event_id, produced_at, offset, replaced?, record?} (409 when stale)
      GET  /api/trace/{event_id}          -> {stages, status_changes, model_questions, consequence, timings, and plain
                                              numbers: batch_id, batch_events, offset_first, step_ms, rules_*, n_*}
-   Without them the panel is hidden. The trace sits right under the pipeline diagram and lights each node the
-   record has passed. The question the record was chosen for is followed on its own (asked, answered,
-   applied); the other questions it raised are a count that ticks up. */
+   Without them the panel is hidden. On Live the trace is drawn inside the pipeline diagram (window.PipeTrace);
+   elsewhere it is a card under the list. The question the record was chosen for is followed on its own (asked,
+   answered, applied); the other questions it raised are a count that ticks up. */
 "use strict";
 
 const TryIt = (() => {
-  const POLL_MS = 500, SLOW_MS = 2000, GIVE_UP_S = 120, MODEL_WAIT_S = 90, FOLLOW_S = 300;
+  const POLL_MS = 500, SLOW_MS = 2000, GIVE_UP_S = 120, MODEL_WAIT_S = 90, FOLLOW_S = 300, PREP_MS = 2000, PREP_TRIES = 120;
   const STAGES = [["produced", "Produced", ["producer"]], ["read", "Read by Spark", ["kafka", "spark"]], ["evaluated", "Evaluated", ["spark"]],
     ["committed", "Committed", ["pg"]], ["asked", "Model asked", ["model"]], ["applied", "Answer applied", ["model", "spark", "pg"]]];
   function stageKey(name) {
@@ -31,6 +31,15 @@ const TryIt = (() => {
   let RUN = 0;   // a new Send stops following the previous trace
 
   function scenariosOf(d) { return Array.isArray(d) ? d : (d && (d.scenarios || d.items)) || []; }
+  /* {list} when ready, {wait} while the list is being computed (202 / 503) or the service is away, {gone} otherwise */
+  async function getScenarios() {
+    if (!(await hasRoute("/api/demo/scenarios"))) return { gone: true };
+    let r;
+    try { r = await fetch("/api/demo/scenarios", { headers: { Accept: "application/json" } }); } catch (e) { return { wait: true }; }
+    if (r.status === 202 || r.status === 503 || r.status === 502) return { wait: true };
+    if (!r.ok) return { gone: true };
+    try { return { list: scenariosOf(await r.json()) }; } catch (e) { return { gone: true }; }
+  }
 
   const KIND_CHIP = {
     rule_out: ["out", "Rule out"], fewer_items: ["cand", "Fewer to confirm"], more_items: ["cand", "More to confirm"],
@@ -58,60 +67,158 @@ const TryIt = (() => {
     if (!r) return "";
     const value = r.value != null ? r.value : r.value_num != null ? r.value_num : r.value_text;
     const v = value != null && value !== "" ? ` ${typeof value === "number" ? n1(value) : value}${r.unit ? " " + r.unit : ""}` : "";
-    const name = String(r.label || r.display || r.type || r.kind || "").split(" or ")[0];
+    const label = r.label || r.display || "";
     const sys = r.code_system || r.system || "";
-    return `<span title="${esc((r.label || r.display || "") + v)}">${r.type ? `<span class="faint">${esc(r.type)}</span> ` : ""}${esc(name + v)}</span>` +
+    const type = r.type ? `<span class="faint">${esc(r.type)}</span> ` : "";
+    // no name of its own (or the name is the code): the code once
+    if (r.code && (!label || String(label).trim() === String(r.code).trim()))
+      return `${type}<span class="mono small">${esc((sys + " " + r.code).trim())}</span>${v ? esc(v) : ""}`;
+    const name = String(label || r.type || r.kind || "").split(" or ")[0];
+    return `<span title="${esc(label + v)}">${type}${esc(name + v)}</span>` +
       (r.code ? ` <span class="mono tiny faint">${esc((sys + " " + r.code).trim())}</span>` : "");
   }
-  function scenRow(s) {
+  function scenRow(s, compact) {
     return `<tr data-row="${esc(s.id)}"><td>${kindChip(s.kind || (s.expect || {}).kind)}</td>` +
-      `<td class="hn">${s.patient_id ? patientLink(s.patient_id, s.nct_id ? "#" + encodeURIComponent(s.nct_id) : "") : ""}</td>` +
+      (compact ? "" : `<td class="hn">${s.patient_id ? patientLink(s.patient_id, s.nct_id ? "#" + encodeURIComponent(s.nct_id) : "") : ""}</td>`) +
       `<td class="hn">${s.nct_id ? trialLink(s.nct_id) : ""}</td><td>${recordCell(s.record) || esc(s.title || "")}</td>` +
       `<td>${effectChips(s.expect, s.kind)}</td><td><button type="button" class="sm primary" data-sid="${esc(s.id)}">Send</button></td></tr>`;
   }
-  const HEAD = `<colgroup><col class="c-k"><col class="c-p"><col class="c-t"><col><col class="c-e"><col class="c-b"></colgroup>` +
-    `<thead><tr><th>Kind</th><th class="hn">Patient</th><th class="hn">Trial</th><th>Record</th><th>Expected</th><th></th></tr></thead>`;
+  function head(compact) {
+    return `<colgroup><col class="c-k">${compact ? "" : `<col class="c-p">`}<col class="c-t"><col><col class="c-e"><col class="c-b"></colgroup>` +
+      `<thead><tr><th>Kind</th>${compact ? "" : `<th class="hn">Patient</th>`}<th class="hn">Trial</th><th>Record</th><th>Expected</th><th></th></tr></thead>`;
+  }
+  const countLine = (k) => `${k} prepared record${k === 1 ? "" : "s"}`;
 
+  /* ------------------------------------------------------------------ trace parts, card and slots */
+  /* parts: {head, total, stages: [{label, cls, ms, fact}], outcome, extra, note, err} */
+  /* the model's reasoning for the promised question: criterion, verdict, who answered, how sure, why, and what it did */
+  function reasonHtml(q, a, stale) {
+    const stub = a.stub === true || /^stub/i.test(a.model || q.model || "");
+    const model = a.model || q.model || "";
+    const conf = typeof a.confidence === "number" ? a.confidence.toFixed(2) : a.confidence;
+    const text = a.criterion_text || "";
+    const verdict = a.verdict_label || verdictLabel(a.verdict || q.verdict);
+    return `<div class="reason">` +
+      `<div class="r-crit" title="${esc(text)}"><span class="mono">${esc(critName(q.criterion_id))}</span>${text ? ` <span class="muted">${esc(text)}</span>` : ""}</div>` +
+      `<div class="r-v">${chip("model", verdict)}` +
+      (stub ? stubTag(true) : model ? `<span class="r-m mono">${esc(model)}</span>` : "") +
+      (conf != null && conf !== "" && !stub ? `<span class="r-k">confidence <span class="mono">${esc(conf)}</span></span>` : "") + `</div>` +
+      (a.evidence ? `<p class="r-e">${esc(a.evidence)}</p>` : "") +
+      `<div class="r-c">${stale ? `<span class="faint small">superseded: the patient's records changed before the answer arrived</span>`
+        : q.change ? changeChips(q.change) : (q.outcome || q.applied_at) ? `<span class="faint small">no change in state</span>` : `<span class="faint small">waiting to be applied</span>`}</div>` +
+      `</div>`;
+  }
+  function stageHtml(st) {
+    return `<div class="stg${st.cls ? " " + st.cls : ""}"><div class="nm">${st.label}</div><div class="ms${st.faintMs ? " faint" : ""}">${st.ms || ""}</div>` +
+      (st.fact ? `<div class="fact">${st.fact}</div>` : "") + `</div>`;
+  }
+  function cardHtml(p) {
+    if (p.note) return `<p class="small muted">${p.note}</p>`;
+    return `<div class="top-l"><span>${p.head || ""}</span><span class="total">${p.total || ""}</span></div>` +
+      (p.stages ? `<div class="stages">${p.stages.map(stageHtml).join("")}</div>` : "") +
+      (p.reason || "") + (p.outcome ? `<div class="outcome">${p.outcome}</div>` : "") + (p.extra || "") + (p.err ? `<p class="err">${esc(p.err)}</p>` : "");
+  }
+  /* the two halves drawn beside the model node on Live */
+  function slotHtml(p) {
+    if (p.note) return { l: `<div class="pt-head"><span class="small muted">${p.note}</span></div>`, r: "" };
+    return {
+      l: `<div class="pt-head">${p.head || ""}</div><div class="stages pt-stages">${(p.stages || []).map(stageHtml).join("")}</div>` + (p.reason || ""),
+      r: `<div class="total">${p.total || ""}</div>` + (p.outcome ? `<div class="outcome">${p.outcome}</div>` : "") + (p.extra || "") +
+        (p.err ? `<p class="err">${esc(p.err)}</p>` : ""),
+    };
+  }
+  /* a quiet stand-in of the same shape before anything is sent */
+  function placeholderParts() {
+    return { head: `<span class="faint">Send a record to trace it through the pipeline</span>`, total: "",
+      stages: STAGES.map(([, label]) => ({ label, cls: "idle" })), outcome: "" };
+  }
+
+  /* ------------------------------------------------------------------ mount */
+  /* opts: {only: patient id, compact: one-line list for the patient page, onDone(trace, scenario)} */
   async function mount(el, opts) {
     opts = opts || {};
-    if (!(await hasRoute("/api/demo/scenarios"))) { el.innerHTML = ""; el.hidden = true; return; }
-    let list, wait = 1500;
-    for (let tries = 0; tries < 40; tries++) {
-      try { list = await optionalApi("/api/demo/scenarios"); break; } catch (e) {
-        if (e.status !== 503 && e.status !== 502) { list = undefined; break; }
-        // the list is still being computed: show placeholder rows and ask again
-        el.innerHTML = `<section class="try"><div class="hd"><h3 style="margin:0">Send a record</h3><span class="tiny faint">preparing records</span></div>` +
-          `<table class="scen-t">${HEAD}<tbody>${[0, 1, 2].map(() => `<tr><td colspan="6"><span class="sk" style="width:${60 + Math.random() * 30}%"></span></td></tr>`).join("")}</tbody></table></section>`;
-        await new Promise((r) => setTimeout(r, wait));
-        wait = Math.min(6000, wait * 1.5);
-      }
+    const compact = !!opts.compact;
+    const pipe = !compact && typeof window.PipeTrace === "function";
+    let got;
+    for (let tries = 0; tries < PREP_TRIES; tries++) {
+      got = await getScenarios();
+      if (!got.wait) break;
+      if (!el.isConnected) return;
+      // the list is still being computed: placeholder rows (not on the patient page), ask again
+      if (!compact) el.innerHTML = `<section class="try"><div class="hd"><h3 style="margin:0">Send a record</h3><span class="tiny faint">preparing records</span></div>` +
+        `<table class="scen-t">${head(false)}<tbody>${[0, 1, 2].map(() => `<tr><td colspan="6"><span class="sk" style="width:${60 + Math.random() * 30}%"></span></td></tr>`).join("")}</tbody></table></section>`;
+      await new Promise((r) => setTimeout(r, PREP_MS));
     }
-    if (list === null || list === undefined) { el.innerHTML = ""; el.hidden = true; return; }
-    let sc = scenariosOf(list);
-    if (opts.patientId) sc = sc.slice().sort((a, b) => (b.patient_id === opts.patientId) - (a.patient_id === opts.patientId));
-    if (!sc.length) { el.innerHTML = ""; el.hidden = true; return; }
-    el.innerHTML = `<div class="trace" aria-live="polite" hidden></div>` +
-      `<section class="try"><div class="hd"><h3 style="margin:0">Send a record</h3><span class="tiny faint" id="scenNote">${sc.length} prepared records</span></div>` +
-      `<table class="scen-t">${HEAD}<tbody>${sc.map(scenRow).join("")}</tbody></table></section>`;
+    if (!el.isConnected) return;
+    const pick = (list) => (opts.only ? list.filter((x) => x.patient_id === opts.only) : list);
+    let sc = got && got.list ? pick(got.list) : [];
+    const kept = restoreable(opts);
+    if (!sc.length) {
+      el.innerHTML = ""; el.hidden = true;
+      // the list has moved on, but the last trace on Live can still be shown
+      if (pipe && kept) { CLEAR = () => window.PipeTrace("clear"); run(el, (p) => window.PipeTrace(p, true), kept.s, opts, async () => {}, kept); }
+      return;
+    }
+    el.hidden = false;
+    const table = `<table class="scen-t${compact ? " compact" : ""}">${head(compact)}<tbody>${sc.map((x) => scenRow(x, compact)).join("")}</tbody></table>`;
+    el.innerHTML = compact
+      ? `<details class="prep"><summary><span id="scenNote">${countLine(sc.length)}</span></summary>${table}<div class="trace" aria-live="polite" hidden></div></details>`
+      : `<div class="trace" aria-live="polite" hidden></div><details class="try prep"${pref("ctmSendList") === "closed" ? "" : " open"}>` +
+        `<summary><span class="sum-t">Send a record</span><span class="tiny faint" id="scenNote">${countLine(sc.length)}</span></summary>${table}</details>`;
     const traceEl = el.querySelector(".trace");
+    const det = el.querySelector("details.try");
+    if (det) det.addEventListener("toggle", () => pref("ctmSendList", det.open ? null : "closed"));
+    if (pipe) window.PipeTrace(null, true);
+    const paint = (p) => {
+      if (pipe) { window.PipeTrace(p, true); return; }
+      traceEl.hidden = false;
+      traceEl.innerHTML = cardHtml(p);
+    };
+    CLEAR = () => {
+      if (pipe) window.PipeTrace("clear");
+      else { traceEl.hidden = true; traceEl.innerHTML = ""; }
+      setButtons(el, true);
+    };
     el.addEventListener("click", (e) => {
       const b = e.target.closest("button[data-sid]");
       if (!b || b.disabled) return;
       const s = sc.find((x) => String(x.id) === b.dataset.sid);
-      run(el, traceEl, s, opts, async () => {
+      if (!s) return;
+      run(el, paint, s, opts, async () => {
         // the server's list has moved on: take the current one
         sc = sc.filter((x) => x !== s);
-        try {
-          const fresh = scenariosOf(await optionalApi("/api/demo/scenarios"));
-          if (fresh.length) sc = fresh;
-        } catch (_) { /* keep the trimmed list */ }
+        const fresh = await getScenarios();
+        if (fresh.list) sc = pick(fresh.list);
         const tb = el.querySelector(".scen-t tbody");
-        if (tb) tb.innerHTML = sc.map(scenRow).join("");
+        if (tb) tb.innerHTML = sc.map((x) => scenRow(x, compact)).join("");
         const note = el.querySelector("#scenNote");
-        if (note) note.textContent = `${sc.length} prepared records`;
+        if (note) note.textContent = countLine(sc.length);
       });
     });
+    if (kept) {
+      if (compact) { const d = el.querySelector("details.prep"); if (d) d.open = true; }
+      run(el, paint, kept.s, opts, async () => {}, kept);
+    }
   }
+
+  /* the last sent record survives a reload of the page (per tab) until "clear" */
+  const KEEP = "ctmLastTrace";
+  function keep(s, sent) { try { sessionStorage.setItem(KEEP, JSON.stringify({ s, sent })); } catch (e) { /* storage blocked */ } }
+  function restoreable(opts) {
+    let k = null;
+    try { k = JSON.parse(sessionStorage.getItem(KEEP) || "null"); } catch (e) { k = null; }
+    if (!k || !k.s || !k.sent || !k.sent.event_id) return null;
+    if (opts.only && k.s.patient_id !== opts.only) return null;
+    return k;
+  }
+  let CLEAR = null;
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("button[data-trace-clear]")) return;
+    try { sessionStorage.removeItem(KEEP); } catch (err) { /* storage blocked */ }
+    RUN += 1;
+    light([]);
+    if (CLEAR) CLEAR();
+  });
 
   function setButtons(el, on, sid) {
     el.querySelectorAll("button[data-sid]").forEach((b) => { b.disabled = !on; });
@@ -119,16 +226,19 @@ const TryIt = (() => {
   }
   function light(ids) { if (window.PipeLight) window.PipeLight(ids); }
 
-  async function run(el, traceEl, s, opts, drop) {
+  async function run(el, paint, s, opts, drop, kept) {
     const me = ++RUN;
     setButtons(el, false, s.id);
-    traceEl.hidden = false;
-    traceEl.innerHTML = `<div class="top-l"><span class="faint">Sending…</span></div>`;
-    const anchor = document.getElementById("hPipe") || traceEl;
-    const r = anchor.getBoundingClientRect();
-    if (r.top < 60 || r.top > window.innerHeight * 0.5) { anchor.scrollIntoView({ block: "start", behavior: REDUCED ? "auto" : "smooth" }); window.scrollBy(0, -110); }
-    let sent;
-    try {
+    paint({ head: `${kindChip(s.kind)} <span class="faint">${kept ? "" : "Sending…"}</span>`, total: "", stages: STAGES.map(([, label]) => ({ label, cls: "idle" })) });
+    if (!opts.compact && !kept) {
+      const anchor = document.getElementById("hPipe");
+      if (anchor) {
+        const r = anchor.getBoundingClientRect();
+        if (r.top < 60 || r.top > window.innerHeight * 0.5) { anchor.scrollIntoView({ block: "start", behavior: REDUCED ? "auto" : "smooth" }); window.scrollBy(0, -110); }
+      }
+    }
+    let sent = kept ? kept.sent : null;
+    if (!sent) try {
       sent = await api("/api/demo/events", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ scenario_id: s.id }) });
     } catch (e) {
@@ -136,12 +246,13 @@ const TryIt = (() => {
         // the prepared record is out of date or no longer listed: drop it, reload the list
         const tr = el.querySelector(`tr[data-row="${CSS.escape(String(s.id))}"]`);
         if (tr) tr.remove();
-        traceEl.innerHTML = `<p class="small muted">That record is out of date; the list was refreshed.</p>`;
+        paint({ note: "That record is out of date; the list was refreshed." });
         await drop();
-      } else traceEl.innerHTML = `<p class="err">Not sent: ${esc(e.message)}</p>`;
+      } else paint({ note: `<span class="err">Not sent: ${esc(e.message)}</span>` });
       setButtons(el, true);
       return;
     }
+    if (!kept) keep(s, sent);
     light(["producer"]);
     const t0 = tms(sent.produced_at) || Date.now();
     const started = Date.now();
@@ -150,6 +261,34 @@ const TryIt = (() => {
     let unlit = false;
     let last = null, finished = false, released = false, fails = 0, committedAt = null, drawn = null, errLine = "";
 
+    const isAnsT = (q) => !!(q.verdict || q.answered_at);
+    /* the promised answer's reasoning: from the trace when it carries it, else from the match itself */
+    let pairAns = null, pairTries = 0, pairBusy = false;
+    const answerOf = (q) => {
+      const a = Object.assign({}, pairAns || {});
+      for (const k of ["verdict", "model", "evidence", "confidence", "criterion_text"]) if (q[k] !== undefined && q[k] !== null) a[k] = q[k];
+      a.criterion_id = q.criterion_id;
+      // a criterion that the answer settled no longer appears on the match: the prepared record carries its text
+      if (!a.criterion_text && promised.criterion_id === q.criterion_id) a.criterion_text = promised.criterion_text;
+      return a;
+    };
+    const fetchPairAnswer = async (q) => {
+      if (pairBusy || pairTries >= 6 || !s.patient_id || !s.nct_id) return;
+      if (q.evidence && q.criterion_text) return;
+      pairBusy = true; pairTries += 1;
+      try {
+        const p = await api(`/api/patients/${encodeURIComponent(s.patient_id)}/pairs/${encodeURIComponent(s.nct_id)}`);
+        const items = (p.failed || []).concat(...(p.pending_groups || []).map((g) => g.items || []));
+        const it = items.find((c) => c.criterion_id === q.criterion_id);
+        if (it) {
+          const a = it.answer || {};
+          pairAns = { criterion_text: it.text, evidence: a.evidence, confidence: a.confidence, model: a.model, verdict: a.verdict,
+            verdict_label: a.verdict_label, stub: a.stub, source: a.source };
+          if (a.evidence || a.verdict) pairTries = 99;
+        }
+      } catch (e) { /* the trace still shows the verdict */ }
+      pairBusy = false;
+    };
     const facts = (tr) => {
       const byKey = {};
       // the earliest stage of each kind (model stages repeat once per question)
@@ -160,9 +299,12 @@ const TryIt = (() => {
       const evMs = stepMs !== null ? stepMs : num((/([\d.]+) ms/.exec(det("evaluated")) || [])[1]);
       const qs_ = tr.model_questions || [];
       const cid = ((tr.consequence || {}).promised || {}).criterion_id || promised.criterion_id;
-      const target = promised.kind === "model_question" && cid ? qs_.find((q) => q.criterion_id === cid) || null : null;
+      const target = promised.kind === "model_question"
+        ? qs_.find((q) => q.promised === true) || (cid ? qs_.find((q) => q.criterion_id === cid) : null) || null : null;
       const isAns = (q) => q.verdict || q.answered_at;
-      const isApp = (q) => q.applied_at || q.outcome === "applied";
+      // an answer that arrived after the patient's facts changed is recorded but not used
+      const isStale = (q) => !!q.outcome && q.outcome !== "applied";
+      const isApp = (q) => (q.outcome ? q.outcome === "applied" : !!q.applied_at);
       const firstT = (f) => qs_.filter(f).map((q) => tms(q.applied_at || q.answered_at)).filter(Boolean).sort((a, b) => a - b)[0] || null;
       return {
         byKey, target,
@@ -173,12 +315,14 @@ const TryIt = (() => {
         total: num(tr.rules_total), evals: num(tr.evaluations), evMs,
         changes: num(tr.n_status_changes) !== null ? num(tr.n_status_changes) : (tr.status_changes || []).length,
         questions: num(tr.n_model_questions) !== null ? num(tr.n_model_questions) : qs_.length,
-        answered: qs_.filter(isAns).length, applied: qs_.filter(isApp).length,
+        answered: qs_.filter(isAns).length, applied: qs_.filter(isApp).length, stale: qs_.filter(isStale).length,
+        targetStale: target ? isStale(target) : false,
         askedAt: target ? tms(target.asked_at) : qs_.map((q) => tms(q.asked_at)).filter(Boolean).sort((a, b) => a - b)[0] || null,
         appliedAt: target ? (isApp(target) ? tms(target.applied_at) || tms(target.answered_at) : null) : firstT(isApp),
       };
     };
 
+    const elapsed = () => `<span class="elapsed">+${((Date.now() - started) / 1000).toFixed(1)} s</span>`;
     const draw = () => {
       const tr = last || {};
       const F = facts(tr);
@@ -192,7 +336,7 @@ const TryIt = (() => {
       const fact = {
         produced: F.offset !== null ? `offset <b>${n(F.offset)}</b>` : "",
         read: F.batch !== null ? `batch <b>#${n(F.batch)}</b>${F.batchN !== null ? ` · <b>${n(F.batchN)}</b> records` : ""}` : "",
-        evaluated: F.sel !== null ? `<b>${n(F.sel)}</b>${F.total ? ` of ${n(F.total)}` : ""} rules selected` +
+        evaluated: F.sel !== null ? `<b>${n(F.sel)}</b>${F.total ? ` of ${n(F.total)}` : ""} rules` +
           (F.evals !== null ? ` · <b>${n(F.evals)}</b> evaluations` : "") + (F.evMs !== null ? ` · <b>${n1(F.evMs)}</b> ms` : "") : "",
         committed: at.committed ? `<b>${n(F.changes)}</b> change${F.changes === 1 ? "" : "s"}` : "",
         asked: F.questions ? (T ? `${esc(critName(T.criterion_id))} · ` : "") + `<b>${n(F.questions)}</b> question${F.questions === 1 ? "" : "s"}` : "",
@@ -202,42 +346,45 @@ const TryIt = (() => {
       const noModel = at.committed && !F.questions;
       let reached = 0;
       const lit = [];
-      const html = STAGES.map(([k, label, nodes], i) => {
+      const stages = STAGES.map(([k, label, nodes], i) => {
         const t = at[k];
         const m = k === "asked" || k === "applied";
         if (t) {
           reached = i + 1;
           nodes.forEach((x) => lit.push(x));
-          return `<div class="stg done${m ? " m" : ""}"><div class="nm">${label}</div><div class="ms">+${i === 0 ? "0 ms" : ms(Math.max(0, t - t0))}</div><div class="fact">${fact[k]}</div></div>`;
+          return { label, cls: "done" + (m ? " m" : ""), ms: "+" + (i === 0 ? "0 ms" : ms(Math.max(0, t - t0))), fact: fact[k] };
         }
-        if (m && noModel) return `<div class="stg skip"><div class="nm">${label}</div><div class="ms">not needed</div></div>`;
-        if (k === "applied" && at.asked) return `<div class="stg${finished ? " skip" : " now"}"><div class="nm">${label}</div><div class="ms faint">${finished ? "queued" : "waiting"}</div></div>`;
+        if (m && noModel) return { label, cls: "na", ms: "not needed" };
+        if (k === "applied" && at.asked) return { label, cls: finished ? "na" : "now", ms: finished ? "queued" : "waiting", faintMs: true };
         const now = i === reached && !finished;
-        return `<div class="stg${now ? " now" : ""}"><div class="nm${now ? "" : " faint"}">${label}</div><div class="ms faint">${now ? "waiting" : ""}</div></div>`;
-      }).join("");
+        return { label, cls: now ? "now" : "idle", ms: now ? "waiting" : "", faintMs: true };
+      });
       if (me === RUN && !unlit) light(lit);
       const tot = num((tr.timings || {}).produced_to_committed_ms);
       const totalMs = at.applied && T ? at.applied - t0 : at.committed ? (tot !== null ? tot : at.committed - t0) : null;
       const cons = tr.consequence || {};
       const prom = Object.assign({}, promised, cons.promised || {});
-      const happened = promised.kind === "model_question" ? (T && (T.applied_at || T.outcome === "applied") ? true : null) : cons.happened;
-      const flips = (tr.status_changes || []).filter((c) => stateOf(c.from_status) && stateOf(c.from_status) !== stateOf(c.to_status) && c.nct_id !== s.nct_id).slice(0, 4);
-      traceEl.innerHTML =
-        `<div class="top-l"><span>${kindChip(s.kind || promised.kind)} ${idCopy(sent.event_id, String(sent.event_id).slice(0, 12))} ` +
-        `<span class="faint">·</span> ${s.patient_id ? patientLink(s.patient_id, "#" + encodeURIComponent(s.nct_id || "")) : ""} ` +
-        `<span class="faint">·</span> ${s.nct_id ? trialLink(s.nct_id) : ""} <span class="faint">·</span> <span class="small">${recordCell(record)}</span>` +
-        `${sent.replaced ? ` <span class="faint tiny">(equivalent record)</span>` : ""}</span>` +
-        `<span class="total">${totalMs !== null ? `<b>${ms(totalMs)}</b> <span class="faint">${at.applied && T ? "to answer" : "to commit"}</span>`
-          : `<span class="elapsed">+${((Date.now() - started) / 1000).toFixed(1)} s</span>`}</span></div>` +
-        `<div class="stages">${html}</div>` +
-        (at.committed ? `<div class="outcome"><span class="faint">Expected</span>${effectChips(prom, promised.kind)}` +
-          (happened === true ? `<span class="ok">✓ happened</span>` : happened === false ? `<span class="no">not seen</span>` : `<span class="faint">${T ? "waiting for the answer" : "checking"}</span>`) +
-          (T && T.change ? ` <span class="faint">result</span> ${changeChips(T.change)}` : "") +
-          (s.patient_id && s.nct_id ? `<a class="small" href="/patient?id=${encodeURIComponent(s.patient_id)}#${encodeURIComponent(s.nct_id)}">Open match</a>` : "") +
-          (F.questions ? `<span class="small" style="margin-left:auto">${chip("model", `${n(F.answered)} of ${n(F.questions)} answered`)}</span>` : "") +
-          `</div>` +
-          (flips.length ? `<div class="tiny faint mt">Also changed: ${flips.map((c) => `${esc(c.nct_id)} → ${stateOf(c.to_status) === "candidate" ? "candidate" : "ruled out"}`).join(" · ")}</div>` : "") : "") +
-        (errLine ? `<p class="err">${esc(errLine)}</p>` : "");
+      const happened = promised.kind === "model_question" ? (T && F.targetStale ? false : T && at.applied ? true : null) : cons.happened;
+      const counts = F.questions ? `<span class="small">${chip("model", `${n(F.answered)} of ${n(F.questions)} answered`)}</span>` +
+        (F.answered ? ` <span class="tiny faint">${n(F.applied)} applied${F.stale ? ` · ${n(F.stale)} superseded` : ""}</span>` : "") : "";
+      const flips = (tr.status_changes || []).filter((c) => stateOf(c.from_status) && stateOf(c.from_status) !== stateOf(c.to_status) && c.nct_id !== s.nct_id).slice(0, 3);
+      paint({
+        head: `${kindChip(s.kind || promised.kind)} ${idCopy(sent.event_id, String(sent.event_id).slice(0, 12))} ` +
+          (opts.compact ? "" : `<span class="faint">·</span> ${s.patient_id ? patientLink(s.patient_id, "#" + encodeURIComponent(s.nct_id || "")) : ""} `) +
+          `<span class="faint">·</span> ${s.nct_id ? trialLink(s.nct_id) : ""} <span class="faint">·</span> <span class="small">${recordCell(record)}</span>` +
+          `${sent.replaced ? ` <span class="faint tiny">(equivalent record)</span>` : ""}`,
+        total: (totalMs !== null ? `<b>${ms(totalMs)}</b> <span class="faint">${at.applied && T ? "to answer" : "to commit"}</span>` : elapsed()) +
+          (released ? ` <button type="button" class="link tiny clr" data-trace-clear title="Remove this trace">clear</button>` : ""),
+        stages,
+        outcome: at.committed ? `<span class="faint">Expected</span>${effectChips(prom, promised.kind)}` +
+          (happened === true ? `<span class="ok">✓ happened</span>` : happened === false ? `<span class="no">${F.targetStale ? "superseded" : "not seen"}</span>`
+            : `<span class="faint">${T ? "waiting for the answer" : "checking"}</span>`) +
+          (s.patient_id && s.nct_id && !opts.compact ? `<a class="small" href="/patient?id=${encodeURIComponent(s.patient_id)}#${encodeURIComponent(s.nct_id)}">Open match</a>` : "") +
+          counts : "",
+        reason: T && isAnsT(T) ? reasonHtml(T, answerOf(T), F.targetStale) : "",
+        extra: at.committed && flips.length ? `<div class="tiny faint mt">Also changed: ${flips.map((c) => `${esc(c.nct_id)} → ${stateOf(c.to_status) === "candidate" ? "candidate" : "ruled out"}`).join(" · ")}</div>` : "",
+        err: errLine,
+      });
     };
 
     const release = () => { if (!released) { released = true; setButtons(el, true); } };
@@ -254,6 +401,7 @@ const TryIt = (() => {
       try {
         const F = last ? facts(last) : null;
         const committed = F && F.byKey.committed;
+        if (F && F.target && isAnsT(F.target) && (F.target.outcome || F.target.applied_at)) { await fetchPairAnswer(F.target); }
         // the controls come back as soon as the record is committed; answers keep arriving after that
         if (committed) release();
         const wantAnswer = promised.kind === "model_question";
@@ -263,9 +411,9 @@ const TryIt = (() => {
           finished = true;
           release();
           setTimeout(() => { unlit = true; if (me === RUN) light([]); }, 6000);
-          if (opts.onDone) opts.onDone(last, s);
+          if (opts.onDone && !kept) opts.onDone(last, s);
         }
-        const sig = JSON.stringify(last) + errLine + finished;
+        const sig = JSON.stringify(last) + JSON.stringify(pairAns) + errLine + finished;
         if (sig !== drawn) { drawn = sig; draw(); }
         // after the promised effect, follow the count of answers for a few minutes at a slower pace
         if (finished && (age > FOLLOW_S || fails >= 10 || (F && F.questions && F.answered >= F.questions) || (F && !F.questions && committed))) again = false;
@@ -273,19 +421,18 @@ const TryIt = (() => {
         errLine = "Trace could not be shown: " + e.message;
         finished = true;
         release();
-        try { draw(); } catch (e2) { traceEl.insertAdjacentHTML("beforeend", `<p class="err">${esc(errLine)}</p>`); }
+        try { draw(); } catch (e2) { paint({ note: `<span class="err">${esc(errLine)}</span>` }); }
         again = false;
       }
       if (again) setTimeout(poll, finished ? SLOW_MS : POLL_MS);
     };
     const ticker = setInterval(() => {
       if (finished || me !== RUN) { clearInterval(ticker); return; }
-      const e = traceEl.querySelector(".elapsed");
-      if (e) e.textContent = "+" + ((Date.now() - started) / 1000).toFixed(1) + " s";
+      document.querySelectorAll(".elapsed").forEach((e) => { e.textContent = "+" + ((Date.now() - started) / 1000).toFixed(1) + " s"; });
     }, 100);
     try { draw(); } catch (e) { /* first frame without a trace */ }
     poll();
   }
 
-  return { mount };
+  return { mount, slotHtml, cardHtml, placeholderParts, stageHtml };
 })();

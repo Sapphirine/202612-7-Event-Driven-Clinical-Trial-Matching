@@ -17,31 +17,35 @@ function sexAge(p, atIso) {
 }
 
 /* ------------------------------------------------------------------ architecture diagram */
+/* Inputs on the left (trial updates, registry, rules, model), the stream on the right. Patient records, model
+   answers and daily trial updates all enter through Kafka; open questions leave PostgreSQL for the model. */
 const NODES = {
-  l1: { x: 0, y: 0, h: 52, t: "Registry", s: "ClinicalTrials.gov, Spark" },
-  l2: { x: 0, y: 104, h: 52, t: "Criteria → rules", s: "converted once" },
-  l3: { x: 240, y: 0, h: 52, t: "Kafka", s: "patient records" },
-  l4: { x: 240, y: 152, h: 84, t: "Spark streaming", s: "state, index, timers" },
-  l5: { x: 0, y: 176, h: 52, t: "Model", s: "free-text criteria" },
-  l6: { x: 240, y: 336, h: 52, t: "PostgreSQL", s: "matches, changes" },
-  l7: { x: 0, y: 336, h: 52, t: "Registry updates", s: "daily trial versions" },
+  l7: { x: 0, y: 0, h: 52, t: "Registry updates", s: "daily trial versions" },
+  l1: { x: 0, y: 92, h: 52, t: "Registry", s: "ClinicalTrials.gov, Spark" },
+  l2: { x: 0, y: 184, h: 52, t: "Criteria → rules", s: "converted once" },
+  l5: { x: 0, y: 288, h: 52, t: "Model", s: "free-text criteria" },
+  l3: { x: 270, y: 0, h: 52, t: "Kafka", s: "records, answers, updates" },
+  l4: { x: 270, y: 120, h: 84, t: "Spark streaming", s: "state, index, timers" },
+  l6: { x: 270, y: 288, h: 52, t: "PostgreSQL", s: "matches, changes" },
 };
+/* [step, path, label, label x, label y, anchor, extra class] */
 const EDGES = [
-  ["l1", "M90,52 L90,102", "criteria", 98, 82, "start"],
-  ["l2", "M180,130 L262,130 L262,150", "rules", 221, 124, "middle"],
-  ["l3", "M330,52 L330,150", "records", 338, 106, "start"],
-  ["l5", "M240,190 L182,190", "questions", 211, 184, "middle"],
-  ["l5", "M180,214 L238,214", "answers", 211, 228, "middle"],
-  ["l6", "M330,236 L330,334", "commit", 338, 290, "start"],
-  ["l7", "M180,362 L238,362", "matches", 209, 356, "middle"],
+  ["l7", "M180,26 L268,26", "updates", 225, 20, "middle", ""],
+  ["l1", "M90,144 L90,182", "criteria", 98, 167, "start", ""],
+  ["l2", "M180,196 L268,196", "rules", 202, 190, "middle", ""],
+  ["l3", "M360,52 L360,118", "events", 368, 89, "start", ""],
+  ["l6", "M360,204 L360,286", "commit", 368, 249, "start", ""],
+  ["l5", "M268,320 L182,320", "questions", 225, 313, "middle", " d"],
+  ["l5", "M150,288 L150,262 L225,262 L225,40 L268,40", "answers", 231, 110, "start", " d"],
 ];
 function archSvg(active) {
   const W = 180;
-  let s = `<svg viewBox="-2 -2 426 394" role="img" aria-label="Architecture: registry, rules, Kafka, Spark, model, PostgreSQL, registry updates">` +
+  let s = `<svg viewBox="-2 -2 456 346" role="img" aria-label="Architecture: registry updates, registry, rules and model answers feed Kafka and Spark streaming, which commits to PostgreSQL">` +
     `<defs><marker id="aa" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">` +
     `<path class="ah" d="M0,0.5 L7.5,4 L0,7.5"/></marker></defs>`;
-  for (const [id, d, lab, lx, ly, anc] of EDGES)
-    s += `<path class="e${active === id ? " on" : ""}" d="${d}" marker-end="url(#aa)"/>` + (lab ? `<text class="el" x="${lx}" y="${ly}" text-anchor="${anc}">${lab}</text>` : "");
+  for (const [id, d, lab, lx, ly, anc, cls] of EDGES)
+    s += (cls ? `<path class="e halo" d="${d}"/>` : "") +
+      `<path class="e${cls}${active === id ? " on" : ""}" d="${d}" marker-end="url(#aa)"/>` + (lab ? `<text class="el" x="${lx}" y="${ly}" text-anchor="${anc}">${lab}</text>` : "");
   for (const [id, n_] of Object.entries(NODES)) {
     s += `<a href="#${id}"><g class="n${active === id ? " on" : ""}${id === "l5" ? " m" : ""}" data-n="${id}" transform="translate(${n_.x},${n_.y})"><rect class="bx" width="${W}" height="${n_.h}" rx="6"/>` +
       `<rect class="rl" x="6" y="0" width="${W - 12}" height="2" rx="1"/>` +

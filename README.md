@@ -24,6 +24,14 @@ flowchart LR
 
 Criteria that the converter cannot express as rules are sent to the LLM judge; its answers come back through Kafka as one more kind of event on the patient key. The stream's output equals an offline replay of the same events row by row: for all 22,901 patients on the full rule set that is 16.3M status changes with no difference ([validation](docs/validation.md#stream-against-offline-replay)). The design is described in [docs/architecture.md](docs/architecture.md).
 
+## Web console
+
+Four read-only pages show the stream while it runs: the pipeline with the trace of a sent record, and each patient's timeline and matches ([docs/web.md](docs/web.md)).
+
+![Live page: pipeline diagram with the trace of one sent record, key figures and throughput, latency and match charts](docs/figures/web_live.png)
+
+![Patient page: timeline of records and match changes, the selected month's changes and the patient's matches](docs/figures/web_patient.png)
+
 ## What is in the data
 
 | Data | Size |
@@ -98,7 +106,7 @@ data/       local data, not tracked
 - Everything ran on one Windows 11 laptop, with Kafka, Spark and PostgreSQL sharing it. The full-population stream ran in several segments with settings changed between them.
 - Experiment 2 on the full rule set covers a 5% patient sample. Experiment 4 is measured against our converter's labels, not ground truth. Registry trends do not control for country, phase or sponsor.
 - Updated trials are matched at one simulated time and are not followed by timers afterwards.
-- The live judge worker exists and has run with a stub model only; a live replay with the real model answering has not been done.
+- During a live replay the judge worker has answered with the real model only in two short runs (78 calls); the equivalence checks do not cover those answers.
 - Not yet done: a run on macOS, the Experiment 1 segment with real model calls, and the Sonnet audit of rule-out answers.
 
 ## Data sources and licences

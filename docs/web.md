@@ -87,11 +87,25 @@ request. Without the demo routes the "Send a record" panel is not shown.
 
 ## Send a record
 
-The table lists prepared records (kind, patient, trial, record, expected effect). Send writes one record to
-Kafka and opens the trace under the diagram: Produced, Read by Spark, Evaluated, Committed, Model asked,
-Answer applied, each with its time since the record was produced and one figure, while the diagram lights the
-node the record has reached. The question the record was prepared for is followed by itself; the other
-questions it raised show as "N of M answered". The Send buttons come back as soon as the record is committed.
+The list on Live (collapsible, the choice is remembered) shows prepared records: kind, patient, trial, record,
+expected effect. Send writes one record to Kafka. The trace is drawn in the diagram's lower row: the stages
+(Produced, Read by Spark, Evaluated, Committed, Model asked, Answer applied, each with its time since the record
+was produced and one figure) left of the Model node, the result right of it, while the diagram lights the node
+the record has reached. Below 880 px the trace is a card under the diagram. Before any Send the row holds the
+empty stage list; without demo controls it shows the last batch with records. The question the record was
+prepared for is followed by itself, with the criterion, verdict, model, confidence, the model's evidence and the
+resulting change; the other questions show as "N of M answered" (applied and superseded apart). The last trace
+is kept for the browser tab until "clear".
+
+On a patient, the records prepared for that patient sit under the timeline as one line ("2 prepared records")
+that opens into the same list; after a Send the timeline and the match lists are fetched again and the sent
+record's match is opened.
+
+While the service is still computing the list, `/api/demo/scenarios` answers 202 (or 503); the pages show
+placeholder rows on Live and ask again every 2 s.
+
+The Model node's "open questions" counts questions no model has answered yet; only a share of pairs is ever
+judged, so the number stays large. Its subtitle is the model id, or "stub, no model call".
 
 ## Fonts
 

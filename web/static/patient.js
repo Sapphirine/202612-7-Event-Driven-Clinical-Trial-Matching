@@ -410,7 +410,8 @@ async function openPatient(pid, nctFromHash) {
     `<div><div class="k">Model answers</div><div class="v">${n(c.answers != null ? c.answers : c.judge_requests)}</div></div></div>` +
 
     `<section class="sec"><div class="hd"><h2>Timeline</h2><span class="aside">Select a month</span></div>` +
-    `<div class="tl" id="tl" tabindex="0" aria-label="Timeline; arrow keys change the month">${skelBlock(150)}</div><div id="tlSel"></div></section>` +
+    `<div class="tl" id="tl" tabindex="0" aria-label="Timeline; arrow keys change the month">${skelBlock(150)}</div><div id="tlSel"></div>` +
+    `<div id="prepared" hidden></div></section>` +
 
     `<section class="sec"><div class="hd"><h2>Matches</h2></div>` +
     `<div class="tabs" role="tablist"><button type="button" role="tab" data-tab="cands">Candidates <span class="c">${n(d.candidates.length)}</span></button>` +
@@ -441,6 +442,34 @@ async function openPatient(pid, nctFromHash) {
   loadEvents(true);
 
   if (target0 && current._pairs[target0]) togglePair(target0, true, true);
+  // records prepared for this patient (live stack with demo controls only)
+  TryIt.mount(document.getElementById("prepared"), { only: pid, compact: true, onDone: (tr, s) => refreshAfterSend(pid, s && s.nct_id) });
+}
+
+/* after a sent record lands: the timeline, the match lists and the sent record's match, without a full redraw */
+async function refreshAfterSend(pid, nct) {
+  if (!current || current.patient.patient_id !== pid) return;
+  let d, sum;
+  try {
+    [d, sum] = await Promise.all([api("/api/patients/" + encodeURIComponent(pid)), api("/api/patients/" + encodeURIComponent(pid) + "/event_summary")]);
+  } catch (e) { return; }
+  if (!current || current.patient.patient_id !== pid) return;
+  const open = [...document.querySelectorAll(".pair.open")].map((el) => el.dataset.nct);
+  d._noEvents = current._noEvents;
+  d._pairs = Object.fromEntries(d.candidates.concat(d.ruled_out).map((p) => [p.nct_id, p]));
+  current = d;
+  if (sum.available) loadTimeline(pid, sum, d.clock);
+  pairList("cands", d.candidates, nct, `<div class="empty">None</div>`);
+  pairList("outs", d.ruled_out, nct, `<div class="empty">None</div>`);
+  const cnt = { cands: d.candidates.length, outs: d.ruled_out.length };
+  document.querySelectorAll("#content button[data-tab]").forEach((b) => { const c = b.querySelector(".c"); if (c) c.textContent = n(cnt[b.dataset.tab]); });
+  const tab = document.querySelector("#content button[data-tab].on");
+  showPairTab(nct && d.ruled_out.some((p) => p.nct_id === nct) ? "outs" : nct ? "cands" : tab ? tab.dataset.tab : "cands");
+  await Promise.all(open.filter((x) => x !== nct && d._pairs[x]).map((x) => togglePair(x, true, false)));
+  if (nct && d._pairs[nct]) togglePair(nct, true, false).then(() => {
+    const el = document.getElementById("pair-" + nct);
+    if (el) { el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash"); }
+  });
 }
 
 function showPairTab(which) {
@@ -490,10 +519,3 @@ window.addEventListener("hashchange", () => {
 loadList("");
 const pid0 = qs("id");
 if (pid0) metaReady.then(() => openPatient(pid0));
-TryIt.mount(document.getElementById("tryit"), {
-  patientId: pid0,
-  onDone: (tr, s) => {
-    if (s && s.patient_id && (!current || current.patient.patient_id !== s.patient_id)) openPatient(s.patient_id, s.nct_id);
-    else reloadPatient();
-  },
-});

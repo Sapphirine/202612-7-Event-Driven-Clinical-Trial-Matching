@@ -181,3 +181,25 @@ def test_every_hue_has_a_dark_step():
     dark = dark[:dark.index("}")]
     for v in ("--accent", "--model", "--time", "--live", "--red", "--bg", "--fg", "--line"):
         assert f"{v}:" in light and f"{v}:" in dark, v
+
+
+def test_send_list_waits_while_prepared():
+    """202 and 503 from the scenario list both mean "still computing": wait and ask again."""
+    js = (WEB / "static" / "tryit.js").read_text(encoding="utf-8")
+    assert "r.status === 202" in js and "r.status === 503" in js
+
+
+def test_how_diagram_routes_updates_through_kafka():
+    """Trial updates enter through Kafka, as in docs/architecture.md; nothing labelled "matches" feeds PostgreSQL."""
+    js = (WEB / "static" / "how.js").read_text(encoding="utf-8")
+    assert '["l7", "M180,26 L268,26", "updates"' in js
+    assert '"matches", 209' not in js
+
+
+def test_trace_keeps_stale_answers_apart_and_money_true():
+    """Stale answers are counted as superseded, never shown as a change; spend under $1 keeps four decimals."""
+    js = (WEB / "static" / "tryit.js").read_text(encoding="utf-8")
+    assert "superseded" in js and 'q.outcome !== "applied"' in js
+    assert "sessionStorage" in js and "data-trace-clear" in js
+    dash = (WEB / "static" / "dashboard.js").read_text(encoding="utf-8")
+    assert "toFixed(4)" in dash and '"open questions"' in dash

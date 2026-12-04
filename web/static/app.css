@@ -209,7 +209,7 @@ main { max-width: var(--max); margin: 0 auto; padding: 0 var(--gut) 40px; }
 
 /* ------------------------------------------------------------------ pipeline diagram */
 .dia { position: relative; }
-.dia svg { display: block; width: 100%; height: auto; overflow: visible; }
+.dia > svg { display: block; width: 100%; height: auto; overflow: visible; }
 .dia .node .box { fill: var(--bg); stroke: var(--line-2); stroke-width: 1; transition: stroke 0.2s, fill 0.2s; }
 .dia .node .rule { fill: var(--fg-3); }
 .dia.live .node .rule { fill: var(--live); }
@@ -227,6 +227,23 @@ main { max-width: var(--max); margin: 0 auto; padding: 0 var(--gut) 40px; }
 .dia .node .spd { fill: var(--fg); }
 .dia .node.model .sp { stroke: var(--model); }
 .dia .node.model .spd { fill: var(--model); }
+.dia .node.model .spa { fill: var(--model); opacity: 0.1; }
+/* the trace beside the model node */
+.dia .pslot { position: absolute; overflow: hidden; font-size: 13px; }
+.dia .pslot.l { padding-right: 8px; }
+.pt-head { font-size: 13px; line-height: 20px; height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pt-stages.stages { display: block; margin-top: 8px; }
+.pt-stages .stg { display: grid; grid-template-columns: 8.2em 4.8em minmax(0, 1fr); align-items: baseline; gap: 0 10px; padding: 0 0 0 20px; height: 24px; }
+.pt-stages .stg::before { left: 4px; right: auto; top: 13px; bottom: -11px; width: 1px; height: auto; }
+.pt-stages .stg:last-child::before { display: none; }
+.pt-stages .stg::after { top: 6px; }
+.pt-stages .stg .fact { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pt-stages .stg.idle .nm, .pslot.l.idle .stg .nm { color: var(--fg-3); font-weight: 400; }
+html.present .pt-stages .stg { grid-template-columns: 10.2em 4.8em minmax(0, 1fr); height: 26px; }
+html.present .pt-stages .stg::before { bottom: -13px; }
+.pslot.r .total { font-family: var(--mono); font-size: 13px; height: 22px; line-height: 20px; }
+.pslot.r .total b { font-size: 20px; font-weight: 500; }
+.pslot.r .outcome { margin-top: 10px; padding-top: 0; border-top: 0; gap: 6px 8px; }
 .dia .node .spk { font-family: var(--mono); font-size: 10px; fill: var(--fg-3); }
 .dia .node.lit .box { stroke: var(--accent); stroke-width: 1.5; fill: var(--accent-bg); }
 .dia .node.model.lit .box { stroke: var(--model); fill: var(--model-bg); }
@@ -378,7 +395,19 @@ button.link:hover { text-decoration: underline; background: none; }
 .sheet table td:first-child { width: 7.5em; }
 
 /* ------------------------------------------------------------------ patients */
-.plist td { padding: 6px 8px 6px 0; height: auto; }
+.plist td { padding: 6px 8px 6px 10px; height: auto; }
+.searchbox + .tiny { margin-top: 14px; }
+/* prepared records for the open patient: one line until opened */
+.prep { margin-top: 12px; border-top: 1px solid var(--line); }
+.prep > summary { cursor: pointer; padding: 8px 0; font-size: 13px; color: var(--fg-2); list-style: none; display: flex; align-items: center; gap: 8px; }
+.prep > summary::-webkit-details-marker { display: none; }
+.prep > summary::before { content: ""; width: 6px; height: 6px; border-right: 1.5px solid var(--fg-3); border-bottom: 1.5px solid var(--fg-3); transform: rotate(-45deg); transition: transform 0.15s; }
+.prep[open] > summary::before { transform: rotate(45deg); }
+.prep > summary:hover { color: var(--fg); }
+.scen-t.compact col.c-t { width: 8.4em; }
+.prep.try { margin-top: 18px; }
+.prep.try > summary { color: var(--fg); }
+.prep.try .sum-t { font-size: 13px; font-weight: 600; }
 .plist .id { font-family: var(--mono); font-size: 12.5px; }
 .facts { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 13px; color: var(--fg-2); }
 .facts b { color: var(--fg); font-weight: 500; }
@@ -430,7 +459,7 @@ button.link:hover { text-decoration: underline; background: none; }
 .moment-card { display: grid; grid-template-columns: 9.2em minmax(0, 1fr); gap: 6px 14px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); margin-top: 8px; font-size: 13px; align-items: center; }
 .moment-card .k { color: var(--fg-3); font-size: 12px; }
 .moment-list { margin-top: 4px; }
-.moment { display: grid; grid-template-columns: 9.2em 7.6em 15em 6.4em minmax(0, 1fr); gap: 0 14px; align-items: center; min-height: 34px; padding: 0 4px;
+.moment { display: grid; grid-template-columns: 9.2em 7.6em 15em 6.4em minmax(0, 1fr); gap: 0 14px; align-items: center; min-height: 34px; padding: 0 4px 0 10px;
   border-bottom: 1px solid var(--line); font-size: 13px; cursor: pointer; }
 .moment:hover { background: var(--hover); }
 .moment.sel { background: var(--accent-bg); box-shadow: inset 2px 0 0 var(--accent); }
@@ -458,7 +487,7 @@ button.link:hover { text-decoration: underline; background: none; }
 .stg.done::after { background: var(--fg); border-color: var(--fg); }
 .stg.done.m::after { background: var(--model); border-color: var(--model); }
 .stg.now::after { border-color: var(--accent); animation: pulse2 1.6s ease-out infinite; }
-.stg.skip .nm { color: var(--fg-3); }
+.stg.na .nm { color: var(--fg-3); }
 @keyframes pulse2 { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); } 70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
 .stg .nm { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .stg .ms { font-family: var(--mono); font-size: 12px; color: var(--fg-2); }
@@ -488,6 +517,9 @@ button.link:hover { text-decoration: underline; background: none; }
 .arch .n.on .no, .arch .n.on .sub { fill: var(--accent-ink); font-weight: 400; }
 .arch .e { fill: none; stroke: var(--line-2); stroke-width: 1.25; }
 .arch .e.on { stroke: var(--accent); }
+.arch .e.d { stroke: var(--model); stroke-dasharray: 3 3; }
+.arch .e.d.on { stroke-width: 2; }
+.arch .e.halo { stroke: var(--bg); stroke-width: 6; }
 .arch .ah { fill: none; stroke: var(--fg-3); stroke-width: 1.2; }
 .arch .el { font-family: var(--mono); font-size: 10.5px; fill: var(--fg-3); }
 .layer { padding: 24px 0 40px; border-top: 1px solid var(--line); }
@@ -628,3 +660,21 @@ html.present .secondary { display: none !important; }
 html.present .feedcol { grid-column: span 12; }
 @media (min-width: 761px) { html.present .ctable col.c-res { width: 18em; } }
 html.present .seg button { font-size: 14px; height: 30px; }
+
+/* the model's reasoning for the promised question */
+.reason { margin-top: 8px; font-size: 13px; }
+.reason .r-crit { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--fg-2); }
+.reason .r-v { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; }
+.reason .r-m { color: var(--model-ink); font-size: 12px; }
+.reason .r-e { margin: 6px 0 0; color: var(--fg); line-height: 1.45; }
+.reason .r-c { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.pslot.r .reason + .outcome { margin-top: 8px; }
+.trace .reason { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+button.clr { font-family: var(--sans); margin-left: 8px; vertical-align: baseline; }
+.reason .r-k { font-size: 12px; color: var(--fg-3); }
+.reason .r-k .mono { color: var(--fg-2); }
+.reason .r-e { max-width: 72ch; }
+.pslot.l .reason { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.pslot.l .reason .r-crit { color: var(--fg-2); }
+html.present .reason { font-size: 15px; }
+html.present .reason .r-m, html.present .reason .r-k { font-size: 13.5px; }
