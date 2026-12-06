@@ -10,12 +10,13 @@ the stream runs. Everything here ran on the Windows laptop (section 6); nothing 
 ```powershell
 .venv\Scripts\python.exe scripts\demo_live.py preflight      # the checks of start only; exit 1 if any fails
 .venv\Scripts\python.exe scripts\demo_live.py start          # prints http://127.0.0.1:8893/ when ready
-.venv\Scripts\python.exe scripts\demo_live.py status         # processes, producer position, GET /api/pipeline
+.venv\Scripts\python.exe scripts\demo_live.py status         # processes, profile, producer position, GET /api/pipeline
+.venv\Scripts\python.exe scripts\demo_live.py memory         # read-only memory breakdown (also: status --memory; --json)
 .venv\Scripts\python.exe scripts\demo_live.py stop           # ends everything start started, checks nothing is left
 .venv\Scripts\python.exe scripts\demo_live.py reset          # after stop: drops what start created
 ```
 
-`start` options: `--port` (default 8893), `--rate` events per second (default 200), `--minutes` of replay
+`start` options: `--port` (default 8893), `--profile light|full` (the stream's settings, section 1.1), `--rate` events per second (default 200), `--minutes` of replay
 (default 60, at least 20; the whole ten years take about 66 minutes at 200 per second), `--judge stub|live|off`
 (`live` needs `--max-usd`, at most 1.00; `--max-requests` defaults to 240; `--max-minutes` is optional and
 also ends the answers to sent records; `--demo-reserve` (default 40 calls) and `--background-per-min` (default
@@ -27,12 +28,12 @@ use by another program; use --port" and changes nothing.
 
 | Step | What `start` does | First start | Later starts |
 |---|---|---|---|
-| checks | the same function as `preflight`: Docker reachable, `ctm-kafka` and `ctm-postgres` healthy, the Spark image, the rule set and processed data, `web_dev.events`, no other Spark job, at least 11 GiB available in the Docker VM and the same on the host (the VM takes the stream's memory from the host as it grows, and memory the VM already holds is no credit because its file cache grows alongside the stream; Windows and Linux only, a "skipped" line elsewhere), the port free, at least 90 GiB free on the data drive; any FAIL line stops `start` | yes | yes |
+| checks | the same function as `preflight` (which takes the same profile options): Docker reachable, `ctm-kafka` and `ctm-postgres` healthy, the Spark image, the rule set and processed data, `web_dev.events`, no other Spark job, the profile's memory need (11 GiB for both profiles) available in the Docker VM and the same on the host (the VM takes the stream's memory from the host as it grows, and memory the VM already holds is no credit because its file cache grows alongside the stream; Windows and Linux only, a "skipped" line elsewhere), an existing checkpoint made with the profile's number of state partitions, the port free, at least 90 GiB free on the data drive; any FAIL line stops `start` | yes | yes |
 | topic | `patient-events-live`, one partition | created | kept |
-| starting state | `jobs/08_stream_match.py init-state` for the 1,000-patient sample, rules `full_a_conv3`, async judging, no fact views, latest requests only, schema `stream_live` | about 50 s | kept |
-| stream | container `ctm-stream-live`: one Spark job, `SPARK_DRIVER_MEMORY=4g`, `local[8]`, 48 state partitions, at most 50,000 messages per batch, trigger "0 seconds" | started | resumes from its checkpoint |
+| starting state | `jobs/08_stream_match.py init-state` for the 1,000-patient sample, rules `full_a_conv3`, async judging, no fact views, latest requests only, schema `stream_live` (always `local[8]`, 4 GB driver, whatever the profile) | about 50 s | kept |
+| stream | container `ctm-stream-live`: one Spark job with the profile's settings (section 1.1), at most 50,000 messages per batch, trigger "0 seconds"; the profile is recorded in `data/processed/demo_live/state.json` and shown by `status` | started | resumes from its checkpoint |
 | tick | one second before the replay window, after batch 0 | sent | not again |
-| producer | `demo_live.py produce`: the replay at `--rate` events per second; also hands demo records into the topic (section 3) | started | continues from its saved position |
+| producer | `demo_live.py produce`: the replay at `--rate` events per second; also hands demo records into the topic (section 3) and appends one `memory` sample per minute to `measurements/memory_<time>.jsonl` | started | continues from its saved position |
 | judge | `scripts/demo_live_judge.py` in the `--judge` mode (section 4) | started | started if not running; a worker in the other mode is switched |
 | web | `jobs/12_serve.py --schema stream_live --events-schema web_dev --rules full_a_conv3 --topic patient-events-live --demo-controls --port <port>`; waits until the scenarios are computed | started | started if not running |
 
@@ -44,6 +45,34 @@ run folder `live` and the runtime files under `data/processed/demo_live/`; measu
 `data/processed/demo_live/measurements/` stay. No other schema, topic or checkpoint is touched.
 
 Logs: `data/processed/demo_live/logs/{stream,producer,judge,api}.log`.
+
+### 1.1 Stream profiles and memory
+
+| | `light` (default) | `full` |
+|---|---|---|
+| cores (`local[N]`, also the number of Python workers, each with its own copy of the rule set) | 4 | 8 |
+| state partitions (`--shuffle-partitions`; also the Kafka read tasks) | 16 | 48 |
+| driver heap (`SPARK_DRIVER_MEMORY`) | 2 GB | 4 GB |
+| RocksDB memory bound (`CTM_ROCKSDB_MAX_MB`) | 512 MB | 1024 MB |
+| memory needed in the VM and on the host at the start | 11 GiB | 11 GiB |
+
+Measured on 2026-12-06 at 100 records per second with the stub judge: a 30-minute `light` run kept the stream container at 4.7 GiB (median of the first ten minutes) to 5.7 GiB (after 30 minutes), against 7.1 GiB after five minutes with `full`; batches took 2.0 s (median) and 2.3 s (95th percentile), and Kafka lag stayed near 300 messages. The Python workers stayed at 0.37 GiB each; the growth is in the JVM outside its heap (resident size 1.8 GiB after one minute, 4.0 GiB after 30, with 1.3 GiB of heap committed). The host still lost 9.6 GiB of available memory over the 30 minutes (11.9 to 2.3 GiB), because the Docker VM keeps what it once took: its process held 12.7 GiB while only 7.4 GiB were in use inside it, file cache included. The need at the start therefore stays 11 GiB for both profiles; `light` reaches that level after 30 minutes instead of five.
+
+`full` is what every run before 2026-12-06 used (the rate tests of section 6). `light` is sized for 100
+records per second: a batch holds 300 to 500 records, and the 1,000 patients' state is about 140 MB on disk.
+`--cores`, `--shuffle-partitions`, `--driver-memory` and `--rocksdb-mb` change single values. The partition
+count does not change results (the operator works per patient, and all of a patient's records go to one
+partition in log order), but it is fixed by the checkpoint: Spark keeps the checkpoint's count whatever the
+option says. `start` therefore refuses (FAIL line `checkpoint`) when the existing `live` checkpoint has another
+count, and names the two ways out: `stop` and `reset` (a new starting state), or `--shuffle-partitions` with the
+checkpoint's count. Checkpoints made before the profiles have 48.
+
+`demo_live.py memory` (or `status --memory`) reads, without starting or changing anything: the stream
+container's total (`docker stats`) and, by process, the JVM (resident size, and its heap and non-heap from a
+note the stream writes every 10 s), RocksDB (Spark's state metric of the newest batch), the Python workers
+(number and size), the PySpark daemon and the driver's Python process; the totals of `ctm-kafka` and
+`ctm-postgres`; MemTotal, MemAvailable and Cached of the Docker VM; the host's available memory (on Windows also
+the VM process's working set). `--json` prints the numbers. Without the stream it says so and shows the rest.
 
 ## 2. What the page can show
 
@@ -229,7 +258,7 @@ The matching behaviour is unchanged. Additions, all limited to records whose eve
 ## 6. Measured on this laptop (stub judge)
 
 Windows 11 laptop, Docker Desktop WSL 2 backend, 1,000-patient sample, rules `full_a_conv3` (27,331 rules),
-replay at 200 events per second, stub judge at one question per second. `scripts/demo_live.py check`
+replay at 200 events per second, stub judge at one question per second, stream settings of the `full` profile. `scripts/demo_live.py check`
 sends every scenario in turn (one record every 70 s), samples `GET /api/pipeline` and the containers every
 10 s, and writes `data/processed/demo_live/measurements/check_<time>.json` and `series_<time>.jsonl`.
 
@@ -279,7 +308,7 @@ restart: no late bursts, no duplicates, no rows dropped by the watermark.
   facts again in the next batch, the record's question is out of date and is not asked; the trace shows it
   as open.
 - The replay rate sets the batch time and so every wait after a click. Median batch time, record produced to
-  committed, and Spark container memory (median / max): 50 per second 2.6 s, 3.1 to 5.6 s, 6.7 / 7.1 GB;
+  committed, and Spark container memory (median / max), full profile: 50 per second 2.6 s, 3.1 to 5.6 s, 6.7 / 7.1 GB;
   100 per second 3.1 s, 3.1 to 5.8 s, 7.9 / 8.2 GB; 200 per second 5.2 s, 4.8 to 10.2 s, 9.7 / 10.0 GB.
   The promised model answer was applied 7.9 s (50), 5.3 and 8.3 s (100) and 8.9 and 9.0 s (200) after the
   record's commit. The demo runs at 100 per second ([../demo.md](../demo.md)).
