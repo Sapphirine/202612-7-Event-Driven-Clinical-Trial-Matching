@@ -12,7 +12,8 @@
 
 1. checks (``preflight``, also on its own): Docker reachable, ``ctm-kafka`` / ``ctm-postgres`` healthy, the
    Spark image, the rule set and processed data, ``web_dev.events``, no other Spark job running, memory in the
-   Docker VM, the port free, at least 90 GiB free on the data drive;
+   Docker VM and on the host (Windows and Linux; skipped elsewhere), the port free, at least 90 GiB free on the
+   data drive;
 2. topic ``patient-events-live`` (one partition, like ``patient-events``);
 3. first start only: the starting state of the 1,000-patient sample on the ``full_a_conv3`` rules in schema
    ``stream_live`` (``jobs/08_stream_match.py init-state``, async judging, no fact views, latest requests only);
@@ -23,7 +24,8 @@
    (default 200) for ``--minutes`` (default 60; the whole ten years take about 66 minutes);
 7. the judge worker (``scripts/demo_live_judge.py``): ``--judge stub`` (default, no model call), ``--judge live``
    (the real model; ``--max-usd`` required, at most 1.00, ``--max-requests`` default 240, ``--max-minutes``
-   optional; refused before anything starts if a cap is not allowed) or ``--judge off``;
+   optional, ``--demo-reserve`` / ``--background-per-min`` default to the worker's 40 calls and 6 per minute;
+   refused before anything starts if a cap is not allowed) or ``--judge off``;
 8. the web service on schema ``stream_live`` with the demo controls on, waits until the scenarios are
    computed, and prints the address.
 
@@ -253,6 +255,60 @@ def vm_available_gib() -> float | None:
     return None
 
 
+# The Docker VM (WSL 2 on Windows, a virtual machine on macOS) takes host memory as its processes use it: the
+# VM's own free memory is not set aside on the host. What the stream will claim in the VM (the same 11 GiB the
+# VM line asks for) must therefore also be available on the host when the stream starts. Memory the VM already
+# holds is no credit: in our runs the VM's file cache (Kafka log, PostgreSQL) grew alongside the stream, and
+# the host gave 9 to 10 GiB within five minutes even when the VM held several GiB at the start.
+MIN_HOST_AVAILABLE_GIB = MIN_VM_AVAILABLE_GIB
+
+
+def host_available_gib() -> float | None:
+    """Memory the host can still give out (Windows: available physical memory; Linux: MemAvailable), in GiB.
+    None where it is not measured (macOS and anything else)."""
+    if os.name == "nt":
+        import ctypes
+
+        class MemStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        ms = MemStatus()
+        ms.dwLength = ctypes.sizeof(MemStatus)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            return None
+        return ms.ullAvailPhys / 2 ** 30
+    if sys.platform.startswith("linux"):
+        return meminfo_available_gib(Path("/proc/meminfo"))
+    return None
+
+
+def meminfo_available_gib(path: Path) -> float | None:
+    try:
+        for ln in path.read_text(encoding="ascii", errors="replace").splitlines():
+            if ln.startswith("MemAvailable:"):
+                return int(ln.split()[1]) / 2 ** 20
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def host_memory_line(stream_up: bool) -> tuple[bool, str, str]:
+    if stream_up:
+        return True, "host memory", f"stream {CONTAINER} already running"
+    gib = host_available_gib()
+    if gib is None:
+        return True, "host memory", f"skipped: not measured on this system ({sys.platform}); keep at least " \
+                                    f"{MIN_HOST_AVAILABLE_GIB:.0f} GiB free for the stream"
+    if gib >= MIN_HOST_AVAILABLE_GIB:
+        return True, "host memory", f"{gib:.1f} GiB available (needs {MIN_HOST_AVAILABLE_GIB:.0f})"
+    return False, "host memory", (f"close other programs; {gib:.1f} GiB available, needs {MIN_HOST_AVAILABLE_GIB:.0f} "
+                                  f"(the stream takes it from the host through the Docker VM)")
+
+
 def preflight(port: int, st: dict | None = None, adopt_schema: bool = False) -> list[tuple[bool, str, str]]:
     """Every precondition of ``start``, without starting anything: ``[(ok, item, detail or fix)]``.
 
@@ -271,6 +327,7 @@ def preflight(port: int, st: dict | None = None, adopt_schema: bool = False) -> 
         docker_ok = False
     add(docker_ok, "docker", "reachable" if docker_ok else "Docker is not reachable: start Docker Desktop and wait "
                                                             "until 'docker info' answers")
+    stream_up = False
     if docker_ok:
         for c, svc in (("ctm-kafka", "kafka"), ("ctm-postgres", "postgres")):
             s = _docker_state(c)
@@ -292,7 +349,8 @@ def preflight(port: int, st: dict | None = None, adopt_schema: bool = False) -> 
                                          f"{'unknown' if gib is None else f'{gib:.1f} GiB'} available, the stream "
                                          f"needs {MIN_VM_AVAILABLE_GIB:.0f}: stop other containers or give the "
                                          f"Docker VM more memory"))
-    missing = [p for p in DATA_FILES if not (REPO / p).is_file()] + \
+    out.append(host_memory_line(stream_up))
+    missing =[p for p in DATA_FILES if not (REPO / p).is_file()] + \
               [p for p in DATA_DIRS if not (REPO / p).is_dir() or not any((REPO / p).iterdir())]
     add(not missing, "data files", f"rule set {RULES}, events and patients present" if not missing else
         f"missing {', '.join(missing)}: restore the processed data (docs/setup/01_data.md)")
@@ -526,6 +584,12 @@ def judge_args(a) -> list[str]:
     out = ["--mode", "live", "--max-usd", f"{a.max_usd:.2f}", "--max-requests", str(a.max_requests)]
     if a.max_minutes:
         out += ["--max-minutes", f"{a.max_minutes:g}"]
+    # the worker's live defaults (40 calls / US$0.05 kept for sent records, 6 background calls per minute)
+    # apply unless set here
+    if getattr(a, "demo_reserve", None) is not None:
+        out += ["--demo-reserve", str(a.demo_reserve)]
+    if getattr(a, "background_per_min", None) is not None:
+        out += ["--background-per-min", f"{a.background_per_min:g}"]
     return out
 
 
@@ -533,16 +597,25 @@ def check_judge_args(a) -> str | None:
     """Why the judge options are refused (None: fine). Live needs ``--max-usd``, within the worker's own caps."""
     from ctm.judge.live import check_caps
 
+    from ctm.judge.live import LIVE_BACKGROUND_PER_MIN, LIVE_DEMO_RESERVE_REQUESTS, LIVE_DEMO_RESERVE_USD
+
     if a.mode != "live":
-        if getattr(a, "max_usd", None) is not None:
-            return "--max-usd is for --judge live / --mode live only"
+        for opt in ("max_usd", "demo_reserve", "background_per_min"):
+            if getattr(a, opt, None) is not None:
+                return f"--{opt.replace('_', '-')} is for --judge live / --mode live only"
         return None
     if a.max_usd is None:
         return "--max-usd is required with the real model (at most 1.00)"
     if a.max_requests is None:
         a.max_requests = LIVE_DEFAULT_REQUESTS
+    reserve = getattr(a, "demo_reserve", None)
+    pace = getattr(a, "background_per_min", None)
     try:
-        check_caps("live", a.max_usd, a.max_requests, 1.0)
+        # the same check as the worker's, with its defaults where an option is not given
+        check_caps("live", a.max_usd, a.max_requests, 1.0,
+                   reserve if reserve is not None else min(LIVE_DEMO_RESERVE_REQUESTS, max(0, a.max_requests)),
+                   min(LIVE_DEMO_RESERVE_USD, max(0.0, a.max_usd)),
+                   pace if pace is not None else LIVE_BACKGROUND_PER_MIN)
     except ValueError as e:
         return str(e)
     if a.max_minutes is not None and a.max_minutes <= 0:
@@ -592,7 +665,8 @@ def ensure_judge(st: dict, a) -> None:
         log("stub judge started (no model calls)")
     else:
         log(f"live judge started: cap US${a.max_usd:.2f}, at most {a.max_requests} calls"
-            + (f", {a.max_minutes:g} min" if a.max_minutes else "") + "; see logs/judge.log for the ledger total")
+            + (f", {a.max_minutes:g} min" if a.max_minutes else "")
+            + "; part of the cap is kept for sent records; see logs/judge.log for the reserve and the ledger total")
 
 
 def cmd_judge(a) -> int:
@@ -859,7 +933,12 @@ def summarize(sent: list[dict], series: list[dict], t_start: float) -> dict:
 def judge_opts(p) -> None:
     p.add_argument("--max-usd", type=float, default=None, help="live only, required: spending cap of this run (at most 1.00)")
     p.add_argument("--max-requests", type=int, default=None, help=f"live only: call cap (default {LIVE_DEFAULT_REQUESTS})")
-    p.add_argument("--max-minutes", type=float, default=None, help="live only: stop the worker after this many minutes")
+    p.add_argument("--max-minutes", type=float, default=None,
+                   help="live only: stop the worker after this many minutes (sent records are then not answered)")
+    p.add_argument("--demo-reserve", type=int, default=None,
+                   help="live only: calls kept for sent records; background questions stop before them (default 40)")
+    p.add_argument("--background-per-min", type=float, default=None,
+                   help="live only: background model calls per minute (default 6)")
 
 
 def main(argv=None) -> int:

@@ -71,6 +71,9 @@ def args(dl, argv):
     (["start", "--judge", "live", "--max-usd", "0.5", "--max-requests", "-1"], "max_requests"),
     (["start", "--judge", "live", "--max-usd", "0.5", "--max-minutes", "0"], "--max-minutes"),
     (["start", "--judge", "stub", "--max-usd", "0.5"], "live only"),
+    (["start", "--judge", "stub", "--demo-reserve", "10"], "live only"),
+    (["start", "--judge", "live", "--max-usd", "0.5", "--max-requests", "30", "--demo-reserve", "31"], "reserve"),
+    (["start", "--judge", "live", "--max-usd", "0.5", "--background-per-min", "0"], "background_per_min"),
 ])
 def test_start_refuses_live_without_a_valid_cap_before_anything_starts(dl, capsys, argv, why):
     a = args(dl, argv)
@@ -88,6 +91,23 @@ def test_live_defaults_to_240_calls_and_passes_every_cap_to_the_worker(dl):
     assert dl.judge_args(a)[-4:] == ["--max-requests", "50", "--max-minutes", "10"]
     a = args(dl, ["judge", "--mode", "live", "--max-usd", str(HARD_MAX_USD)])
     assert dl.check_judge_args(a) is None                    # the hard limit itself is allowed
+    a = args(dl, ["judge", "--mode", "live", "--max-usd", "0.4", "--demo-reserve", "60", "--background-per-min", "4"])
+    assert dl.check_judge_args(a) is None
+    assert dl.judge_args(a)[-4:] == ["--demo-reserve", "60", "--background-per-min", "4"]
+
+
+def test_the_worker_script_defaults_keep_a_reserve_and_pace_the_background_in_live_mode_only():
+    spec = importlib.util.spec_from_file_location("demo_live_judge_t", REPO / "scripts" / "demo_live_judge.py")
+    w = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(w)
+    a = w.parse(["--mode", "live", "--max-usd", "0.50", "--max-requests", "240"])
+    assert (a.demo_reserve, a.demo_reserve_usd, a.background_per_min) == (40, 0.05, 6.0)
+    a = w.parse(["--mode", "live", "--max-usd", "0.02", "--max-requests", "10"])
+    assert (a.demo_reserve, a.demo_reserve_usd) == (10, 0.02)   # a small cap: everything kept for sent records
+    a = w.parse(["--mode", "stub", "--max-requests", "100000"])
+    assert (a.demo_reserve, a.demo_reserve_usd, a.background_per_min) == (0, 0.0, None)
+    a = w.parse(["--mode", "live", "--max-usd", "0.5", "--demo-reserve", "5", "--background-per-min", "12"])
+    assert (a.demo_reserve, a.background_per_min) == (5, 12.0)
 
 
 def test_judge_switches_the_running_worker_cleanly(dl, capsys):
@@ -129,3 +149,4 @@ def test_a_live_run_names_its_cap_and_the_ledger_before_the_first_call(tmp_path)
     line = cap_line(asker, 0.25, 240)
     assert line == "[live-judge] cap US$0.25 / 240 calls this run; ledger US$0.0144, stops at US$0.2644"
     assert calls == []                                       # building the asker calls nothing
+    assert "(of which 40 calls / US$0.05 kept for sent records)" in cap_line(asker, 0.25, 240, 40, 0.05)
