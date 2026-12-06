@@ -9,8 +9,10 @@ usual facts-hash rules and records it in ``judge_answers``.
 
 Order of questions:
 
-1. questions raised by a demo event (the request ids in ``event_traces``), oldest first;
-   - the newest demo event first, and within it the criterion its scenario promised a question for;
+1. questions raised by a record sent from the page since this worker started (the injection log names its
+   event id; the request ids are in its ``event_traces`` row); traces of records sent earlier get nothing;
+   - first the promised question of each such record (the criterion its model-question scenario names), then
+     the record's other questions, the newest record first;
    - at most ``select_limit`` per look-up, so a newer demo event is reached within one look-up;
 2. then (when fewer than ``select_limit`` demo questions are waiting) candidate pairs with the fewest items
    left (``pair_status.blocking``), newest request first; questions of patients with a record in the last
@@ -46,8 +48,25 @@ status file, which ``GET /api/pipeline`` shows):
 * ``max_usd`` (default 0.50; more than :data:`HARD_MAX_USD` is refused, with no override): spent in this run
   plus the call's worst case (every output token used) must stay within it; the ledger guard is set to the
   ledger total at start plus ``max_usd`` (and never above the project cap for the judge ledger);
-* ``max_requests``: model calls in this run;
+* ``max_requests``: model calls in this run (calls that got a reply; a failed attempt is not billed);
 * ``rate``: model calls per second (default 1).
+
+Demo reserve (live): the last ``demo_reserve_requests`` calls and the last ``demo_reserve_usd`` of ``max_usd``
+are kept for demo questions: only the promised question of a record sent since the worker started (at most
+one per record; the other questions a sent record opens are background questions, taken first). Background
+questions stop at ``max_requests - demo_reserve_requests`` calls or when their worst case
+would reach into the reserved amount; the worker then keeps running (status ``phase: demo_only``) and answers
+sent records until the full caps. Background questions are also paced: at most ``background_per_min`` model
+calls per minute (None: only ``rate``). Demo questions are never held back by the pace.
+
+Failed calls: a transient error (connection error or timeout, HTTP 408 / 409 / 429 / 5xx including 529) is
+retried ``retries`` times with backoff (``retry-after`` honoured up to ``retry_max_s``); if it keeps failing the
+question is released (it is selected again after ``retry_cooldown_s``). An authentication or permission error
+(HTTP 401 / 403 / 402) or a missing key stops the worker with that reason; the spend guard's refusal stops it
+as a cap. Any other error skips that one question; ``max_consecutive_failures`` such errors in a row stop the
+worker. The SDK's own retries are off for this worker (``max_retries=0``, see :class:`CloudAsker`), so retries
+are not stacked. Failed calls are not written to the ledger (the guard records a call only after its reply).
+The status file carries ``errors`` and ``last_error`` (class and a short message only).
 
 Questions whose fact view has no recorded fact take the no-facts shortcut (no model call, as in the stored
 runs); they do not count toward ``max_requests`` and are not rate limited.
@@ -57,6 +76,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -64,6 +84,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ctm.match.judging import stub_verdict
+from ctm.stream.messages import is_demo_event
 
 from .facts import is_uninformative
 from .prompt import PROMPT_VERSION
@@ -71,10 +92,58 @@ from .prompt import PROMPT_VERSION
 HARD_MAX_USD = 1.00
 STUB_LIVE_MODEL = "stub-live-v1"
 LIVE_MODEL = "claude-haiku-5-5"
+# live defaults of scripts/demo_live_judge.py (a 30-minute wait before the first sent record is covered)
+LIVE_DEMO_RESERVE_REQUESTS = 40
+LIVE_DEMO_RESERVE_USD = 0.05
+LIVE_BACKGROUND_PER_MIN = 6.0
+LIVE_TIMEOUT_S = 30.0          # one attempt; the SDK does not retry for this worker
 
 
 class CapReached(RuntimeError):
     pass
+
+
+def classify_error(e: BaseException) -> str:
+    """``budget`` (the spend guard refused), ``fatal`` (bad or missing key, no permission, billing),
+    ``transient`` (worth a retry) or ``question`` (anything else: skip this question)."""
+    from ctm.convert.llm import BudgetExceeded
+
+    if isinstance(e, BudgetExceeded):
+        return "budget"
+    if isinstance(e, SystemExit):        # make_client: no .env or no key in it
+        return "fatal"
+    status = getattr(e, "status_code", None)
+    if isinstance(status, int):
+        headers = getattr(getattr(e, "response", None), "headers", None) or {}
+        if status in (401, 402, 403):
+            return "fatal"
+        if headers.get("x-should-retry") == "false":
+            return "question"
+        return "transient" if status in (408, 409, 429) or status >= 500 else "question"
+    try:
+        import anthropic
+
+        if isinstance(e, anthropic.APIConnectionError):          # includes APITimeoutError
+            return "transient"
+        if isinstance(e, getattr(anthropic, "CredentialsError", ())):
+            return "fatal"
+    except ImportError:  # pragma: no cover
+        pass
+    if isinstance(e, (TimeoutError, ConnectionError)):
+        return "transient"
+    return "question"
+
+
+_SECRET = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
+
+
+def short_error(e: BaseException, limit: int = 160) -> str:
+    """Status code and the API's own message (or the exception text), one line, with anything that looks like a
+    key masked. Never the request or its headers."""
+    status = getattr(e, "status_code", None)
+    msg = getattr(e, "api_message", None) or str(e) or ""
+    msg = _SECRET.sub("[masked]", " ".join(str(msg).split()))
+    return ((f"HTTP {status}: " if isinstance(status, int) else "") + msg)[:limit]
 
 
 def _now_iso() -> str:
@@ -93,7 +162,8 @@ def _write_json(path: Path, obj: Any) -> None:
             time.sleep(0.05)
 
 
-def check_caps(mode: str, max_usd: float, max_requests: int | None, rate: float) -> None:
+def check_caps(mode: str, max_usd: float, max_requests: int | None, rate: float, reserve_requests: int = 0,
+               reserve_usd: float = 0.0, background_per_min: float | None = None) -> None:
     if mode not in ("stub", "live"):
         raise ValueError("mode must be stub or live")
     if max_usd is None or max_usd < 0:
@@ -104,6 +174,12 @@ def check_caps(mode: str, max_usd: float, max_requests: int | None, rate: float)
         raise ValueError("max_requests must be >= 0")
     if not rate or rate <= 0 or rate > 5:
         raise ValueError("rate must be in (0, 5] calls per second")
+    if reserve_requests is None or reserve_requests < 0 or (max_requests is not None and reserve_requests > max_requests):
+        raise ValueError("the demo reserve of calls must be between 0 and max_requests")
+    if reserve_usd is None or reserve_usd < 0 or reserve_usd > max_usd:
+        raise ValueError("the demo reserve in US$ must be between 0 and max_usd")
+    if background_per_min is not None and not 0 < background_per_min <= 60 * rate:
+        raise ValueError("background_per_min must be positive and at most 60 x rate")
 
 
 def shortcut_verdict(req: dict) -> str | None:
@@ -145,13 +221,24 @@ class CloudAsker:
 
     def __init__(self, guard, client_factory: Callable[[], Any] | None = None, model: str = LIVE_MODEL,
                  thinking: str = "adaptive", effort: str = "low", max_tokens: int = 2000,
-                 prompt_version: str = PROMPT_VERSION, purpose: str = "judge:live_demo"):
+                 prompt_version: str = PROMPT_VERSION, purpose: str = "judge:live_demo",
+                 timeout_s: float = LIVE_TIMEOUT_S):
+        from functools import partial
+
         from .clients import CloudClient
 
+        if client_factory is None:
+            # one attempt per SDK call (the SDK's default would retry 408/409/429/5xx and connection errors
+            # itself); the worker retries with its own bound and reports every failure in its status
+            from ctm.convert.llm import make_client
+
+            client_factory = partial(make_client, timeout=timeout_s, max_retries=0)
         self.client = CloudClient(guard, client_factory=client_factory, model=model, max_tokens=max_tokens,
                                   purpose=purpose, prompt_version=prompt_version, thinking=thinking, effort=effort)
         self.model = model
         self.prompt_version = prompt_version
+        self.last_cost = 0.0                  # billed cost of the last call (also when its reply was unusable)
+        self.last_stop_reason: str | None = None
 
     def _req(self, req: dict):
         from .batch_judge import request_from_dict
@@ -162,7 +249,10 @@ class CloudAsker:
         return self.client._worst(self._req(req), False)
 
     def ask(self, req: dict) -> dict | None:
-        rep = self.client.ask(self._req(req))
+        self.last_cost, self.last_stop_reason = 0.0, None
+        rep = self.client.ask(self._req(req))    # an API error raises here, before anything is recorded
+        self.last_cost = float(rep.cost_usd or 0.0)
+        self.last_stop_reason = (rep.signal or {}).get("stop_reason")
         if rep.verdict is None:
             return None  # unparseable: the task stays open (and is not asked again)
         return _answer(req, rep.verdict, rep.confidence, "cloud", rep.model, rep.evidence, self.prompt_version,
@@ -182,6 +272,16 @@ class LiveJudgeConfig:
     # background questions of patients with a record in the last quiet_s simulated seconds go last: their next
     # record often arrives before the answer, which then comes back stale (0 = no such preference)
     quiet_s: float = 7 * 86400.0
+    # demo reserve and background pace (see the module docstring); the live script sets the LIVE_* defaults
+    demo_reserve_requests: int = 0
+    demo_reserve_usd: float = 0.0
+    background_per_min: float | None = None
+    # failed calls
+    retries: int = 2                      # further attempts of a question after a transient error
+    retry_base_s: float = 1.0             # backoff 1 s, 2 s, ... (or the API's retry-after)
+    retry_max_s: float = 10.0
+    retry_cooldown_s: float = 30.0        # a released question is not selected again before this
+    max_consecutive_failures: int = 5     # non-transient errors in a row that stop the worker
     status_path: Path = Path("judge_status.json")
     asked_path: Path = Path("asked.jsonl")
     injections_path: Path | None = None   # demo injection log: the criteria scenarios promised a question for
@@ -198,13 +298,16 @@ class LiveJudge:
     clock: Callable[[], float] = time.time
     sleep: Callable[[float], None] = time.sleep
     log: Callable[[str], None] = print
-    stats: dict = field(default_factory=lambda: {"model_calls": 0, "shortcut": 0, "answered": 0, "unparseable": 0,
-                                                 "skipped_asked": 0, "demo_questions_pending": 0, "selected": 0})
+    stats: dict = field(default_factory=lambda: {"model_calls": 0, "demo_calls": 0, "background_calls": 0,
+                                                 "shortcut": 0, "answered": 0, "unparseable": 0, "errors": 0,
+                                                 "retries": 0, "released": 0, "skipped_asked": 0,
+                                                 "demo_questions_pending": 0, "selected": 0})
 
     def __post_init__(self):
         from ctm.stream.drain import BatchDrain
 
-        check_caps(self.cfg.mode, self.cfg.max_usd, self.cfg.max_requests, self.cfg.rate)
+        check_caps(self.cfg.mode, self.cfg.max_usd, self.cfg.max_requests, self.cfg.rate,
+                   self.cfg.demo_reserve_requests, self.cfg.demo_reserve_usd, self.cfg.background_per_min)
         if self.asker.mode != self.cfg.mode:
             raise ValueError("asker and mode differ")
         self.drain = BatchDrain(self.conn, self.producer, self.topic, self._judge_one, chunk_size=1,
@@ -222,9 +325,20 @@ class LiveJudge:
         p = self.cfg.injections_path
         self._inj_pos = Path(p).stat().st_size if p is not None and Path(p).exists() else 0  # only new records
         self._sig: tuple | None = None
-        self._demo_keys: set[tuple[str, str]] = set()      # demo questions of the last selection
+        # records sent from the page since this worker started (the injection log): event id -> the criterion
+        # its scenario promised a model question for (None: a scenario without such a promise, e.g. rule-out)
+        self._sent: dict[str, str | None] = {}
+        self._new_injections: list[dict] = []              # read, not yet looked at by prefetch_views
+        self._demo_keys: set[tuple[str, str]] = set()      # promised questions of the last selection (reserve)
+        self._sent_keys: set[tuple[str, str]] = set()      # all questions of sent records in the last selection
         self._demo_waiting: set[tuple[str, str]] = set()   # demo questions whose fact view is on its way
         self._views_back = 0
+        self._last_bg = float("-inf")      # when the last background question went to the model
+        self.background_done = False       # background allowance used up: demo questions only
+        self.background_reason: str | None = None
+        self.last_error: dict | None = None
+        self._failures_in_row = 0          # non-transient errors in a row
+        self._cooldown: dict[tuple[str, str], float] = {}   # released keys -> not selected before
         self._write_status()
 
     # -- de-duplication ---------------------------------------------------------------------------------
@@ -235,14 +349,32 @@ class LiveJudge:
             for ln in p.read_text(encoding="utf-8").splitlines():
                 try:
                     d = json.loads(ln)
-                    out.add((d["criterion_id"], d["facts_hash"]))
+                    k = (d["criterion_id"], d["facts_hash"])
                 except (json.JSONDecodeError, KeyError):
                     continue
+                if d.get("how") == "released":   # the call failed without a reply: the question is open again
+                    out.discard(k)
+                else:
+                    out.add(k)
         return out
+
+    def _skip(self, k: tuple[str, str]) -> bool:
+        """Asked already, or released after failed calls and still cooling down."""
+        return k in self.asked or self._cooldown.get(k, float("-inf")) > self.clock()
+
+    def is_demo(self, k: tuple[str, str]) -> bool:
+        """Reserve-eligible and not paced: the one question a record sent since this worker started was
+        promised by its scenario (found in the record's trace, or logged with its facts hash at the Send). The
+        other questions a sent record opens are background questions, only taken first."""
+        return k in self._demo_keys or k in self._prefetched
 
     def _mark_asked(self, req: dict, how: str) -> None:
         k = (req["criterion_id"], req["facts_hash"])
-        self.asked.add(k)
+        if how == "released":
+            self.asked.discard(k)
+            self._cooldown[k] = self.clock() + self.cfg.retry_cooldown_s
+        else:
+            self.asked.add(k)
         p = Path(self.cfg.asked_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as f:
@@ -266,25 +398,82 @@ class LiveJudge:
             self.stats["shortcut"] += 1
             return _answer(req, v, 1.0, "rule", "none", "no recorded facts behind the criterion's dependencies",
                            getattr(self.asker, "prompt_version", "stub"))
+        k = (req["criterion_id"], req["facts_hash"])
+        demo = self.is_demo(k)
         self._check_caps(req)
-        wait = self._last_call + 1.0 / self.cfg.rate - self.clock()
-        if wait > 0:
-            self.sleep(wait)
+        if not demo and not self.background_open(req):
+            self.stats["background_held"] = self.stats.get("background_held", 0) + 1
+            return None                   # not asked: stays open for later (or for a reserve-free run)
         self._mark_asked(req, "model")
-        self._last_call = self.clock()
+        if not demo:
+            self._last_bg = self.clock()
+        attempt = 0
+        while True:
+            wait = self._last_call + 1.0 / self.cfg.rate - self.clock()
+            if wait > 0:
+                self.sleep(wait)
+            self._last_call = self.clock()
+            try:
+                a = self.asker.ask(req)
+                break
+            except (Exception, SystemExit) as e:
+                kind = classify_error(e)
+                self._note_error(e, kind, k)
+                if kind == "budget":
+                    self.stop_reason = f"spend guard: {short_error(e, 200)}"
+                    raise CapReached(self.stop_reason) from e
+                if kind == "fatal":
+                    self.stop_reason = (f"{type(e).__name__} ({short_error(e, 120)}): check ANTHROPIC_API_KEY "
+                                        f"in .env and the account; the worker stopped")
+                    raise CapReached(self.stop_reason) from e
+                if kind == "transient":
+                    if attempt < self.cfg.retries:
+                        attempt += 1
+                        self.stats["retries"] += 1
+                        self.sleep(self._backoff(attempt, e))
+                        continue
+                    # still failing: no reply, nothing billed; the question is open again after a cool-down
+                    self._mark_asked(req, "released")
+                    self.stats["released"] += 1
+                    return None
+                # this question's request was refused (or something unexpected): skip it, keep the worker
+                self._failures_in_row += 1
+                if self._failures_in_row >= self.cfg.max_consecutive_failures:
+                    self.stop_reason = (f"{self._failures_in_row} calls in a row failed, the last with "
+                                        f"{type(e).__name__} ({short_error(e, 120)})")
+                    raise CapReached(self.stop_reason) from e
+                return None
+        self._failures_in_row = 0
         self.stats["model_calls"] += 1
-        try:
-            a = self.asker.ask(req)
-        except Exception as e:  # BudgetExceeded from the ledger guard, or an API error: stop, do not retry
-            self.stop_reason = f"{type(e).__name__}: {str(e)[:200]}"
-            raise CapReached(self.stop_reason) from e
-        if a is None:
+        self.stats["demo_calls" if demo else "background_calls"] += 1
+        cost = float(a.get("cost_usd") or 0.0) if a is not None else float(getattr(self.asker, "last_cost", 0.0) or 0.0)
+        self.spent += cost
+        if a is None:   # billed, but no usable verdict (e.g. stop_reason max_tokens or refusal): not asked again
             self.stats["unparseable"] += 1
+            self._note_error(None, "unparseable", k,
+                             f"no usable verdict (stop_reason {getattr(self.asker, 'last_stop_reason', None)})")
             return None
-        self.spent += float(a.get("cost_usd") or 0.0)
         return a
 
+    def _backoff(self, attempt: int, e: BaseException) -> float:
+        headers = getattr(getattr(e, "response", None), "headers", None) or {}
+        try:
+            ra = float(headers.get("retry-after"))
+        except (TypeError, ValueError):
+            ra = None
+        s = ra if ra is not None and ra > 0 else self.cfg.retry_base_s * 2 ** (attempt - 1)
+        return min(s, self.cfg.retry_max_s)
+
+    def _note_error(self, e: BaseException | None, kind: str, k: tuple[str, str], message: str | None = None) -> None:
+        self.stats["errors"] += 1
+        self.last_error = {"class": type(e).__name__ if e is not None else "Unparseable",
+                           "message": message or short_error(e), "kind": kind, "demo": self.is_demo(k),
+                           "at": _now_iso()}
+        self.log(f"[live-judge] {kind} error on {k[0]}: {self.last_error['class']}: {self.last_error['message']}")
+        self._write_status()
+
     def _check_caps(self, req: dict) -> None:
+        """The full caps (also for demo questions): reached -> the worker stops."""
         if self.cfg.max_requests is not None and self.stats["model_calls"] >= self.cfg.max_requests:
             self.stop_reason = f"max_requests ({self.cfg.max_requests}) reached"
             raise CapReached(self.stop_reason)
@@ -294,36 +483,90 @@ class LiveJudge:
                                 f"(cap US${self.cfg.max_usd:.2f})")
             raise CapReached(self.stop_reason)
 
+    def background_open(self, req: dict) -> bool:
+        """May a background question still be asked? False once the calls or money left are only the demo
+        reserve; from then on the worker answers demo questions only (it does not stop)."""
+        if self.background_done:
+            return False
+        why = None
+        bg_cap = None if self.cfg.max_requests is None else self.cfg.max_requests - self.cfg.demo_reserve_requests
+        if bg_cap is not None and self.stats["model_calls"] >= bg_cap:
+            why = f"{self.stats['model_calls']} of {self.cfg.max_requests} calls used"
+        else:
+            worst = self.asker.worst_usd(req)
+            if self.spent + worst > self.cfg.max_usd - self.cfg.demo_reserve_usd + 1e-12:
+                why = f"US${self.spent:.4f} of US${self.cfg.max_usd:.2f} spent"
+        if why is None:
+            return True
+        self.background_done = True
+        self.background_reason = (f"background allowance used ({why}); the reserve of "
+                                  f"{self.cfg.demo_reserve_requests} calls / US${self.cfg.demo_reserve_usd:.2f} "
+                                  f"is kept for sent records")
+        self.log(f"[live-judge] {self.background_reason}")
+        self._write_status()
+        return False
+
+    def background_due(self) -> bool:
+        """The background pace: at most ``background_per_min`` background model calls per minute."""
+        bg = self.cfg.background_per_min
+        return bg is None or self.clock() - self._last_bg >= 60.0 / bg
+
     # -- selection --------------------------------------------------------------------------------------
-    def _promised(self) -> set[str]:
-        """Criteria a demo scenario promised a question for (the injection log), asked before the others."""
+    def _read_injections(self) -> None:
+        """New whole lines of the injection log (records sent from the page since this worker started; lines
+        written before the start are skipped at start): noted in ``_sent`` and kept for :meth:`prefetch_views`."""
         p = self.cfg.injections_path
-        out: set[str] = set()
         if p is None or not Path(p).exists():
-            return out
-        for ln in Path(p).read_text(encoding="utf-8").splitlines():
+            return
+        size = Path(p).stat().st_size
+        if size <= self._inj_pos:
+            return
+        with Path(p).open("rb") as f:
+            f.seek(self._inj_pos)
+            chunk = f.read(size - self._inj_pos)
+        end = chunk.rfind(b"\n") + 1          # only whole lines; the rest is read next time
+        self._inj_pos += end
+        for ln in chunk[:end].decode("utf-8", "replace").splitlines():
             try:
-                e = json.loads(ln).get("expect") or {}
+                e = json.loads(ln)
             except json.JSONDecodeError:
                 continue
-            if e.get("criterion_id"):
-                out.add(e["criterion_id"])
-        return out
+            if not isinstance(e, dict):
+                continue
+            self._new_injections.append(e)
+            x = e.get("expect") or {}
+            if e.get("event_id"):
+                promise = e.get("kind") == "model_question" or x.get("kind") == "model_question"
+                self._sent[str(e["event_id"])] = x.get("criterion_id") if promise else None
 
-    def demo_request_ids(self) -> list[str]:
-        """Request ids raised by demo events, from the stream's trace rows: the newest event first (the one on
-        screen), and within an event the criterion its scenario promised a question for first."""
+    def demo_request_ids(self) -> tuple[list[str], set[str]]:
+        """Questions of records sent from the page since this worker started, from the stream's trace rows: the
+        newest record first (the one on screen), within a record its promised question first. Returns the
+        request ids in that order and the promised ones (at most one per record: the request of the criterion
+        its model-question scenario promised; a rule-out scenario promises none). Traces of records sent before
+        the worker started, and traces of any other event, are left out."""
+        self._read_injections()
+        if not self._sent:
+            return [], set()
         rows = self.drain._q("SELECT to_regclass('event_traces') IS NOT NULL")
         if not rows or not rows[0][0]:
-            return []
-        promised = self._promised()
-        out = []
-        for (payload,) in self.drain._q("SELECT payload FROM event_traces ORDER BY batch_id DESC, patient_id, seq"):
+            return [], set()
+        out: list[str] = []
+        promised: set[str] = set()
+        for (payload,) in self.drain._q("SELECT payload FROM event_traces WHERE event_id = ANY(%s) "
+                                        "ORDER BY batch_id DESC, patient_id, seq", (sorted(self._sent),)):
             p = payload if isinstance(payload, dict) else json.loads(payload)
+            eid = str(p.get("event_id") or "")
+            if not is_demo_event(p) or eid not in self._sent:
+                continue
             reqs = [r for r in p.get("requests") or [] if r.get("request_id")]
-            reqs.sort(key=lambda r: 0 if r.get("criterion_id") in promised else 1)
+            cid = self._sent[eid]
+            first = next((r for r in reqs if cid and r.get("criterion_id") == cid), None)
+            if first is not None:
+                promised.add(first["request_id"])
+                reqs = [first] + [r for r in reqs if r is not first]
             out += [r["request_id"] for r in reqs]
-        return out
+        return out, promised
 
     _COLS = ("SELECT l.patient_id, l.criterion_id, l.nct_id, l.facts_hash, l.request_id, l.criterion_kind, "
              "extract(epoch FROM l.ts)::bigint, p.blocking, p.status, t.n_facts, t.view_status "
@@ -333,28 +576,33 @@ class LiveJudge:
                 "(t.status = 'open' AND coalesce(t.view_status, 'current') = 'current'))")
 
     def select(self) -> list[tuple]:
-        """Pending questions in priority order, not asked before (demo ones first)."""
+        """Pending questions in priority order, not asked before: those of records sent since the worker
+        started first (the promised ones before all others), then the rest."""
         out, seen = [], set()
-        demo = self.demo_request_ids()
+        demo, promised = self.demo_request_ids()
+        self._demo_keys = set()
         if demo:
             rows = self.drain._q(self._COLS + f"WHERE {self._PENDING} AND l.request_id = ANY(%s)", (demo,))
             pos = {rid: i for i, rid in enumerate(demo)}
-            rows.sort(key=lambda r: pos.get(r[4], 1 << 30))
-            pend = [r for r in rows if (r[1], r[3]) not in self.asked]
+            # promised questions of all sent records first (newest record first), then their other questions
+            rows.sort(key=lambda r: (r[4] not in promised, pos.get(r[4], 1 << 30)))
+            pend = [r for r in rows if not self._skip((r[1], r[3]))]
             for r in pend:
                 if (r[1], r[3]) not in seen and len(out) < self.cfg.select_limit:
                     seen.add((r[1], r[3]))
                     out.append(r)
-            # a step takes at most select_limit demo questions, so a newer demo event is seen within one step
+                    if r[4] in promised:
+                        self._demo_keys.add((r[1], r[3]))
+            # a step takes at most select_limit of them, so a newer sent record is seen within one step
             self.stats["demo_questions_pending"] = len({(r[1], r[3]) for r in pend})
-        self._demo_keys = set(seen)
+        self._sent_keys = set(seen)
         active = self.active_patients()
         rows = self.drain._q(self._COLS + f"WHERE {self._PENDING} ORDER BY (l.patient_id = ANY(%s)), p.blocking, "
                              "l.ts DESC, l.patient_id, l.criterion_id LIMIT %s",
-                             (sorted(active), self.cfg.select_limit + len(self.asked)))
+                             (sorted(active), self.cfg.select_limit + len(self.asked) + len(self._cooldown)))
         for r in rows:
             k = (r[1], r[3])
-            if k in self.asked:
+            if self._skip(k):
                 self.stats["skipped_asked"] += 1
                 continue
             if k not in seen:
@@ -413,36 +661,25 @@ class LiveJudge:
         micro-batch. When the record's trace arrives, the promised question is then asked without a second
         trip through the stream. A view that came back stale (the record not yet applied) is cleared once so
         that it is asked for again the usual way."""
-        p = self.cfg.injections_path
         n = 0
-        if p is not None and Path(p).exists():
-            size = Path(p).stat().st_size
-            if size > self._inj_pos:
-                with Path(p).open("rb") as f:
-                    f.seek(self._inj_pos)
-                    chunk = f.read(size - self._inj_pos)
-                end = chunk.rfind(b"\n") + 1          # only whole lines; the rest is read next time
-                self._inj_pos += end
-                rows = []
-                for ln in chunk[:end].decode("utf-8", "replace").splitlines():
-                    try:
-                        e = json.loads(ln)
-                    except json.JSONDecodeError:
-                        continue
-                    x = e.get("expect") or {}
-                    cid, fh, pid = x.get("criterion_id"), x.get("facts_hash"), e.get("patient_id")
-                    if e.get("kind") != "model_question" or not (cid and fh and pid) or (cid, fh) in self.asked:
-                        continue
-                    kind = "exclusion" if ":exc:" in cid else "inclusion"
-                    rows.append((pid, cid, x.get("nct_id") or cid.split(":")[0], fh, None, kind, int(e.get("ts") or 0)))
-                if rows:
-                    self.drain._ensure_tasks(rows)
-                    for r in rows:
-                        self._send_view(r[0], r[1], r[3], r[6] or None)
-                        self._prefetched[(r[1], r[3])] = 0
-                    self.drain.producer.flush(10)
-                    n = len(rows)
-                    self.stats["views_prefetched"] = self.stats.get("views_prefetched", 0) + n
+        self._read_injections()
+        new, self._new_injections = self._new_injections, []
+        rows = []
+        for e in new:
+            x = e.get("expect") or {}
+            cid, fh, pid = x.get("criterion_id"), x.get("facts_hash"), e.get("patient_id")
+            if e.get("kind") != "model_question" or not (cid and fh and pid) or (cid, fh) in self.asked:
+                continue
+            kind = "exclusion" if ":exc:" in cid else "inclusion"
+            rows.append((pid, cid, x.get("nct_id") or cid.split(":")[0], fh, None, kind, int(e.get("ts") or 0)))
+        if rows:
+            self.drain._ensure_tasks(rows)
+            for r in rows:
+                self._send_view(r[0], r[1], r[3], r[6] or None)
+                self._prefetched[(r[1], r[3])] = 0
+            self.drain.producer.flush(10)
+            n = len(rows)
+            self.stats["views_prefetched"] = self.stats.get("views_prefetched", 0) + n
         stale = [k for k, resets in self._prefetched.items() if resets == 0 and k not in self.asked]
         if stale:
             got = self.drain._q("SELECT criterion_id, facts_hash FROM judge_tasks WHERE view_status = 'stale' "
@@ -490,7 +727,7 @@ class LiveJudge:
         n = 0
         for r in rows:
             k = (r[1], r[3])
-            if k not in info or k in self.asked:
+            if k not in info or self._skip(k):
                 continue
             if n and self.demo_signal() != sig0:
                 self.stats["preempted"] = self.stats.get("preempted", 0) + 1
@@ -500,6 +737,12 @@ class LiveJudge:
                 self._mark_asked({"criterion_id": k[0], "facts_hash": k[1], "request_id": r[4]}, "no_text")
                 continue
             req = self.drain._request(k, r, fz, kind, text)
+            if not self.is_demo(k) and shortcut_verdict(req) is None:
+                # a background question for the model: full caps (reached -> stop), then the allowance left
+                # after the demo reserve, then the background pace; held questions stay open for later
+                self._check_caps(req)
+                if not self.background_open(req) or not self.background_due():
+                    continue
             cid = self.drain._new_chunk([k], [req])
             self.drain._judge_chunk(cid, [req])   # judge (this worker), store, deliver to the stream
             n += 1
@@ -538,14 +781,24 @@ class LiveJudge:
                 self.stop_reason = self.stop_reason or "stop requested"
         except CapReached:
             self.log(f"[live-judge] stopped: {self.stop_reason}")
+        except Exception as e:  # e.g. the database went away: say so in the status file before ending
+            self.stop_reason = f"worker error ({type(e).__name__}: {short_error(e, 120)})"
+            self.log(f"[live-judge] stopped: {self.stop_reason}")
+            self._write_status(stopped=True)
+            raise
         self._write_status(stopped=True)
-        return self.status()
+        return self.status(stopped=True)
 
     # -- status ---------------------------------------------------------------------------------------
     def status(self, stopped: bool = False) -> dict:
+        phase = "stopped" if stopped else ("demo_only" if self.background_done else "answering")
         return {"pid": os.getpid(), "wall": self.clock(), "started": self.started, "mode": self.cfg.mode,
                 "model": self.asker.model, "spent_usd": round(self.spent, 6), "max_usd": self.cfg.max_usd,
                 "max_requests": self.cfg.max_requests, "rate": self.cfg.rate, "pending": self.pending,
+                "demo_reserve_requests": self.cfg.demo_reserve_requests,
+                "demo_reserve_usd": self.cfg.demo_reserve_usd, "background_per_min": self.cfg.background_per_min,
+                "phase": phase, "background_done": self.background_done,
+                "background_reason": self.background_reason, "last_error": self.last_error,
                 "asked_total": len(self.asked), "stopped": stopped, "stopped_at": _now_iso() if stopped else None,
                 "stop_reason": self.stop_reason,
                 **{k: v for k, v in self.stats.items()}}
@@ -574,12 +827,14 @@ def make_asker(mode: str, max_usd: float, ledger: Path | None = None, client_fac
     return asker
 
 
-def cap_line(asker, max_usd: float, max_requests: int) -> str:
+def cap_line(asker, max_usd: float, max_requests: int, reserve_requests: int = 0, reserve_usd: float = 0.0) -> str:
     """The one line a live run prints before its first call: this run's cap and the ledger it is charged to."""
     total = getattr(asker, "ledger_total", None)
     limit = getattr(asker, "ledger_limit", None)
     ledger = f"ledger US${total:.4f}, stops at US${limit:.4f}" if total is not None else "no ledger (stub)"
-    return f"[live-judge] cap US${max_usd:.2f} / {max_requests} calls this run; {ledger}"
+    reserve = (f" (of which {reserve_requests} calls / US${reserve_usd:.2f} kept for sent records)"
+               if reserve_requests or reserve_usd else "")
+    return f"[live-judge] cap US${max_usd:.2f} / {max_requests} calls this run{reserve}; {ledger}"
 
 
 def read_status(path: Path) -> dict | None:
@@ -589,5 +844,6 @@ def read_status(path: Path) -> dict | None:
         return None
 
 
-__all__ = ["CapReached", "CloudAsker", "HARD_MAX_USD", "cap_line","LiveJudge", "LiveJudgeConfig", "STUB_LIVE_MODEL",
-           "StubAsker", "check_caps", "make_asker", "read_status", "shortcut_verdict"]
+__all__ = ["CapReached", "CloudAsker", "HARD_MAX_USD", "LIVE_BACKGROUND_PER_MIN", "LIVE_DEMO_RESERVE_REQUESTS",
+           "LIVE_DEMO_RESERVE_USD", "LiveJudge", "LiveJudgeConfig", "STUB_LIVE_MODEL", "StubAsker", "cap_line",
+           "check_caps", "classify_error", "make_asker", "read_status", "short_error", "shortcut_verdict"]

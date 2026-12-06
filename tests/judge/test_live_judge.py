@@ -44,9 +44,24 @@ class CostAsker:
 
 
 def make(tmp_path, asker=None, **kw):
+    kw.setdefault("injections_path", tmp_path / "injections.jsonl")
     cfg = LiveJudgeConfig(mode=(asker or StubAsker()).mode, status_path=tmp_path / "status.json",
                           asked_path=tmp_path / "asked.jsonl", **kw)
     return LiveJudge(None, None, "topic", asker or StubAsker(), cfg, sleep=lambda s: None, log=lambda m: None)
+
+
+def sent(lj, eid, promised=None):
+    """A record sent from the page (the injection log line the web service writes); ``promised``: the criterion
+    of a model-question scenario, None for a rule-out scenario."""
+    kind = "model_question" if promised else "rule_out"
+    with open(lj.cfg.injections_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"event_id": eid, "kind": kind, "patient_id": "p9", "ts": 1,
+                            "expect": {"kind": kind, "criterion_id": promised}}) + "\n")
+
+
+def trace(eid, *rids):
+    """The stream's trace row of a sent record: the requests its burst raised."""
+    return json.dumps({"event_id": eid, "requests": [{"request_id": r} for r in rids]})
 
 
 def test_caps_are_checked_and_over_one_dollar_is_refused():
@@ -107,11 +122,13 @@ def test_max_usd_counts_the_worst_case_of_the_next_call(tmp_path):
     assert lj.status()["spent_usd"] == pytest.approx(0.3) and "max_usd" in lj.stop_reason
 
 
-def test_an_error_of_the_asker_stops_without_retry(tmp_path):
+def test_the_spend_guard_refusing_stops_without_retry(tmp_path):
+    from ctm.convert.llm import BudgetExceeded
+
     class Broken(CostAsker):
         def ask(self, r):
             self.calls += 1
-            raise RuntimeError("budget exceeded")
+            raise BudgetExceeded("spend guard: budget exceeded")
 
     asker = Broken()
     lj = make(tmp_path, asker)
@@ -208,7 +225,8 @@ def test_demo_questions_first_then_fewest_items_and_never_twice(tmp_path):
     main = [row("p1", "N1:inc:1", "a", "r1", 1), row("p2", "N2:inc:1", "b", "r2", 2),
             row("p3", "N3:inc:1", "a", "r3", 2)]     # p3 shares nothing with p1 (other criterion)
     demo = [row("p9", "N9:inc:4", "z", "rd", 7)]
-    lj.drain = FakeDrain(lj, [json.dumps({"requests": [{"request_id": "rd"}]})], demo, main)
+    sent(lj, "demo-1", "N9:inc:4")
+    lj.drain = FakeDrain(lj, [trace("demo-1", "rd")], demo, main)
     assert lj.step() == 4
     assert lj.drain.judged[0] == ("N9:inc:4", "z")                    # the demo event's question first
     assert lj.drain.judged[1:] == [("N1:inc:1", "a"), ("N2:inc:1", "b"), ("N3:inc:1", "a")]
@@ -226,7 +244,8 @@ def test_background_questions_of_recently_active_patients_go_last(tmp_path):
     main = [row("busy", "N1:inc:1", "a", "r1", 0), row("calm", "N2:inc:1", "b", "r2", 3),
             row("busy", "N1:inc:2", "c", "r3", 1), row("calm2", "N3:inc:1", "d", "r4", 5)]
     demo = [row("busy", "N9:inc:4", "z", "rd", 7)]
-    lj.drain = FakeDrain(lj, [json.dumps({"requests": [{"request_id": "rd"}]})], demo, main)
+    sent(lj, "demo-1", "N9:inc:4")
+    lj.drain = FakeDrain(lj, [trace("demo-1", "rd")], demo, main)
     lj.drain.active = {"busy"}
     assert lj.step() == 5
     assert lj.drain.quiet_s == 7 * 86400 and lj.stats["active_patients"] == 1
@@ -240,19 +259,22 @@ def test_background_questions_of_recently_active_patients_go_last(tmp_path):
 
 
 def test_newest_demo_event_and_promised_criterion_first(tmp_path):
-    inj = tmp_path / "injections.jsonl"
-    inj.write_text(json.dumps({"expect": {"kind": "model_question", "criterion_id": "N8:inc:2"}}) + "\n")
-    lj = make(tmp_path, injections_path=inj, select_limit=2)
+    lj = make(tmp_path, select_limit=2)
+    sent(lj, "demo-old")                                               # a rule-out record: no promise
+    sent(lj, "demo-new", "N8:inc:2")
     old = [row("p1", "N1:inc:1", "a", "o1", 1)]
     new = [row("p8", "N8:inc:1", "b", "n1", 5), row("p8", "N8:inc:2", "c", "n2", 5)]
     # payloads come newest first (ORDER BY batch_id DESC)
-    lj.drain = FakeDrain(lj, [json.dumps({"requests": [{"request_id": "n1", "criterion_id": "N8:inc:1"},
-                                                        {"request_id": "n2", "criterion_id": "N8:inc:2"}]}),
-                              json.dumps({"requests": [{"request_id": "o1", "criterion_id": "N1:inc:1"}]})],
+    lj.drain = FakeDrain(lj, [json.dumps({"event_id": "demo-new",
+                                          "requests": [{"request_id": "n1", "criterion_id": "N8:inc:1"},
+                                                       {"request_id": "n2", "criterion_id": "N8:inc:2"}]}),
+                              json.dumps({"event_id": "demo-old",
+                                          "requests": [{"request_id": "o1", "criterion_id": "N1:inc:1"}]})],
                          old + new, [])
     assert lj.step() == 2                                              # at most select_limit per step
     assert lj.drain.judged == [("N8:inc:2", "c"), ("N8:inc:1", "b")]
     assert lj.step() == 1 and lj.drain.judged[-1] == ("N1:inc:1", "a")
+    assert lj.stats["demo_calls"] == 1                                 # only the promised one is a demo call
 
 
 def test_a_missing_fact_view_is_requested_without_waiting(tmp_path):
@@ -272,7 +294,9 @@ def test_a_missing_fact_view_is_requested_without_waiting(tmp_path):
 def test_the_fact_view_of_a_demo_question_coming_back_wakes_the_worker(tmp_path):
     lj = make(tmp_path)
     demo = [row("p9", "N9:inc:4", "z", "rd", 7)]
-    lj.drain = FakeDrain(lj, [json.dumps({"requests": [{"request_id": "rd"}]})], demo, [])
+    sent(lj, "demo-1", "N9:inc:4")
+    lj.drain = FakeDrain(lj, [json.dumps({"event_id": "demo-1", "requests": [{"request_id": "rd",
+                                                                             "criterion_id": "N9:inc:4"}]})], demo, [])
     lj.drain.no_view = {("N9:inc:4", "z")}
     assert lj.step() == 0                                    # view asked for, nothing to ask yet
     s0 = lj.demo_signal()
@@ -335,3 +359,172 @@ def test_run_stops_at_the_cap_and_reports_it(tmp_path):
     assert st["model_calls"] == 2 and "max_requests" in st["stop_reason"]
     disk = read_status(tmp_path / "status.json")
     assert disk["stopped"] is True and disk["mode"] == "stub" and "max_requests" in disk["stop_reason"]
+
+
+# -- the demo reserve and the background pace ------------------------------------------------------------
+
+
+def send(lj, i, promised=True, n=1, patient="p9"):
+    """A record sent from the page that opens ``n`` questions (criteria Sx:inc:0..n-1); a model-question
+    scenario promises the last of them, a rule-out scenario none."""
+    cids = [f"S{i}:inc:{j}" for j in range(n)]
+    rows = [row(patient, c, "z", f"rd{i}-{j}", 7) for j, c in enumerate(cids)]
+    sent(lj, f"demo-{i}", cids[-1] if promised else None)
+    lj.drain.demo_rows += rows
+    lj.drain.demo_payloads.insert(0, json.dumps({"event_id": f"demo-{i}", "requests": [
+        {"request_id": r[4], "criterion_id": r[1]} for r in rows]}))
+    return (cids[-1], "z")
+
+
+def test_background_stops_before_the_reserve_and_sent_records_are_still_answered(tmp_path):
+    asker = CostAsker(cost=0.001, worst=0.002)
+    lj = make(tmp_path, asker, max_requests=5, demo_reserve_requests=2)
+    lj.drain = FakeDrain(lj, [], [], [row(f"p{i}", f"N{i}:inc:1", "a", f"r{i}", i) for i in range(6)])
+    assert lj.step() == 3                                    # 5 calls - 2 kept for sent records
+    assert lj.background_done and lj.stop_reason is None and lj.stats["background_calls"] == 3
+    st = read_status(tmp_path / "status.json")
+    assert st["phase"] == "demo_only" and st["stopped"] is False and "kept for sent records" in st["background_reason"]
+    assert lj.step() == 0 and lj.stop_reason is None         # background held; the worker does not stop
+    k1 = send(lj, 1, n=30)
+    assert lj.step() == 1 and lj.drain.judged[-1] == k1     # only the promised question; the other 29 are held
+    assert lj.stop_reason is None and lj.stats["demo_calls"] == 1
+    k2 = send(lj, 2, n=30)
+    with pytest.raises(CapReached):                          # answered, then the reserve is used up: the worker stops
+        lj.step()
+    assert lj.drain.judged[-1] == k2 and lj.stats["demo_calls"] == 2
+    assert "max_requests (5)" in lj.stop_reason and asker.calls == 5 and lj.stats["model_calls"] == 5
+
+
+def test_the_reserve_in_dollars_and_never_past_max_usd(tmp_path):
+    asker = CostAsker(cost=0.1, worst=0.1)
+    lj = make(tmp_path, asker, max_usd=0.5, max_requests=None, demo_reserve_usd=0.2)
+    lj.drain = FakeDrain(lj, [], [], [row(f"p{i}", f"N{i}:inc:1", "a", f"r{i}", i) for i in range(9)])
+    assert lj.step() == 3 and lj.background_done             # 0.2 spent + 0.1 worst <= 0.5 - 0.2; the next not
+    send(lj, 1, n=5)
+    assert lj.step() == 1 and lj.stop_reason is None         # 0.3 -> 0.4 from the reserve
+    k2 = send(lj, 2, n=5)
+    with pytest.raises(CapReached):                          # 0.4 -> 0.5; nothing more fits
+        lj.step()
+    assert lj.drain.judged[-1] == k2 and asker.calls == 5
+    assert lj.spent == pytest.approx(0.5) and lj.spent <= 0.5 + 1e-9 and "max_usd" in lj.stop_reason
+
+
+def test_without_a_reserve_the_worker_stops_at_the_cap_as_before(tmp_path):
+    lj = make(tmp_path, CostAsker(cost=0.0, worst=0.0), max_requests=2)
+    lj.drain = FakeDrain(lj, [], [], [row(f"p{i}", f"N{i}:inc:1", "a", f"r{i}", i) for i in range(3)])
+    with pytest.raises(CapReached):
+        lj.step()
+    assert not lj.background_done and "max_requests" in lj.stop_reason
+
+
+def test_only_records_sent_since_the_worker_started_count(tmp_path):
+    inj = tmp_path / "injections.jsonl"
+    inj.write_text(json.dumps({"event_id": "demo-old", "kind": "model_question",
+                               "expect": {"kind": "model_question", "criterion_id": "N8:inc:1"}}) + "\n")
+    lj = make(tmp_path)                                      # demo-old was sent before this worker started
+    old = [row("p8", "N8:inc:1", "b", "o1", 9), row("p8", "N8:inc:2", "c", "o2", 9)]
+    lj.drain = FakeDrain(lj, [json.dumps({"event_id": "demo-old", "requests": [{"request_id": "o1"},
+                                                                               {"request_id": "o2"}]})],
+                         old, [row("p1", "N1:inc:1", "a", "r1", 1)] + old)
+    assert lj.demo_request_ids() == ([], set())
+    assert lj.step() == 3 and lj.drain.judged[0] == ("N1:inc:1", "a")   # ordinary order: fewest items left first
+    assert lj.stats["demo_calls"] == 0 and lj.stats["demo_questions_pending"] == 0
+    # a trace of an event that is not a demo record gives no priority either, even if logged
+    lj2 = make(tmp_path / "b")
+    sent(lj2, "e-123", "N1:inc:1")
+    sent(lj2, "demo-9", "N9:inc:1")
+    lj2.drain = FakeDrain(lj2, [trace("e-123", "rx"), json.dumps({"event_id": "demo-9", "requests": [
+        {"request_id": "rd", "criterion_id": "N9:inc:1"}, {"request_id": "rd2", "criterion_id": "N9:inc:2"}]})], [], [])
+    assert lj2.demo_request_ids() == (["rd", "rd2"], {"rd"})
+
+
+def paced(tmp_path, asker=None, **kw):
+    t = [1000.0]
+    asker = asker or CostAsker(cost=0.00025, worst=0.00115)
+    cfg = LiveJudgeConfig(mode="live", status_path=tmp_path / "status.json", asked_path=tmp_path / "asked.jsonl",
+                          injections_path=tmp_path / "injections.jsonl", **kw)
+    lj = LiveJudge(None, None, "topic", asker, cfg, clock=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + s),
+                   log=lambda m: None)
+    return lj, t
+
+
+class SimDrain(FakeDrain):
+    """FakeDrain with set look-ups (large simulated runs) and an endless supply of ordinary background questions."""
+
+    def _q(self, sql, params=()):
+        if "ORDER BY (l.patient_id = ANY(%s)), p.blocking" in sql:
+            return [r for r in self.main_rows if (r[1], r[3]) not in self.lj.asked][:params[1]]
+        if "l.request_id = ANY" in sql:
+            ids = set(params[0])
+            return [r for r in self.demo_rows if r[4] in ids]
+        if "FROM judge_tasks t LEFT JOIN criteria" in sql:
+            ids = set(params[0])
+            return [(r[1], r[3], None, r[5], "text of " + r[1]) for r in self.demo_rows + self.main_rows if r[1] in ids]
+        return super()._q(sql, params)
+
+
+def live_defaults(tmp_path):
+    from ctm.judge.live import LIVE_BACKGROUND_PER_MIN, LIVE_DEMO_RESERVE_REQUESTS, LIVE_DEMO_RESERVE_USD
+
+    lj, t = paced(tmp_path, max_usd=0.50, max_requests=240, demo_reserve_requests=LIVE_DEMO_RESERVE_REQUESTS,
+                  demo_reserve_usd=LIVE_DEMO_RESERVE_USD, background_per_min=LIVE_BACKGROUND_PER_MIN)
+    lj.drain = SimDrain(lj, [], [], [row(f"p{i}", f"N{i}:inc:1", "a", f"r{i}", i) for i in range(400)])
+    return lj, t
+
+
+def test_background_questions_are_paced_and_the_promised_one_is_not(tmp_path):
+    lj, t = paced(tmp_path, background_per_min=6)
+    lj.drain = FakeDrain(lj, [], [], [row(f"p{i}", f"N{i}:inc:1", "a", f"r{i}", i) for i in range(5)])
+    assert lj.step() == 1                                    # one background call ...
+    t[0] += 5
+    assert lj.step() == 0                                    # ... then none for 10 s
+    k = send(lj, 1, n=3)
+    assert lj.step() == 1 and lj.drain.judged[-1] == k      # the promised question is not held back
+    t[0] += 5
+    assert lj.step() == 1 and lj.drain.judged[-1] == ("S1:inc:0", "z")   # the record's others at the pace, first
+
+
+def test_a_send_that_opens_200_questions_takes_one_reserve_call(tmp_path):
+    lj, t = live_defaults(tmp_path)
+    for _ in range(30):                                      # one minute of background before the Send
+        lj.step()
+        t[0] += 2.0
+    before, idx = lj.stats["background_calls"], len(lj.drain.judged)
+    k = send(lj, 1, n=200)
+    lj.step()
+    assert lj.drain.judged[idx] == k                         # the promised question first, in the next step
+    start = t[0]
+    while t[0] - start < 10 * 60:
+        lj.step()
+        t[0] += 2.0
+    assert lj.stats["demo_calls"] == 1                       # exactly one unpaced call from the reserve
+    bg = lj.stats["background_calls"] - before
+    assert 58 <= bg <= 62                                    # the other questions go at 6 per minute ...
+    assert all(x[0].startswith("S1:") for x in lj.drain.judged[idx:])   # ... ahead of other background questions
+    assert 199 - bg <= lj.stats["demo_questions_pending"] <= 200 - bg
+
+
+def test_forty_minutes_with_a_send_every_three_minutes_never_stops_or_exceeds_the_caps(tmp_path):
+    lj, t = live_defaults(tmp_path)
+    start, sends, promised = t[0], 0, []
+    while t[0] - start < 40 * 60:
+        if t[0] - start >= sends * 180:
+            promised.append((send(lj, sends, n=100, patient=f"s{sends}"), lj.background_done))
+            sends += 1
+        lj.step()                                            # raises CapReached if a cap stopped the worker
+        t[0] += 2.0
+        if abs(t[0] - start - 30 * 60) < 1:
+            assert not lj.background_done                    # background questions still moving at minute 30
+    assert lj.stop_reason is None and sends == 14
+    assert lj.stats["model_calls"] <= 240 and lj.spent <= 0.50
+    # the background allowance is 200 calls in all (promised calls made before it ran out count in it); then
+    # at least the 40 reserved calls are still there for sent records
+    assert lj.stats["demo_calls"] == 14 and lj.background_done and 185 <= lj.stats["background_calls"] <= 200
+    assert 240 - lj.stats["model_calls"] >= 40 - len([1 for _, done in promised if done])
+    asked = set(lj.drain.judged)
+    assert all(k in asked for k, _ in promised)              # every promised question answered ...
+    late = [k for k, done in promised if done]
+    assert late                                              # ... also those sent after the background allowance
+    for k in late:                                           # ... and before any other question of their record
+        i = lj.drain.judged.index(k)
+        assert not any(x[0].split(":")[0] == k[0].split(":")[0] for x in lj.drain.judged[:i])
