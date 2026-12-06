@@ -135,7 +135,7 @@ def cmd_init(a) -> int:
 
 
 def cmd_run(a) -> int:
-    from ctm.stream.spark_job import spark_session, start_query
+    from ctm.stream.spark_job import spark_session, start_query, write_jvm_memory
 
     cfg = proc_cfg(a)
     d = run_dir(a.name)
@@ -178,8 +178,13 @@ def cmd_run(a) -> int:
         from ctm.state.timeutil import to_epoch
 
         stop_wm = to_epoch(a.stop_at_watermark) * 1000
+    mem_file = repo_path(a.jvm_memory_file) if a.jvm_memory_file else None
+    mem_at = 0.0
     try:
         while q.isActive:
+            if mem_file and time.time() - mem_at >= 10:
+                mem_at = time.time()
+                write_jvm_memory(spark, mem_file)
             if stop["flag"]:
                 # stop after the running batch (its merge commits first), at most 10 minutes later
                 b0 = (q.lastProgress or {}).get("batchId")
@@ -296,6 +301,9 @@ def main(argv=None) -> int:
                                 "(ctm.store.staging); driver: the old sink (all rows collected to the driver)")
             p.add_argument("--bulk-indexes", action="store_true",
                            help="drop the secondary indexes for the run and rebuild them at the end (bulk loads)")
+            p.add_argument("--jvm-memory-file", default=None,
+                           help="every 10 s, write the driver JVM's heap and non-heap use (JSON) to this file "
+                                "(relative to the repository); read by 'demo_live.py memory'")
     a = ap.parse_args(argv)
     return {"init-state": cmd_init, "run": cmd_run, "clean": cmd_clean}[a.cmd](a)
 

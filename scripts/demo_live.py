@@ -4,7 +4,9 @@
     .venv\\Scripts\\python.exe scripts\\demo_live.py start            # -> http://127.0.0.1:8893/
     .venv\\Scripts\\python.exe scripts\\demo_live.py start --port 8896 --minutes 30
     .venv\\Scripts\\python.exe scripts\\demo_live.py judge --mode live --max-usd 0.50   # switch the worker
+    .venv\\Scripts\\python.exe scripts\\demo_live.py start --profile full   # the settings of the rate tests
     .venv\\Scripts\\python.exe scripts\\demo_live.py status
+    .venv\\Scripts\\python.exe scripts\\demo_live.py memory          # read-only: where the memory is (--json)
     .venv\\Scripts\\python.exe scripts\\demo_live.py stop
     .venv\\Scripts\\python.exe scripts\\demo_live.py reset           # after stop: drop what start created
 
@@ -12,16 +14,21 @@
 
 1. checks (``preflight``, also on its own): Docker reachable, ``ctm-kafka`` / ``ctm-postgres`` healthy, the
    Spark image, the rule set and processed data, ``web_dev.events``, no other Spark job running, memory in the
-   Docker VM and on the host (Windows and Linux; skipped elsewhere), the port free, at least 90 GiB free on the
-   data drive;
+   Docker VM and on the host (the profile's need; Windows and Linux, skipped elsewhere), an existing checkpoint
+   made with the profile's number of state partitions, the port free, at least 90 GiB free on the data drive;
 2. topic ``patient-events-live`` (one partition, like ``patient-events``);
 3. first start only: the starting state of the 1,000-patient sample on the ``full_a_conv3`` rules in schema
-   ``stream_live`` (``jobs/08_stream_match.py init-state``, async judging, no fact views, latest requests only);
-4. the stream (container ``ctm-stream-live``, one Spark job, ``SPARK_DRIVER_MEMORY=4g``, ``local[8]``, 48
-   state partitions, at most 50,000 messages per batch, a new batch as soon as the last one is done);
+   ``stream_live`` (``jobs/08_stream_match.py init-state``, async judging, no fact views, latest requests only;
+   always ``local[8]``, 4 GB driver);
+4. the stream (container ``ctm-stream-live``, one Spark job, at most 50,000 messages per batch, a new batch as
+   soon as the last one is done) with the settings of ``--profile``: ``light`` (default: ``local[4]``, 16 state
+   partitions, 2 GB driver heap, RocksDB bound 512 MB) or ``full`` (``local[8]``, 48, 4 GB, 1024 MB: the rate
+   tests); ``--cores``, ``--shuffle-partitions``, ``--driver-memory``, ``--rocksdb-mb`` change single values.
+   The state partitions are fixed by the checkpoint: a different number needs ``reset`` first;
 5. first start only: once batch 0 is committed, a tick one second before the replay window;
 6. the paced producer (``produce``, below): the replay of the sample at ``--rate`` events per second
-   (default 200) for ``--minutes`` (default 60; the whole ten years take about 66 minutes);
+   (default 200) for ``--minutes`` (default 60; the whole ten years take about 66 minutes); while it runs it
+   also appends one ``memory`` sample per minute to ``measurements/memory_<time>.jsonl``;
 7. the judge worker (``scripts/demo_live_judge.py``): ``--judge stub`` (default, no model call), ``--judge live``
    (the real model; ``--max-usd`` required, at most 1.00, ``--max-requests`` default 240, ``--max-minutes``
    optional, ``--demo-reserve`` / ``--background-per-min`` default to the worker's 40 calls and 6 per minute;
@@ -36,6 +43,11 @@ trees it recorded) and stops the stream after its running batch; it then checks 
 run folder ``live`` (initial state and checkpoint) and the runtime files; measurement records under
 ``data/processed/demo_live/measurements/`` stay.
 
+``memory`` (or ``status --memory``; read-only, starts nothing): the stream container's memory by process (the
+JVM with its heap, RocksDB from Spark's state metric, the Python workers and their number), the totals of
+``ctm-kafka`` and ``ctm-postgres``, the Docker VM's MemTotal / MemAvailable / Cached and the host's available
+memory; ``--json`` for the raw numbers.
+
 ``check`` (rehearsal measurement, with everything started): sends every scenario through the API, follows each
 record's trace, samples memory, batch time and lag, and writes the numbers to
 ``data/processed/demo_live/measurements/``.
@@ -46,15 +58,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
@@ -212,15 +227,115 @@ def http_json(url: str, method: str = "GET", body: dict | None = None, timeout: 
         return None, None
 
 
-def compose_spark(args: list[str], name: str | None = None) -> list[str]:
+def compose_spark(args: list[str], name: str | None = None, driver_memory: str = "4g",
+                  rocksdb_mb: int | None = None) -> list[str]:
     cmd = ["docker", "compose", "run", "--rm", "--no-deps", "-T"]
     if name:
         cmd += ["--name", name]
-    return cmd + ["-e", "SPARK_DRIVER_MEMORY=4g", "spark", "python3", "jobs/08_stream_match.py"] + args
+    cmd += ["-e", f"SPARK_DRIVER_MEMORY={driver_memory}"]
+    if rocksdb_mb is not None:
+        cmd += ["-e", f"CTM_ROCKSDB_MAX_MB={int(rocksdb_mb)}"]
+    return cmd + ["spark", "python3", "jobs/08_stream_match.py"] + args
 
 
-COMMON = ["--name", RUN, "--schema", SCHEMA, "--master", "local[8]", "--shuffle-partitions", "48", "--rules", RULES,
-          "--judge-rows", "latest"]
+BASE = ["--name", RUN, "--schema", SCHEMA, "--rules", RULES, "--judge-rows", "latest"]
+# init-state keeps the settings it was always built with: it runs once, before the stream, and the starting
+# state does not depend on them (one Parquet row per patient; the stream regroups it by patient)
+INIT_SPARK = ["--master", "local[8]", "--shuffle-partitions", "48"]
+COMMON = BASE + INIT_SPARK
+JVM_MEMORY = DEMO_DIR / "jvm_memory.json"
+
+
+# ------------------------------------------------------------------ stream profiles
+#
+# What the stream container needs available in the Docker VM and on the host when it starts, per profile (the
+# same number for both lines: the VM takes the stream's memory from the host as it grows, and memory the VM
+# already holds is no credit because its file cache grows alongside the stream).
+# full: measured on the 1,000-patient sample: container peak 10 GB at 200 records/s, and the host gave 9 to 10
+# GiB within five minutes of the start; 1 GB kept for the rest of the VM.
+FULL_MIN_AVAILABLE_GIB = 11.0
+# light: not measured yet. Kept at the full profile's value until a run of the light profile at the demo rate
+# has been measured ('demo_live.py memory' and the per-minute samples under measurements/).
+LIGHT_MIN_AVAILABLE_GIB = 11.0
+
+
+class Profile(NamedTuple):
+    """Settings of the stream container. ``cores`` is Spark's ``local[N]``: the tasks that run at once, and so
+    the Python workers, each with its own copy of the rule set. ``shuffle_partitions`` is the number of state
+    partitions: fixed by the checkpoint once the stream has run."""
+
+    name: str
+    cores: int
+    shuffle_partitions: int
+    driver_memory: str
+    rocksdb_mb: int
+    min_available_gib: float
+
+    def settings(self) -> dict:
+        return {"cores": self.cores, "shuffle_partitions": self.shuffle_partitions,
+                "driver_memory": self.driver_memory, "rocksdb_mb": self.rocksdb_mb}
+
+
+PROFILES = {
+    # the demo rate (100 records/s) needs far less than the rate tests did: a batch holds 300 to 500 records
+    "light": Profile("light", 4, 16, "2g", 512, LIGHT_MIN_AVAILABLE_GIB),
+    # the settings of the rate tests (50 to 200 records/s) and of every run before 2026-12-06
+    "full": Profile("full", 8, 48, "4g", 1024, FULL_MIN_AVAILABLE_GIB),
+}
+DEFAULT_PROFILE = "light"
+# every checkpoint made before the profiles existed was made with this many state partitions
+LEGACY_PARTITIONS = 48
+
+
+def resolve_profile(a) -> Profile:
+    """The profile of ``--profile`` with the single overrides (``--cores`` ...) applied; refuses bad values."""
+    base = PROFILES[getattr(a, "profile", None) or DEFAULT_PROFILE]
+    over = {}
+    for k in ("cores", "shuffle_partitions", "driver_memory", "rocksdb_mb"):
+        v = getattr(a, k, None)
+        if v is not None and v != getattr(base, k):
+            over[k] = v
+    if "cores" in over and not 1 <= over["cores"] <= 32:
+        raise SystemExit("[demo_live] refused: --cores must be between 1 and 32")
+    if "shuffle_partitions" in over and not 1 <= over["shuffle_partitions"] <= 400:
+        raise SystemExit("[demo_live] refused: --shuffle-partitions must be between 1 and 400")
+    if "driver_memory" in over and not re.fullmatch(r"[1-9][0-9]*[mg]", over["driver_memory"]):
+        raise SystemExit("[demo_live] refused: --driver-memory must look like 2g or 1536m")
+    if "rocksdb_mb" in over and not 64 <= over["rocksdb_mb"] <= 8192:
+        raise SystemExit("[demo_live] refused: --rocksdb-mb must be between 64 and 8192")
+    if not over:
+        return base
+    return base._replace(name=f"{base.name} (changed: {', '.join(sorted(over))})", **over)
+
+
+def run_args(p: Profile) -> list[str]:
+    return (BASE + ["--master", f"local[{p.cores}]", "--shuffle-partitions", str(p.shuffle_partitions),
+                    "--topic", TOPIC, "--max-offsets", "50000", "--trigger", "0 seconds",
+                    "--jvm-memory-file", "data/processed/demo_live/jvm_memory.json"])
+
+
+def checkpoint_partitions(st: dict) -> int | None:
+    """State partitions of the existing ``live`` checkpoint, None if the stream never ran on this state."""
+    if st.get("checkpoint_partitions"):
+        return int(st["checkpoint_partitions"])
+    if st.get("init_done") and st.get("stream_started_at"):
+        return LEGACY_PARTITIONS
+    return None
+
+
+def checkpoint_line(st: dict, prof: Profile, stream_up: bool) -> tuple[bool, str, str]:
+    if stream_up:
+        run_p = (st.get("profile") or {}).get("name", "unknown")
+        return True, "checkpoint", f"stream running (profile {run_p}); a new profile applies after stop and start"
+    have = checkpoint_partitions(st)
+    if have is None:
+        return True, "checkpoint", f"new, with {prof.shuffle_partitions} state partitions"
+    if have == prof.shuffle_partitions:
+        return True, "checkpoint", f"{RUN}: {have} state partitions, as the profile"
+    return False, "checkpoint", (f"the checkpoint of run {RUN} has {have} state partitions and profile "
+                                 f"{prof.name} uses {prof.shuffle_partitions}; Spark keeps the checkpoint's "
+                                 f"number. Run 'demo_live.py stop' and 'demo_live.py reset' first (a new starting "
+                                 f"state, about 2 minutes), or keep the checkpoint with --shuffle-partitions {have}")
 
 
 def check_names(a) -> None:
@@ -233,8 +348,6 @@ def check_names(a) -> None:
 # ------------------------------------------------------------------ preflight
 
 SPARK_IMAGE = "ctm-spark:4.2.1"
-# the stream's Spark container peaks near 10 GB on the 1,000-patient sample; keep 1 GB for the rest of the VM
-MIN_VM_AVAILABLE_GIB = 11.0
 DATA_FILES = ("data/processed/rules/full_a/criteria_rules.jsonl", "data/processed/rules/full_a/trials.json")
 DATA_DIRS = ("data/processed/events", "data/processed/patients")
 
@@ -256,11 +369,11 @@ def vm_available_gib() -> float | None:
 
 
 # The Docker VM (WSL 2 on Windows, a virtual machine on macOS) takes host memory as its processes use it: the
-# VM's own free memory is not set aside on the host. What the stream will claim in the VM (the same 11 GiB the
-# VM line asks for) must therefore also be available on the host when the stream starts. Memory the VM already
-# holds is no credit: in our runs the VM's file cache (Kafka log, PostgreSQL) grew alongside the stream, and
-# the host gave 9 to 10 GiB within five minutes even when the VM held several GiB at the start.
-MIN_HOST_AVAILABLE_GIB = MIN_VM_AVAILABLE_GIB
+# VM's own free memory is not set aside on the host. What the stream will claim in the VM (the profile's
+# ``min_available_gib``, which the VM line also asks for) must therefore also be available on the host when the
+# stream starts. Memory the VM already holds is no credit: in our runs the VM's file cache (Kafka log,
+# PostgreSQL) grew alongside the stream, and the host gave 9 to 10 GiB within five minutes even when the VM held
+# several GiB at the start.
 
 
 def host_available_gib() -> float | None:
@@ -296,25 +409,28 @@ def meminfo_available_gib(path: Path) -> float | None:
     return None
 
 
-def host_memory_line(stream_up: bool) -> tuple[bool, str, str]:
+def host_memory_line(stream_up: bool, need: float = FULL_MIN_AVAILABLE_GIB) -> tuple[bool, str, str]:
     if stream_up:
         return True, "host memory", f"stream {CONTAINER} already running"
     gib = host_available_gib()
     if gib is None:
         return True, "host memory", f"skipped: not measured on this system ({sys.platform}); keep at least " \
-                                    f"{MIN_HOST_AVAILABLE_GIB:.0f} GiB free for the stream"
-    if gib >= MIN_HOST_AVAILABLE_GIB:
-        return True, "host memory", f"{gib:.1f} GiB available (needs {MIN_HOST_AVAILABLE_GIB:.0f})"
-    return False, "host memory", (f"close other programs; {gib:.1f} GiB available, needs {MIN_HOST_AVAILABLE_GIB:.0f} "
+                                    f"{need:.0f} GiB free for the stream"
+    if gib >= need:
+        return True, "host memory", f"{gib:.1f} GiB available (needs {need:.0f})"
+    return False, "host memory", (f"close other programs; {gib:.1f} GiB available, needs {need:.0f} "
                                   f"(the stream takes it from the host through the Docker VM)")
 
 
-def preflight(port: int, st: dict | None = None, adopt_schema: bool = False) -> list[tuple[bool, str, str]]:
+def preflight(port: int, st: dict | None = None, adopt_schema: bool = False,
+              profile: Profile | None = None) -> list[tuple[bool, str, str]]:
     """Every precondition of ``start``, without starting anything: ``[(ok, item, detail or fix)]``.
 
     Checks that ``start`` itself makes good (an existing topic, a stream or web service it started before) are
-    reported as OK."""
+    reported as OK. ``profile``: the stream profile to check for (default: the default profile)."""
     st = load_state() if st is None else st
+    prof = profile or PROFILES[DEFAULT_PROFILE]
+    need = prof.min_available_gib
     out: list[tuple[bool, str, str]] = []
 
     def add(ok: bool, item: str, detail: str) -> None:
@@ -344,12 +460,12 @@ def preflight(port: int, st: dict | None = None, adopt_schema: bool = False) -> 
             add(True, "docker vm memory", f"stream {CONTAINER} already running")
         else:
             gib = vm_available_gib()
-            ok = gib is not None and gib >= MIN_VM_AVAILABLE_GIB
-            add(ok, "docker vm memory", (f"{gib:.1f} GiB available (needs {MIN_VM_AVAILABLE_GIB:.0f})" if ok else
+            ok = gib is not None and gib >= need
+            add(ok, "docker vm memory", (f"{gib:.1f} GiB available (needs {need:.0f})" if ok else
                                          f"{'unknown' if gib is None else f'{gib:.1f} GiB'} available, the stream "
-                                         f"needs {MIN_VM_AVAILABLE_GIB:.0f}: stop other containers or give the "
+                                         f"needs {need:.0f}: stop other containers or give the "
                                          f"Docker VM more memory"))
-    out.append(host_memory_line(stream_up))
+    out.append(host_memory_line(stream_up, need))
     missing =[p for p in DATA_FILES if not (REPO / p).is_file()] + \
               [p for p in DATA_DIRS if not (REPO / p).is_dir() or not any((REPO / p).iterdir())]
     add(not missing, "data files", f"rule set {RULES}, events and patients present" if not missing else
@@ -365,6 +481,7 @@ def preflight(port: int, st: dict | None = None, adopt_schema: bool = False) -> 
             else f"{SCHEMA} exists but this script did not make it: demo_live.py reset")
     except Exception as e:  # noqa: BLE001 - any connection problem is the finding
         add(False, "postgresql", f"cannot connect ({type(e).__name__}): check ctm-postgres and .env")
+    out.append(checkpoint_line(st, prof, stream_up))
     api_up = ours(st.get("pids", {}).get("api"), "12_serve.py")
     if api_up:
         add(True, "port", f"{st.get('port', port)} used by the demo's own web service")
@@ -385,7 +502,14 @@ def print_preflight(rows: list[tuple[bool, str, str]]) -> bool:
 
 
 def cmd_preflight(a) -> int:
-    return 0 if print_preflight(preflight(a.port)) else 1
+    prof = resolve_profile(a)
+    print(f"profile {prof.name}: {profile_text(prof)}", flush=True)
+    return 0 if print_preflight(preflight(a.port, profile=prof)) else 1
+
+
+def profile_text(p: Profile) -> str:
+    return (f"local[{p.cores}], {p.shuffle_partitions} state partitions, driver {p.driver_memory}, "
+            f"RocksDB {p.rocksdb_mb} MB, needs {p.min_available_gib:.0f} GiB available")
 
 
 # ------------------------------------------------------------------ start
@@ -398,8 +522,9 @@ def cmd_start(a) -> int:
     if why:
         log(f"refused: {why}")
         return 2
+    prof = resolve_profile(a)
     st = load_state()
-    rows = preflight(a.port, st, adopt_schema=a.adopt_schema)
+    rows = preflight(a.port, st, adopt_schema=a.adopt_schema, profile=prof)
     if not all(ok for ok, _, _ in rows):
         print_preflight(rows)
         log("refused: fix the FAIL lines above (demo_live.py preflight checks them again)")
@@ -434,7 +559,8 @@ def cmd_start(a) -> int:
         log("building the starting state of 1,000 patients (init-state, about 40 s plus Spark start-up)")
         t0 = time.time()
         r = subprocess.run(compose_spark(["init-state"] + COMMON + ["--async-judge", "--no-facts-view",
-                                                                     "--sample", "1000"]), cwd=REPO)
+                                                                     "--sample", "1000"], driver_memory="4g"),
+                           cwd=REPO)
         if r.returncode != 0:
             log(f"init-state failed (exit {r.returncode})")
             return 1
@@ -445,14 +571,17 @@ def cmd_start(a) -> int:
 
     # 4. the stream
     if not container_running(CONTAINER):
-        cmd = compose_spark(["run"] + COMMON + ["--topic", TOPIC, "--max-offsets", "50000", "--trigger", "0 seconds"],
-                            name=CONTAINER)
+        cmd = compose_spark(["run"] + run_args(prof), name=CONTAINER, driver_memory=prof.driver_memory,
+                            rocksdb_mb=prof.rocksdb_mb)
+        JVM_MEMORY.unlink(missing_ok=True)
+        st.setdefault("checkpoint_partitions", checkpoint_partitions(st) or prof.shuffle_partitions)
         st["pids"]["stream_cli"] = spawn("stream", cmd)
         st["stream_started_at"] = now_iso()
+        st["profile"] = {"name": prof.name, **prof.settings(), "min_available_gib": prof.min_available_gib}
         save_state(st)
-        log(f"stream starting (container {CONTAINER})")
+        log(f"stream starting (container {CONTAINER}, profile {prof.name}: {profile_text(prof)})")
     else:
-        log(f"stream already running ({CONTAINER})")
+        log(f"stream already running ({CONTAINER}, profile {(st.get('profile') or {}).get('name', 'unknown')})")
 
     # 5. batch 0, then the tick (first start only)
     if not st.get("ticked"):
@@ -561,9 +690,16 @@ def cmd_produce(a) -> int:
     inj.last_ts = pos.last_ts
     inj.heartbeat()
     print(f"[produce] {a.rate} events/s for {a.minutes} min, from position {pos.to_dict()}", flush=True)
+    sampler = None
+    if a.memory_every_s > 0:
+        mpath = MEASURE / f"memory_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
+        sampler = MemorySampler(mpath, a.memory_every_s, log=lambda m: print(m, flush=True)).start()
+        print(f"[produce] memory sample every {a.memory_every_s:g} s to {mpath.relative_to(REPO)}", flush=True)
     try:
         pos = rp.run(resume=True)
     finally:
+        if sampler:
+            sampler.stop()
         inj.heartbeat(stopped=True, sent=pos.sent if pos else None)
     print(f"[produce] stopped: {rp.stats}; simulated time {inj.last_ts}", flush=True)
     return 0
@@ -690,6 +826,8 @@ def cmd_judge(a) -> int:
 
 
 def cmd_status(a) -> int:
+    if getattr(a, "memory", False):
+        return cmd_memory(a)
     st = load_state()
     if not st:
         log("nothing started")
@@ -699,12 +837,290 @@ def cmd_status(a) -> int:
     procs = {k: ours(v, {"api": "12_serve.py", "judge": "demo_live_judge.py", "producer": "demo_live.py",
                          "stream_cli": "08_stream_match.py"}.get(k, "")) for k, v in st.get("pids", {}).items()}
     out = {"processes": procs, "stream_container": container_running(CONTAINER), "port": st.get("port"),
+           "profile": recorded_profile(st), "checkpoint_partitions": checkpoint_partitions(st),
            "init_done": st.get("init_done"), "producer": read_heartbeat(SpoolPaths(DEMO_DIR)),
            "disk_free_gib": round(disk_free_gib(), 1)}
     code, pipe = http_json(f"http://127.0.0.1:{st.get('port')}/api/pipeline", timeout=5)
     out["pipeline"] = pipe if code == 200 else None
     print(json.dumps(out, indent=1, default=str))
     return 0
+
+
+def recorded_profile(st: dict) -> dict | None:
+    """The profile the stream was last started with (state file); a stream started before the profiles existed
+    ran the full profile's settings."""
+    if st.get("profile"):
+        return st["profile"]
+    if st.get("stream_started_at"):
+        p = PROFILES["full"]
+        return {"name": "full (started before the profiles)", **p.settings(), "min_available_gib": p.min_available_gib}
+    return None
+
+
+# ------------------------------------------------------------------ memory breakdown (read-only)
+
+# Runs inside the stream container (``python3 -c``): one JSON list of its processes with their resident memory
+# from /proc (kB). Sent base64-encoded so that no shell or Windows quoting touches it.
+PROC_DUMP = r'''
+import json, os, sys
+root = sys.argv[1] if len(sys.argv) > 1 else "/proc"
+me = os.getpid()
+out = []
+for d in os.listdir(root):
+    if not d.isdigit() or int(d) == me:
+        continue
+    try:
+        with open(os.path.join(root, d, "cmdline"), "rb") as f:
+            cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()[:400]
+        st = {}
+        with open(os.path.join(root, d, "status")) as f:
+            for ln in f:
+                k, _, v = ln.partition(":")
+                if k in ("PPid", "VmRSS", "RssAnon", "RssFile", "RssShmem"):
+                    st[k] = int(v.split()[0])
+    except (OSError, ValueError, IndexError):
+        continue
+    if "VmRSS" not in st:
+        continue
+    out.append({"pid": int(d), "ppid": st.get("PPid"), "rss_kib": st["VmRSS"], "anon_kib": st.get("RssAnon", 0),
+                "file_kib": st.get("RssFile", 0), "shmem_kib": st.get("RssShmem", 0), "cmd": cmd})
+print(json.dumps(out))
+'''
+
+
+def proc_dump_cmd(container: str) -> list[str]:
+    import base64
+
+    code = base64.b64encode(PROC_DUMP.encode()).decode()
+    return ["docker", "exec", container, "python3", "-c", f"import base64;exec(base64.b64decode('{code}'))"]
+
+
+def classify_procs(procs: list[dict]) -> dict:
+    """Group the stream container's processes: the driver JVM (local mode: driver and executor in one JVM),
+    the Python workers (children of the PySpark daemon, one per running task, reused), the daemon, the driver's
+    own Python process (``08_stream_match.py``) and the rest. Sizes in MiB."""
+    def prog(c: str) -> str:  # the program, not its arguments (tini's command line names the job too)
+        return Path(c.split(" ", 1)[0]).name if c else ""
+
+    daemons = {p["pid"] for p in procs if prog(p["cmd"]).startswith("python") and "pyspark.daemon" in p["cmd"]}
+    g: dict[str, list[dict]] = {"jvm": [], "workers": [], "daemon": [], "driver_python": [], "other": []}
+    for p in procs:
+        c = p["cmd"]
+        first = prog(c)
+        if first == "java":
+            g["jvm"].append(p)
+        elif p["pid"] in daemons:
+            g["workers" if p.get("ppid") in daemons else "daemon"].append(p)
+        elif first.startswith("python") and "08_stream_match.py" in c:
+            g["driver_python"].append(p)
+        else:
+            g["other"].append(p)
+
+    def mib(ps, k="rss_kib"):
+        return round(sum(p.get(k) or 0 for p in ps) / 1024)
+
+    w = sorted(g["workers"], key=lambda p: -p["rss_kib"])
+    return {"jvm_rss_mib": mib(g["jvm"]), "jvm_anon_mib": mib(g["jvm"], "anon_kib"),
+            "jvm_pids": [p["pid"] for p in g["jvm"]],
+            "python_workers": len(w), "python_workers_rss_mib": mib(w),
+            "python_workers_anon_mib": mib(w, "anon_kib"),
+            "python_worker_each_mib": [round(p["rss_kib"] / 1024) for p in w],
+            "pyspark_daemon_mib": mib(g["daemon"]), "driver_python_mib": mib(g["driver_python"]),
+            "other_mib": mib(g["other"]), "processes_rss_mib": mib(procs)}
+
+
+def parse_meminfo(text: str) -> dict:
+    """MemTotal / MemAvailable / Cached of /proc/meminfo, in GiB."""
+    want = {"MemTotal": "total_gib", "MemAvailable": "available_gib", "Cached": "cached_gib"}
+    out = {}
+    for ln in text.splitlines():
+        k, _, v = ln.partition(":")
+        if k in want:
+            try:
+                out[want[k]] = round(int(v.split()[0]) / 2 ** 20, 2)
+            except (ValueError, IndexError):
+                pass
+    return out
+
+
+def docker_mem_mib(names: list[str]) -> dict:
+    """``docker stats`` memory of the running containers among ``names`` (MiB); absent ones are left out."""
+    up = [n for n in names if container_running(n)]
+    if not up:
+        return {}
+    r = run(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}", *up], timeout=60)
+    out = {}
+    for ln in r.stdout.splitlines():
+        name, _, use = ln.partition("\t")
+        out[name.strip()] = _mib(use.split("/")[0].strip())
+    return out
+
+
+def rocksdb_from_progress() -> dict:
+    """RocksDB memory of the newest batch (Spark's state metric ``memoryUsedBytes``, every state store instance
+    together) and the state partitions the query runs with; read from ``batch_metrics``."""
+    try:
+        with pg() as c:
+            if c.execute("SELECT to_regclass(%s)", (f"{SCHEMA}.batch_metrics",)).fetchone()[0] is None:
+                return {}
+            r = c.execute(f"SELECT batch_id, progress::jsonb->'stateOperators'->0->>'memoryUsedBytes', "
+                          f"progress::jsonb->'stateOperators'->0->>'numShufflePartitions' FROM {SCHEMA}.batch_metrics "
+                          f"WHERE batch_id >= 0 AND progress IS NOT NULL ORDER BY batch_id DESC LIMIT 1").fetchone()
+    except Exception:  # noqa: BLE001 - optional detail
+        return {}
+    if not r:
+        return {}
+    return {"rocksdb_batch": r[0], "rocksdb_mib": round(int(r[1]) / 2 ** 20) if r[1] else None,
+            "state_partitions": int(r[2]) if r[2] else None}
+
+
+def windows_vm_process_gib() -> float | None:
+    """Working set of the WSL 2 VM's process on Windows (what the VM holds of the host), None elsewhere."""
+    if os.name != "nt":
+        return None
+    try:
+        r = run(["powershell", "-NoProfile", "-Command",
+                 "try { (Get-Process -Name vmmemWSL -ErrorAction Stop | Measure-Object WorkingSet64 -Sum).Sum } "
+                 "catch { '' }"], timeout=30)
+        return round(int(r.stdout.strip()) / 2 ** 30, 2) if r.stdout.strip() else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def read_jvm_memory(max_age_s: float = 60.0) -> dict | None:
+    try:
+        d = json.loads(JVM_MEMORY.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return d if time.time() - float(d.get("wall", 0)) <= max_age_s else None
+
+
+def memory_sample(st: dict | None = None) -> dict:
+    """One read-only memory sample: the stream container by process, the other two containers, the Docker VM
+    and the host. Starts nothing; what cannot be read is None (or left out)."""
+    st = load_state() if st is None else st
+    out: dict = {"at": now_iso(), "profile": recorded_profile(st)}
+    try:
+        stream_up = container_running(CONTAINER)
+    except (OSError, subprocess.TimeoutExpired):
+        out["error"] = "Docker is not reachable"
+        out["host"] = {"available_gib": _round(host_available_gib())}
+        return out
+    mem = docker_mem_mib([CONTAINER, "ctm-kafka", "ctm-postgres"])
+    s: dict = {"running": stream_up, "container_mib": mem.get(CONTAINER)}
+    if stream_up:
+        r = run(proc_dump_cmd(CONTAINER), timeout=60)
+        try:
+            s.update(classify_procs(json.loads(r.stdout)))
+        except json.JSONDecodeError:
+            s["procs_error"] = (r.stderr or r.stdout).strip()[:200] or "no output"
+        jm = read_jvm_memory()
+        if jm:
+            s["jvm_heap"] = {k: v for k, v in jm.items() if k.endswith("_mib")}
+        s.update(rocksdb_from_progress())
+    out["stream"] = s
+    out["kafka_mib"] = mem.get("ctm-kafka")
+    out["postgres_mib"] = mem.get("ctm-postgres")
+    vm = {}
+    if container_running("ctm-postgres"):  # /proc/meminfo inside any container is the VM's
+        vm = parse_meminfo(run(["docker", "exec", "ctm-postgres", "cat", "/proc/meminfo"], timeout=30).stdout)
+    out["vm"] = vm
+    out["host"] = {"available_gib": _round(host_available_gib()), "vm_process_gib": windows_vm_process_gib()}
+    return out
+
+
+def _round(x, n: int = 2):
+    return None if x is None else round(x, n)
+
+
+def format_memory(d: dict) -> list[str]:
+    """The sample of :func:`memory_sample` as a compact table (GiB)."""
+    def row(label: str, mib=None, note: str = "") -> str:
+        val = "      -" if mib is None else f"{mib / 1024:7.2f}"
+        return f"{label:<30}{val}   {note}".rstrip()
+
+    p = d.get("profile") or {}
+    lines = [f"memory at {d.get('at')}, GiB",
+             f"profile: {p.get('name', 'none recorded')}" + (f" (local[{p['cores']}], {p['shuffle_partitions']} "
+                                                             f"partitions, driver {p['driver_memory']}, RocksDB "
+                                                             f"{p['rocksdb_mb']} MB)" if "cores" in p else "")]
+    if d.get("error"):
+        return lines + [d["error"], f"host: available {d['host']['available_gib']}"]
+    s = d.get("stream") or {}
+    if not s.get("running"):
+        lines.append(f"stream {CONTAINER}: not running (no per-process breakdown; 'demo_live.py start' runs it)")
+    else:
+        lines.append(row(f"{CONTAINER} (docker stats)", s.get("container_mib")))
+        if "procs_error" in s:
+            lines.append(f"  processes not read: {s['procs_error']}")
+        else:
+            h = s.get("jvm_heap") or {}
+            heap = (f"heap used {h['heap_used_mib'] / 1024:.2f}, committed {h['heap_committed_mib'] / 1024:.2f}, "
+                    f"max {h['heap_max_mib'] / 1024:.2f}; non-heap {h['nonheap_committed_mib'] / 1024:.2f}"
+                    if h else "heap: no fresh note from the stream")
+            lines.append(row("  JVM (RSS)", s.get("jvm_rss_mib"), heap))
+            if s.get("rocksdb_mib") is not None:
+                lines.append(row("    of it RocksDB", s["rocksdb_mib"], f"Spark state metric, batch "
+                                 f"{s.get('rocksdb_batch')}, {s.get('state_partitions')} state partitions"))
+            each = s.get("python_worker_each_mib") or []
+            lines.append(row(f"  Python workers x{s.get('python_workers', 0)} (RSS)", s.get("python_workers_rss_mib"),
+                             f"each {min(each) / 1024:.2f} to {max(each) / 1024:.2f}" if each else ""))
+            lines.append(row("  PySpark daemon", s.get("pyspark_daemon_mib")))
+            lines.append(row("  driver Python", s.get("driver_python_mib")))
+            lines.append(row("  other processes", s.get("other_mib")))
+    lines.append(row("ctm-kafka (docker stats)", d.get("kafka_mib")))
+    lines.append(row("ctm-postgres (docker stats)", d.get("postgres_mib")))
+    vm = d.get("vm") or {}
+    lines.append(f"{'Docker VM':<30}" + (f"total {vm.get('total_gib')}, available {vm.get('available_gib')}, "
+                                         f"cached {vm.get('cached_gib')}" if vm else "not read"))
+    h = d.get("host") or {}
+    lines.append(f"{'host':<30}available {h.get('available_gib')}"
+                 + (f", WSL VM process {h['vm_process_gib']}" if h.get("vm_process_gib") is not None else ""))
+    if s.get("running") and "procs_error" not in s:
+        lines.append("RSS counts the pages a worker shares with the daemon in each process; --json also has the "
+                     "anonymous part")
+    return lines
+
+
+def cmd_memory(a) -> int:
+    d = memory_sample()
+    if getattr(a, "json", False):
+        print(json.dumps(d, indent=1, default=str))
+    else:
+        print("\n".join(format_memory(d)), flush=True)
+    return 0
+
+
+class MemorySampler:
+    """One :func:`memory_sample` per ``every_s`` seconds appended to a JSON-lines file, in a daemon thread of the
+    paced producer (the one process that lives as long as the replay). Never raises into the producer."""
+
+    def __init__(self, path: Path, every_s: float = 60.0, sample=None, log=print):
+        self.path, self.every_s, self.log = path, every_s, log
+        self.sample = sample or memory_sample
+        self._stop = threading.Event()
+        self.thread = threading.Thread(target=self._loop, name="memory-sampler", daemon=True)
+
+    def start(self) -> "MemorySampler":
+        self.thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def once(self) -> None:
+        try:
+            row = self.sample()
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, default=str) + "\n")
+        except Exception as e:  # noqa: BLE001 - a missed sample must not stop the replay
+            self.log(f"[memory] sample not written: {type(e).__name__}: {e}")
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.once()
+            self._stop.wait(self.every_s)
 
 
 def cmd_stop(a) -> int:
@@ -779,7 +1195,7 @@ def cmd_reset(a) -> int:
         log(f"removed the run folder {RUN} (initial state, checkpoint): exit {r.returncode}")
     for p in [STATE, POSITION, DEMO_DIR / "producer_heartbeat.json", DEMO_DIR / "producer.stop", DEMO_DIR / "judge.stop",
               DEMO_DIR / "judge_status.json", DEMO_DIR / "injections.jsonl", DEMO_DIR / "scenarios.json",
-              DEMO_DIR / "asked_stub.jsonl", DEMO_DIR / "asked_live.jsonl"]:
+              DEMO_DIR / "asked_stub.jsonl", DEMO_DIR / "asked_live.jsonl", JVM_MEMORY]:
         p.unlink(missing_ok=True)
     shutil.rmtree(DEMO_DIR / "inject", ignore_errors=True)
     shutil.rmtree(LOGS, ignore_errors=True)
@@ -941,11 +1357,23 @@ def judge_opts(p) -> None:
                    help="live only: background model calls per minute (default 6)")
 
 
+def profile_opts(p) -> None:
+    p.add_argument("--profile", choices=tuple(PROFILES), default=DEFAULT_PROFILE,
+                   help="stream settings: light (default; " + profile_text(PROFILES["light"]) + ") or full ("
+                        + profile_text(PROFILES["full"]) + ")")
+    p.add_argument("--cores", type=int, default=None, help="override the profile: Spark local[N] (Python workers)")
+    p.add_argument("--shuffle-partitions", type=int, default=None,
+                   help="override the profile: state partitions (must match an existing checkpoint)")
+    p.add_argument("--driver-memory", default=None, help="override the profile: driver JVM heap, e.g. 2g")
+    p.add_argument("--rocksdb-mb", type=int, default=None, help="override the profile: RocksDB memory bound (MB)")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("start")
     p.add_argument("--port", type=int, default=8893)
+    profile_opts(p)
     p.add_argument("--rate", type=int, default=200, help="events per second")
     p.add_argument("--minutes", type=float, default=60, help="wall minutes of replay (at least 20)")
     p.add_argument("--judge", choices=("stub", "live", "off"), default="stub",
@@ -958,15 +1386,22 @@ def main(argv=None) -> int:
         q.add_argument("--name", default=None, help=f"fixed: {RUN}")
     p = sub.add_parser("preflight", help="check every precondition of 'start' without starting anything")
     p.add_argument("--port", type=int, default=8893)
+    profile_opts(p)
     p = sub.add_parser("judge", help="switch the judge worker of the running stack")
     p.add_argument("--mode", choices=("stub", "live", "off"), required=True)
     judge_opts(p)
-    sub.add_parser("status")
+    p = sub.add_parser("status")
+    p.add_argument("--memory", action="store_true", help="the memory breakdown instead (same as 'memory')")
+    p.add_argument("--json", action="store_true", help="with --memory: JSON instead of the table")
+    p = sub.add_parser("memory", help="read-only memory breakdown: stream processes, containers, Docker VM, host")
+    p.add_argument("--json", action="store_true")
     sub.add_parser("stop")
     sub.add_parser("reset")
     p = sub.add_parser("produce", help="(started by 'start') the paced producer")
     p.add_argument("--rate", type=int, default=200)
     p.add_argument("--minutes", type=float, default=60)
+    p.add_argument("--memory-every-s", type=float, default=60,
+                   help="append a memory sample to measurements/memory_<time>.jsonl this often (0 = never)")
     p = sub.add_parser("check", help="rehearsal measurement (everything started)")
     p.add_argument("--port", type=int, default=8893)
     p.add_argument("--minutes", type=float, default=16)
@@ -977,7 +1412,7 @@ def main(argv=None) -> int:
     if a.cmd == "start" and a.minutes < 20:
         ap.error("--minutes must be at least 20")
     return {"start": cmd_start, "preflight": cmd_preflight, "status": cmd_status, "stop": cmd_stop, "reset": cmd_reset, "produce": cmd_produce,
-            "check": cmd_check, "judge": cmd_judge}[a.cmd](a)
+            "check": cmd_check, "judge": cmd_judge, "memory": cmd_memory}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -72,7 +72,7 @@ def test_all_ok_on_a_ready_machine(dl, capsys):
     assert all(ok for ok, _, _ in rows)
     assert [i for _, i, _ in rows] == ["docker", "ctm-kafka", "ctm-postgres", "spark image", "spark jobs",
                                        "docker vm memory", "host memory", "data files", "patient records", "schema",
-                                       "port", "disk"]
+                                       "checkpoint", "port", "disk"]
     assert dl.cmd_preflight(type("A", (), {"port": 8893})()) == 0
     assert capsys.readouterr().out.count("OK  ") == len(rows)
 
@@ -117,7 +117,8 @@ def test_the_host_line_reproduces_the_case_the_vm_line_missed(dl):
     assert rows["docker vm memory"][0] is True
     assert rows["host memory"] == (False, "close other programs; 7.7 GiB available, needs 11 (the stream takes it "
                                           "from the host through the Docker VM)")
-    assert dl.MIN_HOST_AVAILABLE_GIB == dl.MIN_VM_AVAILABLE_GIB
+    for prof in dl.PROFILES.values():                      # one need per profile, for both lines
+        assert prof.min_available_gib == 11.0
     dl.world.update(host_gib=11.0)
     assert {i: ok for ok, i, _ in dl.preflight(8893, {})}["host memory"] is True
 
@@ -161,3 +162,19 @@ def test_start_refuses_when_preflight_fails(dl, capsys, monkeypatch):
     assert dl.cmd_start(a) == 2
     out = capsys.readouterr().out
     assert "FAIL port" in out and "refused" in out
+
+
+def test_start_refuses_a_profile_whose_partitions_differ_from_the_checkpoint(dl, capsys, monkeypatch):
+    """The live checkpoint made before the profiles has 48 state partitions; the light profile uses 16."""
+    legacy = {"init_done": True, "stream_started_at": "2026-12-06T22:39:30+00:00", "created": {"schema": "stream_live"}}
+    monkeypatch.setattr(dl, "load_state", lambda: dict(legacy))
+    dl.world.update(schema=True)
+    base = {"port": 8893, "adopt_schema": False, "schema": None, "topic": None, "name": None, "judge": "stub",
+            "max_usd": None, "max_requests": None, "max_minutes": None}
+    assert dl.cmd_start(type("A", (), dict(base, profile="light"))()) == 2
+    out = capsys.readouterr().out
+    assert "FAIL checkpoint" in out and "demo_live.py reset" in out and "--shuffle-partitions 48" in out
+    rows = {i: ok for ok, i, _ in dl.preflight(8893, dict(legacy), profile=dl.PROFILES["full"])}
+    assert rows["checkpoint"] is True
+    keep = dl.resolve_profile(type("A", (), dict(base, profile="light", shuffle_partitions=48))())
+    assert {i: ok for ok, i, _ in dl.preflight(8893, dict(legacy), profile=keep)}["checkpoint"] is True

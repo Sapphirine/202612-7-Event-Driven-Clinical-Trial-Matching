@@ -41,7 +41,8 @@ def spark_session(app: str, master: str = "local[*]", shuffle_partitions: int = 
          .config("spark.sql.streaming.stateStore.providerClass", ROCKSDB)
          .config("spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled", "true")
          .config("spark.sql.streaming.stateStore.rocksdb.boundedMemoryUsage", "true")
-         .config("spark.sql.streaming.stateStore.rocksdb.maxMemoryUsageMB", "1024")
+         # one shared bound for block cache and write buffers of every state store instance in the JVM
+         .config("spark.sql.streaming.stateStore.rocksdb.maxMemoryUsageMB", os.getenv("CTM_ROCKSDB_MAX_MB", "1024"))
          .config("spark.python.worker.reuse", "true")
          # keep the checkpoint small: every batch rewrites the blobs of the patients it touched
          .config("spark.sql.streaming.minBatchesToRetain", os.getenv("CTM_MIN_BATCHES_TO_RETAIN", "10"))
@@ -308,6 +309,40 @@ def start_query(spark, cfg: ProcessorConfig, *, schema: str, checkpoint: str, in
     return w.start()
 
 
+def jvm_memory(spark) -> dict:
+    """The driver JVM's own view of its memory (MiB): heap used / committed / max, non-heap (metaspace, code
+    cache) used / committed, and the direct and mapped buffer pools. Native memory outside these (RocksDB,
+    thread stacks, the allocator) is the JVM's resident size minus them."""
+    jvm = spark.sparkContext._jvm
+    mf = jvm.java.lang.management.ManagementFactory
+    mib = 2 ** 20
+    heap = mf.getMemoryMXBean().getHeapMemoryUsage()
+    non = mf.getMemoryMXBean().getNonHeapMemoryUsage()
+    out = {"heap_used_mib": round(heap.getUsed() / mib), "heap_committed_mib": round(heap.getCommitted() / mib),
+           "heap_max_mib": round(heap.getMax() / mib), "nonheap_used_mib": round(non.getUsed() / mib),
+           "nonheap_committed_mib": round(non.getCommitted() / mib)}
+    try:
+        cls = jvm.java.lang.Class.forName("java.lang.management.BufferPoolMXBean")
+        for b in mf.getPlatformMXBeans(cls):
+            out[f"buffers_{b.getName().split(' ')[0].lower()}_mib"] = round(b.getMemoryUsed() / mib)
+    except Exception:  # noqa: BLE001 - the buffer pools are optional detail
+        pass
+    return out
+
+
+def write_jvm_memory(spark, path: str) -> None:
+    """Write :func:`jvm_memory` with the time to ``path`` (JSON, replaced atomically); never raises."""
+    try:
+        d = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "wall": time.time(), **jvm_memory(spark)}
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:  # noqa: BLE001 - a memory note must never stop the stream
+        pass
+
+
 def write_initial_rows(spark, rows_path: str, schema: str, request_rows: bool = True) -> dict:
     """Send the initial-state rows (Parquet) to PostgreSQL as batch -1."""
     from ctm.store import sink
@@ -345,4 +380,5 @@ def write_initial_rows(spark, rows_path: str, schema: str, request_rows: bool = 
     return dict(tot)
 
 
-__all__ = ["build_initial_state", "spark_session", "start_query", "write_initial_rows", "IN_CONTAINER"]
+__all__ = ["build_initial_state", "jvm_memory", "spark_session", "start_query", "write_initial_rows",
+           "write_jvm_memory", "IN_CONTAINER"]
