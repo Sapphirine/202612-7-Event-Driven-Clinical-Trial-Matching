@@ -203,3 +203,23 @@ def test_trace_keeps_stale_answers_apart_and_money_true():
     assert "sessionStorage" in js and "data-trace-clear" in js
     dash = (WEB / "static" / "dashboard.js").read_text(encoding="utf-8")
     assert "toFixed(4)" in dash and '"open questions"' in dash
+
+
+def test_trace_counts_the_other_questions_as_queued_background_work():
+    """A record that opens many questions: the promised answer first; the rest read as queued, not as stuck."""
+    js = (WEB / "static" / "tryit.js").read_text(encoding="utf-8")
+    assert 'queued for the model (background)' in js and '${T ? "more " : ""}' in js
+    assert 'chip("model", queued || `${n(F.answered)} of ${n(F.questions)} answered`)' in js   # count kept, secondary
+    assert '<span class="tiny faint">${queued ? `${n(F.answered)} of ${n(F.questions)} answered` : ""}' in js
+    # a record with no promised question: the last stage is background work, not a step about to complete
+    assert ('if (k === "applied" && !T && F.questions && at.committed)\n'
+            '          return { label: "Model answers", cls: "na", ms: "background"') in js
+
+
+def test_model_node_shows_the_reserve_and_failed_calls():
+    """Background allowance used: a plain sub-line, no new colour; failed calls: the one red row."""
+    dash = (WEB / "static" / "dashboard.js").read_text(encoding="utf-8")
+    assert 'j.phase === "demo_only"' in dash and '"sent records only (reserve)"' in dash
+    assert '["failed calls", j.errors, "err"]' in dash
+    css = (WEB / "static" / "app.css").read_text(encoding="utf-8")
+    assert ".dia .node .v.err { fill: var(--red); }" in css

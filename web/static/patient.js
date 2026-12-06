@@ -137,14 +137,15 @@ function pairBody(p) {
     `<a href="/query?trial=${encodeURIComponent(p.nct_id)}">Open trial</a></p>`;
 }
 
-/* a patient can have ~1,400 pairs: show the first PAIRS_SHOWN of each list (all of them when a linked pair is
-   further down), and a button for the rest */
+/* a patient can have ~1,400 pairs: show the first PAIRS_SHOWN of each list (all of them when a linked or kept
+   pair, one id or a list of them, is further down), and a button for the rest */
 const PAIRS_SHOWN = 40;
-function pairList(id, list, target, empty) {
+function pairList(id, list, targets, empty) {
   const el = document.getElementById(id);
   if (!list.length) { el.innerHTML = empty; return; }
-  const k = target ? list.findIndex((p) => p.nct_id === target) : -1;
-  const shown = k >= PAIRS_SHOWN ? list.length : Math.min(PAIRS_SHOWN, list.length);
+  const want = [].concat(targets || []).filter(Boolean);
+  const far = want.length > 0 && list.some((p, i) => i >= PAIRS_SHOWN && want.includes(p.nct_id));
+  const shown = far ? list.length : Math.min(PAIRS_SHOWN, list.length);
   el.innerHTML = list.slice(0, shown).map(pairCard).join("") +
     (shown < list.length ? `<button type="button" class="more mt">Show all ${n(list.length)}</button>` : "");
   const btn = el.querySelector("button.more");
@@ -163,10 +164,121 @@ async function fillPair(nct, body) {
     const p = await api(`/api/patients/${encodeURIComponent(pid)}/pairs/${encodeURIComponent(nct)}`);
     if (!current || current.patient.patient_id !== pid) return;
     body.innerHTML = pairBody(p);
+    alignHeld();
   } catch (e) {
     body.innerHTML = `<div class="err">${esc(e.message)}</div>`;
     delete body.dataset.filled;
   }
+}
+
+/* ------------------------------------------------------------------ keeping a row in view */
+/* A linked match (#NCT in the URL, "Open match") is opened and put just below the sticky top bar and title
+   row. The blocks above the match lists fill in on their own after that (timeline, the selected month's
+   changes, the prepared records with a restored trace), so one scroll at open time ends far short of the row:
+   the row is held at its place and the page is scrolled again whenever the layout changes, until the reader
+   scrolls, presses a key or clicks. Refreshes hold the row the reader was looking at in the same way. Jumps
+   are instant: a smooth scroll over thousands of pixels is cut short by those layout changes, and a page in
+   a background tab does not animate it at all. */
+const HOLD_GAP = 4;          // px between the sticky header and the held row
+const HOLD_TICK_MS = 200;    // also re-checked on a timer for a while: a background tab gets no resize callbacks
+const HOLD_TICK_FOR_MS = 10000;
+let hold = null;             // {id: element id, top: viewport y for its top, or null for "just below the header"}
+let holdTimer = null;
+let userMark = 0;            // counts reader input (scroll wheel, touch, keys, clicks)
+
+/* the trial id in "#NCT01234567", or "" (other hashes, such as the skip link's #main, are not match links) */
+function hashTarget(hash) {
+  let t = "";
+  try { t = decodeURIComponent(String(hash || "").replace(/^#/, "")); } catch (e) { return ""; }
+  return /^NCT\d+$/.test(t) ? t : "";
+}
+
+/* the scroll position that moves an element whose top is at rowTop (viewport px) to want, kept on the page */
+function scrollTargetY(scrollY, rowTop, want, maxY) {
+  return Math.max(0, Math.min(Math.max(0, maxY), Math.round(scrollY + rowTop - want)));
+}
+
+/* bottom edge of what sticks at the top of the window: the top bar and the title row (both taller in presenter
+   mode, and the bar stops sticking on narrow screens), measured rather than assumed */
+function stickyBottom() {
+  let b = 0;
+  document.querySelectorAll("body > .top, main > .head").forEach((el) => {
+    const pos = getComputedStyle(el).position;
+    if (pos === "sticky" || pos === "fixed") b = Math.max(b, el.getBoundingClientRect().bottom);
+  });
+  return b;
+}
+
+function scrollRowTo(el, top) {
+  const head = document.querySelector("main > .head");
+  for (let i = 0; i < 3; i++) {
+    const want = top == null ? stickyBottom() + HOLD_GAP : top;
+    const maxY = document.documentElement.scrollHeight - window.innerHeight;
+    const y = scrollTargetY(window.scrollY, el.getBoundingClientRect().top, want, maxY);
+    if (Math.abs(y - window.scrollY) < 1) return;
+    // the title row is shorter once stuck (common.js stickyHead); set it now so the next measure is final
+    if (head) head.classList.toggle("stuck", y > 24);
+    window.scrollTo({ top: y, left: window.scrollX, behavior: "instant" });
+  }
+}
+
+function alignHeld() {
+  if (!hold) return;
+  const el = document.getElementById(hold.id);
+  if (!el || !el.offsetParent) return;      // not drawn yet, or inside the tab that is not shown
+  scrollRowTo(el, hold.top);
+}
+
+function holdRow(id, top) {
+  hold = { id, top: top == null ? null : top };
+  alignHeld();
+  clearTimeout(holdTimer);
+  const until = Date.now() + HOLD_TICK_FOR_MS;
+  const tick = () => { alignHeld(); if (hold && Date.now() < until) holdTimer = setTimeout(tick, HOLD_TICK_MS); };
+  holdTimer = setTimeout(tick, HOLD_TICK_MS);
+}
+
+function releaseRow() { userMark += 1; hold = null; clearTimeout(holdTimer); }
+
+window.addEventListener("wheel", releaseRow, { passive: true });
+window.addEventListener("touchmove", releaseRow, { passive: true });
+window.addEventListener("pointerdown", releaseRow);
+window.addEventListener("keydown", (e) => { if (!["Shift", "Control", "Alt", "Meta"].includes(e.key)) releaseRow(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) alignHeld(); });
+
+/* what a refresh must keep: open rows, the tab, and the row in view (held, or the first one below the header) */
+function keepView() {
+  const tab = document.querySelector("#content button[data-tab].on");
+  const v = { open: [...document.querySelectorAll(".pair.open")].map((el) => el.dataset.nct), tab: tab ? tab.dataset.tab : null,
+    y: window.scrollY, id: null, nct: null, top: null, mark: userMark };
+  if (hold) { v.id = hold.id; v.top = hold.top; }
+  else {
+    const line = stickyBottom();
+    const row = [...document.querySelectorAll("#content .pair")].find((el) => el.offsetParent && el.getBoundingClientRect().bottom > line);
+    if (row && row.getBoundingClientRect().top < window.innerHeight) { v.id = row.id; v.top = row.getBoundingClientRect().top; }
+  }
+  const el = v.id && document.getElementById(v.id);
+  if (el && el.dataset.nct) v.nct = el.dataset.nct;
+  return v;
+}
+
+/* after the redraw: hold the same row at the same place; without one, the old scroll position. Nothing is
+   moved if the reader scrolled or clicked while the refresh was loading. */
+function restoreView(v) {
+  if (v.mark !== userMark) return;
+  if (v.id && document.getElementById(v.id)) { holdRow(v.id, v.top); return; }
+  window.scrollTo({ top: v.y, left: window.scrollX, behavior: "instant" });
+}
+
+/* a linked trial that is not among this patient's matches: say so where the matches start */
+function showMiss() {
+  const box = document.getElementById("pairMiss");
+  if (!box || !current) return false;
+  const t = hashTarget(location.hash);
+  const miss = !!t && !current._pairs[t];
+  box.innerHTML = miss ? `<div class="empty" role="status">${esc(t)} is not among this patient's matches · ` +
+    `<a href="/query?trial=${encodeURIComponent(t)}">Open trial</a></div>` : "";
+  return miss;
 }
 
 function togglePair(nct, open, scroll) {
@@ -184,9 +296,10 @@ function togglePair(nct, open, scroll) {
   el.classList.toggle("open", willOpen);
   el.querySelector(".hd").setAttribute("aria-expanded", String(willOpen));
   if (willOpen && scroll) {
-    el.scrollIntoView({ behavior: "smooth", block: "start" });
-    el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash");
     history.replaceState(null, "", location.pathname + location.search + "#" + nct);
+    showMiss();
+    holdRow(el.id, null);
+    el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash");
   }
   return done;
 }
@@ -319,6 +432,7 @@ function renderTimeline() {
       (list.length ? momentCard(list[TL.pick] || list[0]) + `<div class="moment-list">${list.map((m, i) => momentRow(m, i, i === TL.pick)).join("")}</div>`
         : `<div class="empty">No changes</div>`)
     : `<div class="empty">No changes</div>`;
+  alignHeld();
 }
 
 function selectMonth(m, pick) {
@@ -376,7 +490,10 @@ async function loadEvents(reset) {
 
 /* ------------------------------------------------------------------ one patient */
 
-async function openPatient(pid, nctFromHash) {
+/* keep: the view to restore on a refresh (keepView); without it the #NCT in the URL is opened and shown */
+async function openPatient(pid, keep) {
+  // a #NCT link belongs to the patient it was made for, not to one picked from the list afterwards
+  if (qs("id") && qs("id") !== pid && location.hash) history.replaceState(null, "", location.pathname + location.search);
   setQs("id", pid);
   const content = document.getElementById("content");
   content.innerHTML = skelBlock(140) + skelRows(6);
@@ -413,7 +530,7 @@ async function openPatient(pid, nctFromHash) {
     `<div class="tl" id="tl" tabindex="0" aria-label="Timeline; arrow keys change the month">${skelBlock(150)}</div><div id="tlSel"></div>` +
     `<div id="prepared" hidden></div></section>` +
 
-    `<section class="sec"><div class="hd"><h2>Matches</h2></div>` +
+    `<section class="sec"><div class="hd"><h2>Matches</h2></div><div id="pairMiss"></div>` +
     `<div class="tabs" role="tablist"><button type="button" role="tab" data-tab="cands">Candidates <span class="c">${n(d.candidates.length)}</span></button>` +
     `<button type="button" role="tab" data-tab="outs">Ruled out <span class="c">${n(d.ruled_out.length)}</span></button></div>` +
     `<div id="cands" data-pane="cands"></div><div id="outs" data-pane="outs"></div></section>` +
@@ -427,10 +544,11 @@ async function openPatient(pid, nctFromHash) {
 
   if (sum.available && !noEvents) loadTimeline(pid, sum, d.clock);
   else document.getElementById("tl").innerHTML = `<div class="empty">No records</div>`;
-  const target0 = nctFromHash || decodeURIComponent((location.hash || "").slice(1));
-  pairList("cands", d.candidates, target0, `<div class="empty">None</div>`);
-  pairList("outs", d.ruled_out, target0, `<div class="empty">None</div>`);
-  showPairTab(target0 && d.ruled_out.some((p) => p.nct_id === target0) ? "outs" : "cands");
+  const target0 = keep ? "" : hashTarget(location.hash);
+  const shown = target0 || (keep && keep.nct) || "";
+  pairList("cands", d.candidates, shown, `<div class="empty">None</div>`);
+  pairList("outs", d.ruled_out, shown, `<div class="empty">None</div>`);
+  showPairTab(keep && keep.tab ? keep.tab : target0 && d.ruled_out.some((p) => p.nct_id === target0) ? "outs" : "cands");
   content.querySelectorAll("button[data-tab]").forEach((b) => b.addEventListener("click", () => showPairTab(b.dataset.tab)));
 
   document.getElementById("evPhase").addEventListener("change", (e) => { evState.phase = e.target.value; loadEvents(true); });
@@ -441,9 +559,12 @@ async function openPatient(pid, nctFromHash) {
   evState = { before: null, kind: "", phase: "replay", only: false, rows: [] };
   loadEvents(true);
 
+  const miss = showMiss();
   if (target0 && current._pairs[target0]) togglePair(target0, true, true);
+  else if (target0 && miss) holdRow("pairMiss", null);
   // records prepared for this patient (live stack with demo controls only)
-  TryIt.mount(document.getElementById("prepared"), { only: pid, compact: true, onDone: (tr, s) => refreshAfterSend(pid, s && s.nct_id) });
+  Promise.resolve(TryIt.mount(document.getElementById("prepared"), { only: pid, compact: true, onDone: (tr, s) => refreshAfterSend(pid, s && s.nct_id) }))
+    .then(alignHeld);
 }
 
 /* after a sent record lands: the timeline, the match lists and the sent record's match, without a full redraw */
@@ -454,18 +575,20 @@ async function refreshAfterSend(pid, nct) {
     [d, sum] = await Promise.all([api("/api/patients/" + encodeURIComponent(pid)), api("/api/patients/" + encodeURIComponent(pid) + "/event_summary")]);
   } catch (e) { return; }
   if (!current || current.patient.patient_id !== pid) return;
-  const open = [...document.querySelectorAll(".pair.open")].map((el) => el.dataset.nct);
+  const v = keepView();
   d._noEvents = current._noEvents;
   d._pairs = Object.fromEntries(d.candidates.concat(d.ruled_out).map((p) => [p.nct_id, p]));
   current = d;
   if (sum.available) loadTimeline(pid, sum, d.clock);
-  pairList("cands", d.candidates, nct, `<div class="empty">None</div>`);
-  pairList("outs", d.ruled_out, nct, `<div class="empty">None</div>`);
+  pairList("cands", d.candidates, [nct, v.nct], `<div class="empty">None</div>`);
+  pairList("outs", d.ruled_out, [nct, v.nct], `<div class="empty">None</div>`);
+  showMiss();
   const cnt = { cands: d.candidates.length, outs: d.ruled_out.length };
   document.querySelectorAll("#content button[data-tab]").forEach((b) => { const c = b.querySelector(".c"); if (c) c.textContent = n(cnt[b.dataset.tab]); });
-  const tab = document.querySelector("#content button[data-tab].on");
-  showPairTab(nct && d.ruled_out.some((p) => p.nct_id === nct) ? "outs" : nct ? "cands" : tab ? tab.dataset.tab : "cands");
-  await Promise.all(open.filter((x) => x !== nct && d._pairs[x]).map((x) => togglePair(x, true, false)));
+  showPairTab(nct && d.ruled_out.some((p) => p.nct_id === nct) ? "outs" : nct ? "cands" : v.tab || "cands");
+  const reopened = v.open.filter((x) => x !== nct && d._pairs[x]).map((x) => togglePair(x, true, false));
+  restoreView(v);
+  await Promise.all(reopened);
   if (nct && d._pairs[nct]) togglePair(nct, true, false).then(() => {
     const el = document.getElementById("pair-" + nct);
     if (el) { el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash"); }
@@ -482,10 +605,12 @@ function showPairTab(which) {
 
 function reloadPatient() {
   if (!current) return Promise.resolve();
-  const pid = current.patient.patient_id;
-  const open = [...document.querySelectorAll(".pair.open")].map((el) => el.dataset.nct);
-  const y = window.scrollY;
-  return openPatient(pid).then(() => Promise.all(open.map((nct) => togglePair(nct, true, false)))).then(() => window.scrollTo(0, y));
+  const v = keepView();
+  return openPatient(current.patient.patient_id, v).then(() => {
+    const reopened = v.open.map((nct) => togglePair(nct, true, false));
+    restoreView(v);
+    return Promise.all(reopened);
+  });
 }
 
 function onContentClick(e) {
@@ -500,6 +625,13 @@ function onContentClick(e) {
 }
 const contentEl = document.getElementById("content");
 contentEl.addEventListener("click", onContentClick);
+// any change of height in the page or the title row moves a held row: put it back
+if (typeof ResizeObserver === "function") {
+  const ro = new ResizeObserver(() => alignHeld());
+  ro.observe(contentEl);
+  const headEl = document.querySelector("main > .head");
+  if (headEl) ro.observe(headEl);
+}
 contentEl.addEventListener("keydown", (e) => {
   if ((e.key === "Enter" || e.key === " ") && e.target.closest(".pair > .hd, .moment")) { e.preventDefault(); onContentClick(e); return; }
   if (TL && (e.key === "ArrowLeft" || e.key === "ArrowRight") && e.target.closest(".tl")) {
@@ -512,9 +644,12 @@ contentEl.addEventListener("keydown", (e) => {
 let tlResize = null;
 window.addEventListener("resize", () => { clearTimeout(tlResize); tlResize = setTimeout(renderTimeline, 150); });
 window.addEventListener("hashchange", () => {
-  const t = decodeURIComponent((location.hash || "").slice(1));
-  if (t && current && current._pairs[t]) togglePair(t, true, true);
+  const t = hashTarget(location.hash);
+  if (!t || !current) return;
+  if (current._pairs[t]) togglePair(t, true, true);
+  else if (showMiss()) holdRow("pairMiss", null);
 });
+if (hashTarget(location.hash) && "scrollRestoration" in history) history.scrollRestoration = "manual";   // the linked row decides
 
 loadList("");
 const pid0 = qs("id");

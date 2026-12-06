@@ -349,6 +349,10 @@ const TryIt = (() => {
       const stages = STAGES.map(([k, label, nodes], i) => {
         const t = at[k];
         const m = k === "asked" || k === "applied";
+        // a record with no promised question (rule-out, fewer items): its questions are paced background work,
+        // so this is not a step about to complete
+        if (k === "applied" && !T && F.questions && at.committed)
+          return { label: "Model answers", cls: "na", ms: "background", fact: F.applied ? `<b>${n(F.applied)}</b> applied` : "" };
         if (t) {
           reached = i + 1;
           nodes.forEach((x) => lit.push(x));
@@ -365,8 +369,14 @@ const TryIt = (() => {
       const cons = tr.consequence || {};
       const prom = Object.assign({}, promised, cons.promised || {});
       const happened = promised.kind === "model_question" ? (T && F.targetStale ? false : T && at.applied ? true : null) : cons.happened;
-      const counts = F.questions ? `<span class="small">${chip("model", `${n(F.answered)} of ${n(F.questions)} answered`)}</span>` +
-        (F.answered ? ` <span class="tiny faint">${n(F.applied)} applied${F.stale ? ` · ${n(F.stale)} superseded` : ""}</span>` : "") : "";
+      // the promised question is shown above; the record's other questions are background work at a slow,
+      // paced rate, so they are counted as queued and the answered count stays secondary
+      const rest = Math.max(0, F.questions - (T ? 1 : 0));
+      const restLeft = Math.max(0, rest - Math.max(0, F.answered - (T && isAnsT(T) ? 1 : 0)));
+      const queued = restLeft ? `${n(restLeft)} ${T ? "more " : ""}question${restLeft === 1 ? "" : "s"} queued for the model (background)` : "";
+      const counts = F.questions ? `<span class="small">${chip("model", queued || `${n(F.answered)} of ${n(F.questions)} answered`)}</span>` +
+        ` <span class="tiny faint">${queued ? `${n(F.answered)} of ${n(F.questions)} answered` : ""}` +
+        (F.answered ? `${queued ? " · " : ""}${n(F.applied)} applied${F.stale ? ` · ${n(F.stale)} superseded` : ""}` : "") + `</span>` : "";
       const flips = (tr.status_changes || []).filter((c) => stateOf(c.from_status) && stateOf(c.from_status) !== stateOf(c.to_status) && c.nct_id !== s.nct_id).slice(0, 3);
       paint({
         head: `${kindChip(s.kind || promised.kind)} ${idCopy(sent.event_id, String(sent.event_id).slice(0, 12))} ` +

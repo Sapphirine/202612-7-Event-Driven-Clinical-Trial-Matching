@@ -89,6 +89,27 @@ def test_pipeline_reports_the_judge_worker(tmp_path):
     assert (j["mode"], j["running"], j["stopped_at"]) == ("off", False, None)
 
 
+def test_pipeline_tells_the_demo_reserve_from_a_stopped_worker_and_shows_errors(tmp_path):
+    (tmp_path / "judge_status.json").write_text(json.dumps(
+        {"wall": time.time(), "mode": "live", "model": "claude-haiku-5-5", "spent_usd": 0.05, "stopped": False,
+         "phase": "demo_only", "background_done": True, "demo_reserve_requests": 40, "demo_reserve_usd": 0.05,
+         "errors": 3, "last_error": {"class": "OverloadedError", "message": "HTTP 529: Overloaded", "kind": "transient",
+                                     "demo": False, "at": "2026-12-11T15:00:00.000+00:00", "extra": "dropped"}}))
+    j = client(tmp_path).get("/api/pipeline").json()["judge"]
+    assert (j["running"], j["phase"], j["demo_reserve_requests"], j["errors"]) == (True, "demo_only", 40, 3)
+    assert j["last_error"] == {"class": "OverloadedError", "message": "HTTP 529: Overloaded", "demo": False,
+                               "at": "2026-12-11T15:00:00.000Z"}
+    # the same status from a worker that is gone: stopped, whatever phase it last wrote
+    (tmp_path / "judge_status.json").write_text(json.dumps(
+        {"wall": time.time() - 3600, "mode": "live", "phase": "demo_only", "stopped": False}))
+    j = client(tmp_path).get("/api/pipeline").json()["judge"]
+    assert (j["running"], j["phase"], j["errors"], j["last_error"]) == (False, "stopped", 0, None)
+    # an older status file without the new fields: answering, no errors
+    (tmp_path / "judge_status.json").write_text(json.dumps({"wall": time.time(), "mode": "stub", "stopped": False}))
+    j = client(tmp_path).get("/api/pipeline").json()["judge"]
+    assert (j["phase"], j["errors"]) == ("answering", 0)
+
+
 def test_scenarios_and_sending_one(tmp_path, monkeypatch):
     c = client(tmp_path, demo_controls=True, topic="patient-events-live")
     d = c.app.state.demo

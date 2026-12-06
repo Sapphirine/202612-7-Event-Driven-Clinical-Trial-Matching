@@ -65,10 +65,13 @@ function pipeFacts(d) {
     // "open questions": asked but not answered; only a share of pairs is ever judged, so this stays large
     const stub = mode === "stub" || /^stub/i.test(j.model || "");
     const spent = j.spent_usd != null ? usd(j.spent_usd) + (mode === "live" && j.max_usd != null ? " of $" + Number(j.max_usd).toString() : "") : "–";
+    // demo_only: the background allowance is used up and the worker answers sent records from its reserve
+    const reserveOnly = j.running !== false && j.phase === "demo_only";
     f.model = mode === "off" ? { state: "Model off", off: true }
-      : { sub: stub ? "stub, no model call" : "free-text criteria",
+      : { sub: stub ? "stub, no model call" : reserveOnly ? "sent records only (reserve)" : "free-text criteria",
         rows: [["model", stub ? "stub" : j.model || mode, stub ? "" : "mod"], ["open questions", j.pending],
           ["answers / min", j.running === false ? "stopped" : j.answered_last_min, j.running === false ? "" : "mod"], ["spent", spent]] };
+    if (mode !== "off" && j.errors > 0) f.model.rows.push(["failed calls", j.errors, "err"]);
     f.modelLive = mode !== "off" && !!j.running;
     f.answersMin = j.answered_last_min;
   } else {

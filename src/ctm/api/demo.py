@@ -6,7 +6,8 @@
      kafka:  {topic, end_offset, read_offset, lag},                       # null without a topic / Kafka
      stream: {batch_id, batch_events, batch_ms, committed_at, events_per_s},
      store:  {schema, pairs, last_write_at},
-     judge:  {mode: "off" | "stub" | "live", model, pending, answered_last_min, spent_usd, ...}}
+     judge:  {mode: "off" | "stub" | "live", model, pending, answered_last_min, spent_usd,
+              phase: "answering" | "demo_only" | "stopped", errors, last_error: {class, message, demo, at}, ...}}
 
 ``mode`` is ``live`` while batches are being committed (the newest less than ``LIVE_AFTER_S`` old).
 
@@ -102,6 +103,14 @@ def _epoch(v) -> float | None:
 def _ms(a, b) -> int | None:
     ea, eb = _epoch(a), _epoch(b)
     return None if ea is None or eb is None else int(round((eb - ea) * 1000))
+
+
+def _last_error(e) -> dict | None:
+    """The judge worker's last failed call as the page may show it: class and a short message only."""
+    if not isinstance(e, dict) or not e.get("class"):
+        return None
+    return {"class": str(e["class"])[:60], "message": str(e.get("message") or "")[:160],
+            "demo": bool(e.get("demo")), "at": _iso(e.get("at"))}
 
 
 def _offset(progress, key: str, topic: str | None) -> int | None:
@@ -358,7 +367,13 @@ class Demo:
                      "max_requests": st.get("max_requests"), "rate_per_s": st.get("rate"),
                      "running": running, "stopped_at": stopped_at,
                      "stop_reason": st.get("stop_reason") or (None if running or st.get("stopped")
-                                                              else "the worker stopped answering")}
+                                                              else "the worker stopped answering"),
+                     # answering: all questions; demo_only: background allowance used, sent records still
+                     # answered from the reserve; stopped
+                     "phase": (st.get("phase") or "answering") if running else "stopped",
+                     "demo_reserve_requests": st.get("demo_reserve_requests"),
+                     "demo_reserve_usd": st.get("demo_reserve_usd"),
+                     "errors": int(st.get("errors") or 0), "last_error": _last_error(st.get("last_error"))}
         try:
             if self.has("judge_tasks"):
                 judge["answered_last_min"] = self.q(
