@@ -17,8 +17,9 @@ the stream runs. Everything here ran on the Windows laptop (section 6); nothing 
 
 `start` options: `--port` (default 8893), `--rate` events per second (default 200), `--minutes` of replay
 (default 60, at least 20; the whole ten years take about 66 minutes at 200 per second), `--judge stub|live|off`
-(`live` needs `--max-usd`, at most 1.00; `--max-requests` defaults to 240; `--max-minutes` is optional; the caps
-are checked before anything starts). `demo_live.py judge --mode stub|live|off` switches the worker of a running
+(`live` needs `--max-usd`, at most 1.00; `--max-requests` defaults to 240; `--max-minutes` is optional and
+also ends the answers to sent records; `--demo-reserve` (default 40 calls) and `--background-per-min` (default
+6) are described in section 4; the caps are checked before anything starts). `demo_live.py judge --mode stub|live|off` switches the worker of a running
 stack: it stops the current worker through its stop file and starts the other one.
 `start` can be run again at any time: each step that is already done or running is skipped. If the port is
 taken by any program other than the web service `start` itself started, `start` refuses with "port N is in
@@ -26,7 +27,7 @@ use by another program; use --port" and changes nothing.
 
 | Step | What `start` does | First start | Later starts |
 |---|---|---|---|
-| checks | the same function as `preflight`: Docker reachable, `ctm-kafka` and `ctm-postgres` healthy, the Spark image, the rule set and processed data, `web_dev.events`, no other Spark job, at least 11 GiB available in the Docker VM, the port free, at least 90 GiB free on the data drive; any FAIL line stops `start` | yes | yes |
+| checks | the same function as `preflight`: Docker reachable, `ctm-kafka` and `ctm-postgres` healthy, the Spark image, the rule set and processed data, `web_dev.events`, no other Spark job, at least 11 GiB available in the Docker VM and the same on the host (the VM takes the stream's memory from the host as it grows, and memory the VM already holds is no credit because its file cache grows alongside the stream; Windows and Linux only, a "skipped" line elsewhere), the port free, at least 90 GiB free on the data drive; any FAIL line stops `start` | yes | yes |
 | topic | `patient-events-live`, one partition | created | kept |
 | starting state | `jobs/08_stream_match.py init-state` for the 1,000-patient sample, rules `full_a_conv3`, async judging, no fact views, latest requests only, schema `stream_live` | about 50 s | kept |
 | stream | container `ctm-stream-live`: one Spark job, `SPARK_DRIVER_MEMORY=4g`, `local[8]`, 48 state partitions, at most 50,000 messages per batch, trigger "0 seconds" | started | resumes from its checkpoint |
@@ -54,7 +55,7 @@ Logs: `data/processed/demo_live/logs/{stream,producer,judge,api}.log`.
 | `kafka` | `topic`, `end_offset`, `read_offset`, `lag` | Kafka high watermark; the newest batch's end offset |
 | `stream` | `batch_id`, `batch_events`, `batch_ms`, `committed_at`, `events_per_s` (last 60 s) | `batch_metrics` |
 | `store` | `schema`, `pairs`, `last_write_at` | `pair_status`, `batch_metrics` |
-| `judge` | `mode` (`off`, `stub`, `live`), `model`, `pending`, `answered_last_min`, `spent_usd` (6 decimals), caps, `running`, `stopped_at`, `stop_reason`; a stopped worker keeps the mode and model of its last run | the judge worker's status file; `judge_tasks` |
+| `judge` | `mode` (`off`, `stub`, `live`), `model`, `pending`, `answered_last_min`, `spent_usd` (6 decimals), caps, `running`, `stopped_at`, `stop_reason`, `phase` (`answering`; `demo_only`: background allowance used, sent records still answered; `stopped`), `errors`, `last_error` (class and short message); a stopped worker keeps the mode and model of its last run | the judge worker's status file; `judge_tasks` |
 
 A block the service cannot read is `null`.
 
@@ -135,8 +136,10 @@ with ordinary (non-batch) calls and sends each answer back through the same path
 (`judge_tasks`, an answer message on the patient's key, `judge_deliveries`); the stream applies it and records
 it in `judge_answers`.
 
-- Order: questions raised by demo records first (the newest record first, its promised criterion first), then
-  candidate pairs with the fewest items left. Questions of patients with a record in the last seven
+- Order: the promised question of each record sent from the page since the worker started (the criterion
+  its model-question scenario names; a rule-out scenario promises none), then the other questions those
+  records opened (the newest record first), then candidate pairs with the fewest items left. Records sent
+  before the worker started get no priority. Questions of patients with a record in the last seven
   simulated days come last: such a patient often gets another record before the answer arrives, and the
   answer is then stale.
 - Speed for the demo. A question needs two trips through the stream: the fact view (the worker asks the
@@ -157,9 +160,26 @@ it in `judge_answers`.
 - `--mode live`: Claude Haiku 5.5 with the settings of the stored runs (adaptive thinking, effort low,
   max_tokens 2000, the same prompt version, the no-facts shortcut), through the spend ledger's guard.
 - Caps: `--max-usd` (default 0.50; more than 1.00 is refused, with no override), `--max-requests` (default
-  300 model calls), `--rate` (default 1 call per second). The spent amount plus the next call's worst case
-  must stay within `--max-usd`; the ledger guard is also set to the ledger total at start plus `--max-usd`.
-  At the first cap reached the worker stops and says why in `GET /api/pipeline` (`judge.stop_reason`).
+  300 model calls; `demo_live.py` passes 240), `--rate` (default 1 call per second). The spent amount plus the
+  next call's worst case must stay within `--max-usd`; the ledger guard is also set to the ledger total at
+  start plus `--max-usd`. At the first cap reached the worker stops and says why in `GET /api/pipeline`
+  (`judge.stop_reason`).
+- Reserve for sent records (live only): `--demo-reserve` calls (default 40) and `--demo-reserve-usd` (default
+  0.05) of the caps are kept for promised questions (one per sent model-question record; `judge.demo_calls`
+  counts them). Every other question is a background question, including the tens to hundreds of others a
+  sent record opens: paced at `--background-per-min` (default 6) and stopped before the reserve. The worker
+  then keeps running (`judge.phase` `demo_only`, "sent records only (reserve)" on the Model node) and answers
+  promised questions until the full caps. All calls together reach the 200 of the 240 that are not reserved
+  after about 31 to 33 minutes (one Send every few minutes takes a call each). On the trace, "N of M answered"
+  for a record's other questions therefore rises by about six per minute at most.
+- Failed calls: the SDK does not retry for this worker (one attempt, 30 s timeout); the worker retries a
+  connection error, timeout, HTTP 408/409/429 or 5xx (529 included) twice, after 1 s and 2 s (or the API's
+  `retry-after`, at most 10 s). If it still fails, the question stays open and is selected again after 30 s.
+  An authentication, permission or billing error (HTTP 401/403/402) or a missing key stops the worker with
+  that reason; any other error skips that one question, and five in a row stop the worker. Failed calls are
+  not written to the ledger. A reply without a usable verdict (for example `stop_reason` `max_tokens`) is billed
+  and counted and not asked again. `judge.errors` and `judge.last_error` show failures; the Model node shows a
+  red "failed calls" row.
 - Questions whose facts are empty take the no-facts shortcut (no call) and do not count toward the caps.
 
 ### Cost of live judging
@@ -169,7 +189,7 @@ prompt and settings): uncached input 649, cached system prompt 767, output 318 (
 1,507). Haiku 5.5 ordinary prices per million tokens: input 0.10, cache read 0.01, output 0.50 (the Batch API
 used for the stored runs is half of that).
 
-| | per question | 4-minute demo (at most 240 calls at 1 per second) | one rehearsal (same length and caps) |
+| | per question | one demo run (at most 240 calls) | one rehearsal (same caps) |
 |---|---|---|---|
 | expected (mean tokens) | US$0.00023 | US$0.056 | US$0.056 |
 | 95th-percentile output | US$0.00038 | US$0.092 | US$0.092 |

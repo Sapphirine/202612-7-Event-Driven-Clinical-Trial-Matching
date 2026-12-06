@@ -20,7 +20,10 @@ Check all of it without starting anything:
 .venv\Scripts\python.exe scripts\demo_live.py preflight --port 8893
 ```
 
-Each line says OK or the exact fix. The exit code is 1 if any line fails.
+Each line says OK or the exact fix. The exit code is 1 if any line fails. Close browsers and other heavy
+programs before the start and keep them closed: a passing check does not stop them from growing afterwards,
+and the stream needs its 11 GiB for the whole run. The host should have about 11 GiB available at the start
+because in our runs the stream took about 9 to 10 GiB from the host within five minutes.
 
 ## Start it 10 minutes before
 
@@ -34,6 +37,12 @@ At 100 records per second a micro-batch takes about 3 s, so a record sent from t
 To show the real model instead of the stub, add `--judge live --max-usd 0.50` to `start` (at most 1.00; at
 most 240 calls unless `--max-requests` says otherwise). On a running stack,
 `demo_live.py judge --mode live --max-usd 0.50` switches the worker and `judge --mode stub` switches it back.
+The live worker keeps 40 calls for the promised question of each model-question record you send (that one
+is asked at once) and asks every other question at 6 per minute, including the many others a sent record
+opens, so the "N of M answered" count on the trace rises slowly. The background lasts about 33 minutes;
+after that the Model node says "sent records only (reserve)" and the promised question of a sent record is
+still answered. Do not add `--max-minutes` shorter than the wait before your slot: it stops
+the worker. A red "failed calls" row on the Model node means API errors (see `logs/judge.log`).
 
 The first start builds the starting state (about 2 minutes) and prepares six records (about 1 minute). It
 prints the address when it is ready. Open `http://127.0.0.1:8893/?present=1` and leave it on the Live page;
