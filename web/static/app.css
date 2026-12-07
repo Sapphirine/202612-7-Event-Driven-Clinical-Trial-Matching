@@ -234,17 +234,20 @@ main { max-width: var(--max); margin: 0 auto; padding: 0 var(--gut) 40px; }
 .dia .pslot.l { padding-right: 8px; }
 .pt-head { font-size: 13px; line-height: 20px; height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pt-stages.stages { display: block; margin-top: 8px; }
-.pt-stages .stg { display: grid; grid-template-columns: 8.2em 4.8em minmax(0, 1fr); align-items: baseline; gap: 0 10px; padding: 0 0 0 20px; height: 24px; }
+.pt-stages .stg { display: grid; grid-template-columns: 8.2em 6em minmax(0, 1fr); align-items: baseline; gap: 0 10px; padding: 0 0 0 20px; height: 24px; }
+.pt-stages .stg .ms { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pt-stages .stg::before { left: 4px; right: auto; top: 13px; bottom: -11px; width: 1px; height: auto; }
 .pt-stages .stg:last-child::before { display: none; }
 .pt-stages .stg::after { top: 6px; }
 .pt-stages .stg .fact { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pt-stages .stg.idle .nm, .pslot.l.idle .stg .nm { color: var(--fg-3); font-weight: 400; }
-html.present .pt-stages .stg { grid-template-columns: 10.2em 4.8em minmax(0, 1fr); height: 26px; }
+html.present .pt-stages .stg { grid-template-columns: 10.2em 6.8em minmax(0, 1fr); height: 26px; }
 html.present .pt-stages .stg::before { bottom: -13px; }
 .pslot.r .total { font-family: var(--mono); font-size: 13px; height: 22px; line-height: 20px; }
 .pslot.r .total b { font-size: 20px; font-weight: 500; }
 .pslot.r .outcome { margin-top: 10px; padding-top: 0; border-top: 0; gap: 6px 8px; }
+.pslot.r .outcome > * { min-width: 0; max-width: 100%; }
+.pslot.r .outcome .tag { white-space: normal; height: auto; min-height: 20px; line-height: 1.35; padding-top: 1px; padding-bottom: 1px; }
 .dia .node .spk { font-family: var(--mono); font-size: 10px; fill: var(--fg-3); }
 .dia .node.lit .box { stroke: var(--accent); stroke-width: 1.5; fill: var(--accent-bg); }
 .dia .node.model.lit .box { stroke: var(--model); fill: var(--model-bg); }
