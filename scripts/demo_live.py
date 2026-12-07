@@ -10,6 +10,9 @@
     .venv\\Scripts\\python.exe scripts\\demo_live.py stop
     .venv\\Scripts\\python.exe scripts\\demo_live.py reset           # after stop: drop what start created
 
+``python scripts/demo_live.py ...`` with any other Python runs the same command with ``.venv``'s Python
+(``scripts/bootstrap.py`` creates it); ``--no-venv`` or ``CTM_DEMO_NO_VENV=1`` uses the running Python as it is.
+
 ``start`` (re-runnable; each step is skipped when already done):
 
 1. checks (``preflight``, also on its own): Docker reachable, ``ctm-kafka`` / ``ctm-postgres`` healthy, the
@@ -71,6 +74,77 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
+# --- run under the repository's .venv -------------------------------------------------------------------------
+# ``python scripts/demo_live.py ...`` with any Python (a bare system Python included) behaves as if it had been
+# run with ``.venv``'s Python: the same command line is run again with that interpreter. ``--no-venv`` or
+# CTM_DEMO_NO_VENV=1 skips this (for an environment managed by hand); the re-run sets the variable, so it cannot
+# loop. Only the standard library and syntax that older Pythons parse are used down to the end of this block.
+NO_VENV_ENV = "CTM_DEMO_NO_VENV"
+NO_VENV_FLAG = "--no-venv"
+
+
+def venv_python(repo, platform=None):
+    """The interpreter of ``<repo>/.venv``: ``Scripts/python.exe`` on Windows, ``bin/python`` elsewhere."""
+    platform = sys.platform if platform is None else platform
+    venv = Path(repo) / ".venv"
+    return venv / "Scripts" / "python.exe" if platform.startswith("win") else venv / "bin" / "python"
+
+
+def guard_action(argv, env, prefix, repo, platform=None, is_file=None):
+    """What to do before anything else: ``("here", argv)``, ``("rerun", cmd, env)`` or ``("missing", message)``.
+
+    ``argv`` is the command line after the script name; ``--no-venv`` is taken out of it in every case."""
+    is_file = (lambda p: p.is_file()) if is_file is None else is_file
+    skip = NO_VENV_FLAG in argv or env.get(NO_VENV_ENV) == "1"
+    argv = [x for x in argv if x != NO_VENV_FLAG]
+    venv = Path(repo) / ".venv"
+    try:
+        inside = Path(prefix).resolve() == venv.resolve()
+    except OSError:
+        inside = False
+    if skip or inside:
+        return ("here", argv)
+    py = venv_python(repo, platform)
+    if not is_file(py):
+        return ("missing", "demo_live.py runs with the project environment, and .venv is missing: run "
+                           "python scripts/bootstrap.py first (or pass --no-venv to use this Python as it is)")
+    child_env = dict(env)
+    child_env[NO_VENV_ENV] = "1"
+    return ("rerun", [str(py), str(Path(repo) / "scripts" / "demo_live.py")] + argv, child_env)
+
+
+def rerun(cmd, env, platform=None, popen=None, execve=None):
+    """Run ``cmd`` in place of this process and return its exit status.
+
+    POSIX: ``exec`` replaces the process (same pid, signals and terminal), so this does not return. Windows has
+    no real exec: a child with the inherited console and standard streams, whose exit status is passed through.
+    Ctrl+C reaches the child from the console as well; the parent keeps waiting until the child has ended."""
+    platform = sys.platform if platform is None else platform
+    if not platform.startswith("win"):
+        (execve or os.execve)(cmd[0], cmd, env)
+    p = (popen or subprocess.Popen)(cmd, env=env)
+    while True:
+        try:
+            return p.wait()
+        except KeyboardInterrupt:
+            continue
+
+
+def venv_guard():
+    act = guard_action(sys.argv[1:], os.environ, sys.prefix, Path(__file__).resolve().parents[1])
+    if act[0] == "missing":
+        print(act[1], file=sys.stderr)
+        sys.exit(1)
+    if act[0] == "rerun":
+        sys.stdout.flush()
+        sys.exit(rerun(act[1], act[2]))
+    sys.argv[1:] = act[1]
+
+
+if __name__ == "__main__":
+    venv_guard()
+# --- end of the .venv block -----------------------------------------------------------------------------------
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
@@ -85,7 +159,8 @@ LOGS = DEMO_DIR / "logs"
 MEASURE = DEMO_DIR / "measurements"
 POSITION = DEMO_DIR / "producer_position.json"
 MIN_FREE_GIB = 90
-PY = str(REPO / ".venv" / "Scripts" / "python.exe") if os.name == "nt" else sys.executable
+# child processes (producer, judge worker, web service) run under .venv on every platform when it exists
+PY = str(venv_python(REPO)) if venv_python(REPO).is_file() else sys.executable
 CAPPED = [PY, str(REPO / "scripts" / "run_capped.py")]
 # Windows: a detached process (no console, own process group, outside the caller's job object)
 DETACHED = 0x00000200 | 0x08000000 | 0x01000000 if os.name == "nt" else 0
