@@ -18,20 +18,28 @@ What it does:
   and a full recomputation agree on every pair.
 
 A pair is shown as "Ruled out" or "Candidate (n)", a candidate with n items left to confirm.
-Exit status: 0 on success, 1 on error, 2 if the engines disagree.
+Exit status: 0 on success, 1 on error (or a Python older than 3.12), 2 if the engines disagree.
+
+Standard library only: it runs with any Python >= 3.12 straight after cloning, before any install.
 """
 
-from __future__ import annotations
-
-import argparse
-import json
-import random
 import sys
-import time
-from collections import Counter, defaultdict
-from datetime import date
-from itertools import groupby
-from pathlib import Path
+
+# Checked before anything else. This file avoids syntax newer than Python 3.6 so that an older
+# interpreter reaches this line and prints one plain sentence instead of a traceback.
+if sys.version_info < (3, 12):
+    sys.exit("quickstart needs Python 3.12 or newer; this is Python %d.%d. Install Python 3.12 or 3.13 "
+             "(python.org) and run it with that interpreter (on Windows: py -3.13 scripts/quickstart.py)."
+             % sys.version_info[:2])
+
+import argparse  # noqa: E402
+import json  # noqa: E402
+import random  # noqa: E402
+import time  # noqa: E402
+from collections import Counter, defaultdict  # noqa: E402
+from datetime import date  # noqa: E402
+from itertools import groupby  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
@@ -293,12 +301,36 @@ def render(res: dict, max_rows: int) -> str:
     return "\n".join(out)
 
 
+def next_steps() -> str:
+    """The "Next" block printed after the summary: what to run after this tour (the same in every shell;
+    demo_live.py re-runs itself with .venv's Python)."""
+    rows = [
+        ("python scripts/bootstrap.py", "set up .venv with the pinned packages, run the tests and this tour"),
+        ("python scripts/demo_live.py preflight", "live demo checks: Docker, containers, data, memory"),
+        ("python scripts/demo_live.py start", "live demo at http://127.0.0.1:8893/ (after preflight passes)"),
+    ]
+    w = max(len(c) for c, _ in rows)
+    return "\n".join(["", "Next"] + [f"  {c.ljust(w)}  {what}" for c, what in rows]
+                     + ["  Docs: README.md (Quick start), docs/README.md, scripts/README.md"])
+
+
+def safe_output(stream=None) -> None:
+    """Make ``stream`` (default stdout) replace characters its encoding cannot show instead of raising."""
+    stream = sys.stdout if stream is None else stream
+    try:
+        stream.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):  # not a text stream that supports it: leave it alone
+        pass
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seed", type=int, default=7, help="random seed of the synthetic patients (default 7)")
     ap.add_argument("--patients", type=int, default=20, help="number of synthetic patients (default 20)")
     ap.add_argument("--rows", type=int, default=15, help="status changes shown in the table (default 15)")
     ap.add_argument("--json", action="store_true", help="print the full result as JSON instead of the summary")
+    ap.add_argument("--no-next", action="store_true", help="leave out the Next block after the summary")
+    safe_output(), safe_output(sys.stderr)
     a = ap.parse_args(argv)
     if a.patients < 1:
         ap.error("--patients must be at least 1")
@@ -307,7 +339,10 @@ def main(argv=None) -> int:
     except Exception as e:  # noqa: BLE001 (report and exit non-zero)
         print(f"quickstart failed: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
-    print(json.dumps(res, indent=1) if a.json else render(res, a.rows))
+    if a.json:
+        print(json.dumps(res, indent=1))
+    else:
+        print(render(res, a.rows) + ("" if a.no_next else "\n" + next_steps()))
     return 2 if res["mismatches"] else 0
 
 

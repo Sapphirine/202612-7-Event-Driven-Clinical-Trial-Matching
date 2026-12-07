@@ -18,11 +18,10 @@ from __future__ import annotations
 import random
 from collections import defaultdict
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import TYPE_CHECKING, Iterable, Iterator
 
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
+if TYPE_CHECKING:  # pyarrow is imported where it is used, so the rest of ctm.replay loads without it
+    import pyarrow as pa
 
 EVENT_COLUMNS = ["event_id", "patient_id", "ts", "kind", "system", "code", "display",
                  "value_num", "value_text", "unit", "encounter_id"]
@@ -30,6 +29,8 @@ EVENT_COLUMNS = ["event_id", "patient_id", "ts", "kind", "system", "code", "disp
 
 def load_patients(patients_dir: str | Path) -> list[dict]:
     """All patient records, sorted by ``patient_id`` (dates stay ``datetime.date``)."""
+    import pyarrow.parquet as pq
+
     t = pq.read_table(str(patients_dir))
     rows = t.to_pylist()
     rows.sort(key=lambda r: r["patient_id"])
@@ -79,6 +80,9 @@ def month_files(events_dir: str | Path, phase: str) -> list[tuple[str, list[Path
 
 
 def _to_rows(t: pa.Table) -> list[dict]:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
     ts = pc.divide(t["ts"].cast(pa.int64()), pa.scalar(1_000_000, pa.int64()))
     t = t.set_column(t.schema.get_field_index("ts"), "ts", ts)
     return t.to_pylist()
@@ -86,6 +90,9 @@ def _to_rows(t: pa.Table) -> list[dict]:
 
 def read_month(files: Iterable[Path], patient_ids: pa.Array | None) -> list[dict]:
     """Rows of one month directory (optionally only some patients), in file order."""
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
     rows: list[dict] = []
     for f in files:
         t = pq.read_table(str(f), columns=EVENT_COLUMNS)
@@ -102,6 +109,8 @@ def iter_events(events_dir: str | Path, phase: str, patient_ids: Iterable[str] |
 
     ``months=(first, last)`` limits the months (inclusive, ``"YYYY-MM"``).
     """
+    import pyarrow as pa
+
     ids = None if patient_ids is None else pa.array(sorted(set(patient_ids)), pa.string())
     lo, hi = months
     for ym, files in month_files(events_dir, phase):
@@ -133,6 +142,9 @@ def write_events_dataset(root: str | Path, patients: list[dict], events: list[di
     ``phase=history`` (before ``cutoff``) and ``phase=replay`` month files.
     """
     from datetime import datetime, timezone
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
 
     from ctm.state import to_epoch
 
