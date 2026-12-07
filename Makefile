@@ -3,12 +3,15 @@
 PY ?= $(firstword $(wildcard .venv/Scripts/python.exe .venv/bin/python) python3)
 RUFF ?= $(PY) -m ruff
 
-.PHONY: test lint up demo demo-stop quickstart
+.PHONY: setup test lint up demo demo-stop quickstart
+
+setup:  ## create or reuse .venv, install the pinned packages and ctm, run the tests and the quickstart
+	$(PY) scripts/bootstrap.py
 
 test:  ## run the test suite (tests needing Kafka/PostgreSQL skip when those are not running)
 	$(PY) -m pytest -q
 
-lint:  ## ruff with the rules in pyproject.toml (needs the dev extra: pip install -e ".[dev]")
+lint:  ## ruff with the rules in pyproject.toml (needs the dev extra, which make setup installs)
 	$(RUFF) check .
 
 up:  ## start Kafka and PostgreSQL in Docker

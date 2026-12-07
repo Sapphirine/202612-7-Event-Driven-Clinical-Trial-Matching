@@ -1,6 +1,7 @@
 # Helper scripts
 
-Run from the repository root with the project venv (`.venv/bin/python` or `.venv\Scripts\python`). Each
+`quickstart.py` and `bootstrap.py` run with any Python 3.12 or newer from anywhere; `bootstrap.py` builds the
+project venv. Run the others from the repository root with that venv (`.venv/bin/python` or `.venv\Scripts\python`). Each
 script's docstring has its commands and options; `--help` lists the rest. Most scripts need the data in
 `data/` and some need the Docker services (Kafka, PostgreSQL, the Spark image); the ones that call a
 model API spend money and say so in their docstring. Heavy host-side scripts are meant to run under
@@ -10,7 +11,8 @@ model API spend money and say so in their docstring. Heavy host-side scripts are
 
 | Script | Purpose |
 |---|---|
-| `quickstart.py` | Five-minute tour: the matching engine on the hand-written rule fixtures and synthetic patients (no Docker, data or API key) |
+| `quickstart.py` | Five-minute tour: the matching engine on the hand-written rule fixtures and synthetic patients; standard library only, so it runs right after cloning (no install, Docker, data or API key) |
+| `bootstrap.py` | One-command setup: creates or reuses `.venv`, installs the pinned packages and `ctm` with the dev extra, runs the tests and the quickstart, prints the next commands (`--no-tests`, `--python PATH`, `--recreate`) |
 | `demo_live.py` | Live demo: the whole pipeline on 1,000 patients, with records sent from the web page (`start`, `status`, `stop`, `reset`) |
 | `demo_live_judge.py` | Live demo judge: answers pending free-text criterion questions one at a time while the live stream runs |
 | `demo_bundle.py` | Export the data the demo needs and restore it on another machine |

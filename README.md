@@ -58,27 +58,41 @@ Cloud model spending for the whole project is capped at US$60; about US$51 has b
 
 ## Quick start
 
-**Tests** (no data, Docker or API key needed):
+**1. See it run.** Nothing to install: any Python 3.12 or newer, no packages, Docker, data or API key.
 
-```bash
-python -m venv .venv
-source .venv/bin/activate          # Git Bash on Windows: source .venv/Scripts/activate
-pip install -r requirements.txt
-pip install -e .
-pytest -q
+```
+python scripts/quickstart.py
 ```
 
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-pip install -e .
-pytest -q
+Every command in this section works unchanged in PowerShell, cmd, Git Bash and macOS or Linux shells, run from the cloned folder; `python` may be `py` on Windows or `python3` on macOS/Linux. In about a second the matching engine streams 20 generated patients through hand-written rules and prints every status change, then the next commands:
+
+```
+Event-driven clinical trial matching: quickstart (seed 7)
+Rules     71 criteria in 7 trials: 49 rules, 9 free text (model), 10 not in the record, 3 not about the patient
+Patients  20 synthetic (5 die), 140 patient-trial pairs tracked
+Events    608 in 193 visits, 2024-01-01 to 2026-01-01 (simulated time)
 ```
 
-**Sample run without data**: `python scripts/quickstart.py` runs the matching engine on a few hand-written rules and generated patients and prints the status changes.
+**2. Set up and run the tests.** Needs internet access for pip and about 1.5 GB of disk.
 
-**Live demo**: `python scripts/demo_live.py start` replays the 1,000-patient sample through Kafka and Spark while the web pages watch, at http://127.0.0.1:8893/. It needs Docker with the Kafka, PostgreSQL and Spark containers ([docs/setup/02_runtime.md](docs/setup/02_runtime.md)) and the processed data under `data/` (patient events and the converted rule set). See [docs/setup/06_live_demo.md](docs/setup/06_live_demo.md).
+```
+python scripts/bootstrap.py
+```
+
+It creates `.venv`, installs the pinned packages and the project, runs the test suite and the quickstart, and ends with `Set up in ... Next:` and the next commands spelled for your shell. The first run takes about four minutes (install 1-2 minutes, tests about 2 minutes, with about 1,140 passed and some skipped because Kafka and PostgreSQL are not needed); running it again is safe and skips the install when nothing changed. `python scripts/bootstrap.py --no-tests` leaves out the tests. If a step fails it prints the command, its last lines of output and the likely fix.
+
+**3. Live demo.** The 1,000-patient sample replayed through Kafka and Spark while the web pages watch, at http://127.0.0.1:8893/. This step needs much more than steps 1 and 2:
+
+- Docker running, with the `ctm-kafka` and `ctm-postgres` containers healthy and the `ctm-spark` image built ([docs/setup/02_runtime.md](docs/setup/02_runtime.md));
+- the processed data under `data/`: the converted rule set, patient events and patients ([docs/setup/06_live_demo.md](docs/setup/06_live_demo.md));
+- about 11 GiB of free memory and 90 GiB of free disk on the data drive.
+
+```
+python scripts/demo_live.py preflight
+python scripts/demo_live.py start
+```
+
+The script runs itself with `.venv` (step 2 creates it), whichever `python` starts it. `preflight` checks everything above, starts nothing, and prints `OK` or `FAIL` with a fix for each item; `start` runs the same checks first and prints the address when the pages are ready.
 
 The full pipeline (downloads, Synthea, Spark jobs, model keys in `.env`) is described in the setup guides listed in [docs/README.md](docs/README.md).
 
