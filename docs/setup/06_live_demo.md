@@ -3,7 +3,7 @@
 Written 2026-12-03. On stored data nothing moves on the pages, and the model answers were made in bulk
 days earlier. This note describes the live mode: the 1,000-patient sample replayed through Kafka and Spark
 while the pages watch, records sent by hand from the page, and text-criterion questions answered while
-the stream runs. Everything here ran on the Windows laptop (section 6); nothing has run on a Mac yet.
+the stream runs. Everything here was run on a Windows 11 laptop with Docker Desktop and the WSL 2 backend (section 6); it has not been tested on macOS.
 
 ## 1. Start and stop
 
@@ -255,7 +255,7 @@ The matching behaviour is unchanged. Additions, all limited to records whose eve
   in the same transaction as the batch. Schemas made before have no such tables and are not affected.
 - `ctm.stream.replayer.Replayer`: two optional hooks, `on_second` (between two seconds) and `should_stop`.
 
-## 6. Measured on this laptop (stub judge)
+## 6. Measurements (stub judge)
 
 Windows 11 laptop, Docker Desktop WSL 2 backend, 1,000-patient sample, rules `full_a_conv3` (27,331 rules),
 replay at 200 events per second, stub judge at one question per second, stream settings of the `full` profile. `scripts/demo_live.py check`

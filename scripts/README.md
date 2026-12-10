@@ -81,7 +81,6 @@ model API spend money and say so in their docstring. Heavy host-side scripts are
 | `run_capped.py` | Run a command with a hard memory cap on its whole process tree (Windows Job Object; best effort elsewhere) |
 | `stream_mem_watch.py` | Memory watchdog for a stream run (PSS per process group, VM memory, progress, disk) with optional stop rules |
 | `stream_mem_summary.py` | Summarize a `stream_mem_watch.py` log: peaks, minimum available memory, swap |
-| `data_archive.py` | Park large, unused data files on a remote machine and bring them back |
 | `smoke/infra_smoke.py` | Smoke test for Kafka and PostgreSQL from the host |
 | `smoke/spark_batch_smoke.py` | Spark batch smoke test: JSON lines to Parquet and back, counts must match |
 | `smoke/spark_stream_smoke.py` | Spark streaming smoke test: Kafka to Structured Streaming to an upsert into PostgreSQL |

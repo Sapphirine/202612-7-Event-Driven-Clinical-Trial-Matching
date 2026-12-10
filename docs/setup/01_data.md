@@ -29,7 +29,7 @@ How to download the trial registry and the evaluation data. Everything goes to `
 | TREC 2021 / 2022 topics and judgements | `data/raw/eval/trec_ct_2021_nist/`, `trec_ct_2022_nist/` | 0.7 MB each | 75 / 50 patients | trec.nist.gov |
 | TREC 2021 / 2022 curated set with 2021 trial texts | `data/raw/eval/trialgpt_github/dataset/` | 343 MB | | TrialGPT repository and NCBI FTP |
 
-Trials are assigned to the 100 parts by the last two digits of the NCT number, so a trial is always in the same part.
+Trials are assigned to the 100 parts by the last two digits of the NCT number, so a trial is always in the same part. The 100-part split can be rebuilt from the downloaded archive at any time with `python scripts/ctgov_zip_to_ndjson.py`.
 
 ## The registry snapshot
 
@@ -50,7 +50,3 @@ The updates of 2026-11-23 and 2026-11-24 are already contained in this snapshot,
 | ClinicalTrials.gov | Public data of the US National Library of Medicine. Cite the source and the data date, and do not imply endorsement |
 | TrialGPT annotations and code | US government work, public domain (see each `LICENSE`). Cite Jin et al., *Matching Patients to Clinical Trials with Large Language Models*, Nature Communications 2024 |
 | TREC Clinical Trials 2021/2022 | Published by NIST for research use. Cite the track overview papers by Roberts et al. |
-
-## Archiving large files
-
-The registry archive and the Synthea CSV folders are rarely needed after processing. `scripts/data_archive.py` moves them to a remote machine and back, checking every file by sha256; a local copy is deleted only on request and only after every file has been checked. The remote host and folder come from `CTM_ARCHIVE_HOST` and `CTM_ARCHIVE_DIR` or from `data/archive_remote.json` (not in git). The 100-part split does not need archiving; it can be rebuilt from the archive.

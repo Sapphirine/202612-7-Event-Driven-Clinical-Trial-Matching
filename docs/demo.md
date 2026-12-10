@@ -79,7 +79,7 @@ by the time you present, the pipeline has run for a few minutes and the charts h
 |---|---|
 | Send is refused: the record no longer holds | The replay moved on; the list refreshes every 60 s. Pick another row of the same kind. |
 | Send a record says "preparing" | The records are still being prepared after a restart; wait a minute. |
-| Kafka lag keeps growing | The laptop is busy: close other programs. Restart with a lower `--rate` after `stop`. |
+| Kafka lag keeps growing | The host is busy: close other programs. Restart with a lower `--rate` after `stop`. |
 | `start` stops at FAIL checkpoint | The stream's checkpoint has another partition count than the profile: `stop`, `reset`, `start` (about 3 minutes more), or add the `--shuffle-partitions` the line names. |
 | `start` says the port is in use | Another program has it: `start --port 8896` and open that port. |
 | `start` is slow or stops at a FAIL line | Run `preflight` and follow the fix it prints; the stream logs are in `data/processed/demo_live/logs/`. |
