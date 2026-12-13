@@ -99,7 +99,7 @@ The full pipeline (downloads, Synthea, Spark jobs, model keys in `.env`) is desc
 
 The data is not in this repository. The processed data behind the demo and the reported numbers is published as one package, **ctm-data-v1**:
 
-- Download: [ctm-data-v1 (Google Drive folder)](https://drive.google.com/drive/folders/15n0dI7APHRBSPENFZlGdDNEchyZERB37), with `ctm-data-v1.zip` and its checksum file `ctm-data-v1.sha256`.
+- Download: [ctm-data-v1 (Google Drive folder)](https://drive.google.com/drive/folders/15n0dI7APHRBSPENFZlGdDNEchyZERB37), with `ctm-data-v1.zip` and its checksum file `ctm-data-v1.sha256`. The folder is shared with Columbia University accounts; sign in with a Columbia account to download.
 - `ctm-data-v1.zip`: 381,560,280 bytes (about 382 MB; about 538 MB unpacked).
 - SHA-256 of the archive: `262478c344e132613ca8843e3cb68d93b2e595fe7920468d9777070bf566c2eb`
 
