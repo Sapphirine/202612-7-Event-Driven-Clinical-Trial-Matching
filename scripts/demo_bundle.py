@@ -1,4 +1,4 @@
-"""Demo bundle: move the data the demo needs to another machine (for example a Mac) and restore it there.
+"""Demo bundle: export the data the demo needs into one folder and restore it on any machine with Docker.
 
     python scripts/demo_bundle.py plan                       # what would be exported, with sizes (read-only)
     python scripts/demo_bundle.py export --dry-run           # same as plan
@@ -22,7 +22,7 @@ What goes into a bundle (the default, see ``DEFAULT_SPEC``):
 different content is left alone unless ``--overwrite-files``), restores the dumps with ``pg_restore``, and
 compares the row counts with the manifest. It refuses to restore into a schema that already exists unless
 ``--replace`` is given; ``--replace`` drops only schemas named in the bundle, and never one of
-``PROTECTED`` (the schemas the source machine keeps using) unless the target is declared fresh with
+``PROTECTED`` (the working schemas of a full pipeline installation) unless the target is declared fresh with
 ``--fresh-target``.
 
 Only the standard library plus pyarrow and psycopg (both in requirements.txt). Memory stays small: files are
@@ -50,7 +50,7 @@ FORMAT = "ctm-demo-bundle/1"
 CHUNK = 1 << 20
 PG_CONTAINER = "ctm-postgres"
 
-# Schemas in use on the source machine: import never drops them unless the target is declared fresh.
+# Working schemas of a full pipeline installation: import never drops them unless the target is declared fresh.
 PROTECTED = ("stream", "stream_demo_async", "web_dev", "stream_judge_1000", "stream_fpop", "stream_p1000")
 PROTECTED_PREFIXES = ("stream_trialupd",)
 
@@ -190,7 +190,7 @@ def replace_plan(bundle_schemas: list[str], existing: set[str], replace: bool, f
                          f"machine; nothing was changed)")
     bad = [s for s in clash if is_protected(s) and not fresh_target]
     if bad:
-        raise SystemExit(f"refusing to drop {', '.join(bad)}: these schemas are in use on the source machine. "
+        raise SystemExit(f"refusing to drop {', '.join(bad)}: these are working schemas of a full pipeline installation. "
                          f"On a separate demo machine add --fresh-target.")
     return clash
 
@@ -570,7 +570,7 @@ def main(argv=None) -> int:
                    help="pg_restore inside the postgres container (default) or a local pg_restore")
     i.add_argument("--replace", action="store_true", help="drop the bundle's schemas first if they exist")
     i.add_argument("--fresh-target", action="store_true",
-                   help="this is a separate demo machine: allow --replace on schema names used on the source")
+                   help="this is a demo-only machine: allow --replace on the protected working schemas")
     i.add_argument("--overwrite-files", action="store_true", help="replace data files that differ")
     i.add_argument("--files-only", action="store_true", help="copy files, do not touch the database")
     s = sub.add_parser("serve", help="web pages on the bundle (127.0.0.1 only)")

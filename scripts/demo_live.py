@@ -550,7 +550,7 @@ def preflight(port: int, st: dict | None = None, adopt_schema: bool = False,
             ev = c.execute("SELECT to_regclass('web_dev.events') IS NOT NULL").fetchone()[0]
             own = c.execute("SELECT to_regnamespace(%s) IS NOT NULL", (SCHEMA,)).fetchone()[0]
         add(bool(ev), "patient records", "web_dev.events present" if ev else
-            "web_dev.events missing (the patient page reads it): restore it (docs/setup/05_demo_on_mac.md)")
+            "web_dev.events missing (the patient page reads it): restore it (docs/setup/05_restore_demo.md)")
         clash = own and not st.get("init_done") and not adopt_schema
         add(not clash, "schema", (f"{SCHEMA} " + ("in use by this demo" if own else "will be created")) if not clash
             else f"{SCHEMA} exists but this script did not make it: demo_live.py reset")
