@@ -10,6 +10,7 @@ derby.log
 *.jsonl.gz
 *.zip
 *.jar
+# The figure scripts also write an SVG next to each PNG; only the PNGs are tracked.
 docs/figures/*.svg
 
 # Old brainstorming notes and drafts, kept locally only
@@ -28,6 +29,7 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
 .ipynb_checkpoints/
 *.egg-info/
 build/
