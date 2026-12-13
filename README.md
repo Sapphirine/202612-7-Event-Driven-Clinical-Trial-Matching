@@ -4,7 +4,7 @@ Zihan Deng, Yuxi Luo, Wentao Li. Course project for EECS E6893 Big Data Analytic
 
 The system keeps every patient's clinical-trial matches up to date from a stream of medical records, using eligibility rules compiled from the ClinicalTrials.gov registry. A patient's match status changes when a new record arrives, when a time window closes, or when a trial is amended. Each of these is treated as an event, and only the criteria that event can affect are recomputed.
 
-- [Overview](#overview) · [Architecture](#architecture) · [Requirements](#requirements) · [Quick start](#quick-start) · [Repository layout](#repository-layout)
+- [Overview](#overview) · [Architecture](#architecture) · [Requirements](#requirements) · [Quick start](#quick-start) · [Data](#data) · [Repository layout](#repository-layout)
 - [Results](#results) · [Reproducing the results](#reproducing-the-results) · [Demo](#demo) · [Limitations](#limitations)
 - [Data sources and licences](#data-sources-and-licences) · [Citation](#citation) · [Acknowledgements](#acknowledgements)
 
@@ -54,7 +54,7 @@ The stream's output equals an offline replay of the same events row by row: for 
 |---|---|
 | Run the quickstart | Python 3.12 or newer; nothing else (standard library only) |
 | Run the test suite | Python 3.12 or newer (3.13 is used for development and CI), internet access for pip, about 1.5 GB of disk |
-| Run the pipeline or the live demo | Docker with Kafka 4.3.2, PostgreSQL 18.7 and the Spark image (PySpark 4.2.1, OpenJDK 21) from `docker-compose.yml`; the processed data under `data/`; for the live demo about 11 GiB of free memory and 90 GiB of free disk |
+| Run the pipeline or the live demo | Docker with Kafka 4.3.2, PostgreSQL 18.7 and the Spark image (PySpark 4.2.1, OpenJDK 21) from `docker-compose.yml`; the processed data under `data/` (from the [data package](#data)); for the live demo about 11 GiB of free memory and 90 GiB of free disk |
 | Rebuild everything from the sources | additionally Java 17 or newer for Synthea and an Anthropic API key for rule conversion and judging (paid); data sizes are listed in the setup guides |
 
 All results were produced on one Windows 11 laptop (24 cores, 31.4 GB of memory) with Docker Desktop on the WSL 2 backend, which ran Kafka, Spark and PostgreSQL side by side. Exact package versions are pinned in `requirements.txt` (host) and `docker/spark/requirements.txt` (Spark image).
@@ -84,7 +84,7 @@ python scripts/bootstrap.py
 
 It creates `.venv`, installs the pinned packages and the project, runs the test suite and the quickstart, and ends with `Set up in ... Next:` and the next commands spelled for your shell. The first run takes about four minutes (install 1-2 minutes, tests about 2 minutes, with about 1,140 passed and some skipped because Kafka and PostgreSQL are not needed); running it again is safe and skips the install when nothing changed. `python scripts/bootstrap.py --no-tests` leaves out the tests. If a step fails it prints the command, its last lines of output and the likely fix. `make setup`, `make test`, `make lint` and `make quickstart` do the same through the `Makefile`.
 
-**3. Live demo.** The 1,000-patient sample replayed through Kafka and Spark while the web pages watch, at http://127.0.0.1:8893/. This step needs Docker and the processed data (see [Demo](#demo)).
+**3. Live demo.** The 1,000-patient sample replayed through Kafka and Spark while the web pages watch, at http://127.0.0.1:8893/. This step needs Docker and the processed data from the data package (see [Data](#data)).
 
 ```
 python scripts/demo_live.py preflight
@@ -94,6 +94,63 @@ python scripts/demo_live.py start
 The script runs itself with `.venv` (step 2 creates it), whichever `python` starts it. `preflight` checks every requirement, starts nothing, and prints `OK` or `FAIL` with a fix for each item; `start` runs the same checks first and prints the address when the pages are ready.
 
 The full pipeline (downloads, Synthea, Spark jobs, model keys in `.env`) is described in the setup guides listed in [docs/README.md](docs/README.md).
+
+## Data
+
+The data is not in this repository. The processed data behind the demo and the reported numbers is published as one package, **ctm-data-v1**:
+
+- Download: [ctm-data-v1 (Google Drive folder)](https://drive.google.com/drive/folders/15n0dI7APHRBSPENFZlGdDNEchyZERB37), with `ctm-data-v1.zip` and its checksum file `ctm-data-v1.sha256`.
+- `ctm-data-v1.zip`: 381,560,280 bytes (about 382 MB; about 538 MB unpacked).
+- SHA-256 of the archive: `262478c344e132613ca8843e3cb68d93b2e595fe7920468d9777070bf566c2eb`
+
+| Path in the package | Content |
+|---|---|
+| `README_DATA.md`, `LICENSES.md` | what every folder holds, snapshot dates, which file each reported number is read from; the licence and terms of every part |
+| `MANIFEST.json`, `SHA256SUMS` | every file with its size, SHA-256 and the script that wrote it; the checksum list |
+| `data/processed/` | the same layout as this repository's `data/`: rule sets, the 22,901 patients and the code vocabulary, the events of the 1,000-patient demo sample, judge answers, registry statistics, and the summaries of the replay, stream and experiment runs |
+| `demo/` | a database-only demo bundle: PostgreSQL dumps of the stored run `stream_judge_1000` and of `web_dev.events`, with their `manifest.json` |
+
+**Unpack and verify.** Put the two downloaded files in the repository root and run, on Linux or macOS:
+
+```
+sha256sum -c ctm-data-v1.sha256                  # macOS: shasum -a 256 -c ctm-data-v1.sha256
+unzip ctm-data-v1.zip                            # creates ctm-data-v1/ (git-ignored)
+(cd ctm-data-v1 && sha256sum -c --quiet SHA256SUMS)          # macOS: shasum -a 256 -c --quiet SHA256SUMS
+mkdir -p data && cp -R ctm-data-v1/data/. data/
+```
+
+or in Windows PowerShell:
+
+```powershell
+(Get-FileHash ctm-data-v1.zip -Algorithm SHA256).Hash      # must equal the SHA-256 above
+Expand-Archive ctm-data-v1.zip -DestinationPath .           # creates ctm-data-v1\ (git-ignored)
+Get-Content ctm-data-v1\SHA256SUMS | ForEach-Object {
+  $hash, $file = $_ -split '\s+', 2
+  if ((Get-FileHash "ctm-data-v1\$file" -Algorithm SHA256).Hash -ne $hash.ToUpper()) { "FAILED $file" } }
+New-Item -ItemType Directory -Force data | Out-Null; Copy-Item -Recurse -Force ctm-data-v1\data\* data\
+```
+
+The checks print nothing (or `OK` lines) when every file is intact. Copying merges into an existing `data/` and replaces files of the same name.
+
+**Restore the demo database.** With Kafka and PostgreSQL running (`docker compose up -d`) and the project environment from step 2 of the Quick start (`.venv\Scripts\python` on Windows, `.venv/bin/python` elsewhere):
+
+```
+.venv/bin/python scripts/demo_bundle.py verify ctm-data-v1/demo
+.venv/bin/python scripts/demo_bundle.py import ctm-data-v1/demo
+.venv/bin/python scripts/demo_bundle.py serve       # stored run at http://127.0.0.1:8893/
+```
+
+`verify` checks both dumps against `demo/manifest.json`. `import` checks them again, restores them with `pg_restore` inside the `ctm-postgres` container and ends with `[check] all row counts match the manifest`; the bundle holds no files, because they are already in place from `data/`. A second import needs `--replace`. Then `python scripts/demo_live.py preflight` and `start` run the live demo ([docs/demo.md](docs/demo.md)). The full guide is [docs/setup/05_restore_demo.md](docs/setup/05_restore_demo.md).
+
+**Not included**, and how to obtain it from the original sources with this repository's scripts ([docs/setup/](docs/README.md)):
+
+- the ClinicalTrials.gov bulk archive and daily updates: `scripts/download_data.py ctgov`, `scripts/ctgov_zip_to_ndjson.py`, `scripts/fetch_trial_updates.py` (a new download is a newer snapshot with other counts);
+- the processed registry (`data/processed/trials/`, `criteria/`): `jobs/01_ingest_trials.py` and `jobs/02_split_criteria.py`;
+- the Synthea output and the full event table of all patients: `scripts/gen_synthea.py` with Synthea 4.0.0 and the documented seeds, then `jobs/04_build_patient_events.py`;
+- the TrialGPT annotations and the TREC Clinical Trials data (not redistributed): `scripts/download_data.py eval`;
+- per-event logs of the replay runs: re-run `jobs/06_local_replay.py` with the command lines of the experiment notes.
+
+The spending ledgers are not published, so the cost figures in [docs/validation.md](docs/validation.md#cost) cannot be re-derived from the package. `README_DATA.md` inside the package lists every part with its size, and `LICENSES.md` gives the terms of each part; all patients in the package are synthetic.
 
 ## Repository layout
 
@@ -126,7 +183,7 @@ Model calls for the whole project, rule conversion and judging together, cost US
 
 ## Reproducing the results
 
-Every reported number comes from one of the commands below. Each experiment note has the full command lines and options; the internal run names that appear in them (`full_a_conv3`, `R5_full_a_conv3_all`, `exp5_l1`, ...) are explained in [docs/runs.md](docs/runs.md).
+Every reported number comes from one of the commands below. The summaries they wrote (run metrics, reports, statistics) are in the [data package](#data), so the numbers can be checked without re-running anything; `README_DATA.md` in the package names the file and field of each headline number. Cost figures are the exception: they come from the spending ledgers, which are not published. Each experiment note has the full command lines and options; the internal run names that appear in them (`full_a_conv3`, `R5_full_a_conv3_all`, `exp5_l1`, ...) are explained in [docs/runs.md](docs/runs.md).
 
 Shared inputs, built once in this order ([docs/setup/](docs/README.md)):
 
@@ -157,7 +214,7 @@ Paid commands read `ANTHROPIC_API_KEY` from `.env` and stop at the spending cap 
 - **Stored run**: the finished ten-year stream of the 1,000-patient sample with real model answers, served read-only by `jobs/12_serve.py` ([docs/web.md](docs/web.md)).
 - **Live demo**: the same sample replayed through Kafka and Spark while the pages watch, with records sent from the page and an optional live model judge under a spending cap ([docs/demo.md](docs/demo.md)).
 
-The demo needs the processed data of the 1,000-patient sample in `data/` and PostgreSQL. It can be built with the pipeline above or restored from a demo bundle made by `scripts/demo_bundle.py` ([docs/setup/05_restore_demo.md](docs/setup/05_restore_demo.md)).
+The demo needs the processed data of the 1,000-patient sample in `data/` and the demo database in PostgreSQL. Both come with the [data package](#data); they can also be built with the pipeline ([docs/setup/05_restore_demo.md](docs/setup/05_restore_demo.md)).
 
 ## Limitations
 

@@ -1,5 +1,7 @@
 # Local data and generated artifacts
 data/
+ctm-data-v1/
+ctm-data-v1.sha256
 tools/
 output/
 checkpoints/
