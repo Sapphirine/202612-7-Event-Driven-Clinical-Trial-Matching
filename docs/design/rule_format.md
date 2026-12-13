@@ -1,6 +1,6 @@
 # Rule format v1.1 and the matching core
 
-Written 2026-11-24, changed to v1.1 the same day. Code is in `src/ctm/rules/`, `src/ctm/state/`, `src/ctm/match/`; tests are in `tests/rules/`, `tests/state/`, `tests/match/`.
+Code is in `src/ctm/rules/`, `src/ctm/state/`, `src/ctm/match/`; tests are in `tests/rules/`, `tests/state/`, `tests/match/`.
 The JSON Schema is in `src/ctm/rules/rule_schema.json` and can be put directly into the LLM prompt. In code the version number is `ctm.rules.FORMAT_VERSION = "1.1"`.
 
 **Everything new in v1.1 is marked "v1.1".** v1.1 only adds and does not change: every valid v1 rule is still valid in v1.1 and gives the same results.
@@ -517,10 +517,10 @@ Counters (`engine.counters`):
 
 "Counts" and "age in months" from the v1 table can already be written in v1.1.
 
-**Not done: strict age inequalities** ("> 18 years"). Age is counted in completed years, so "completed years > 18" and "≥ 18 years" differ only by the one second of the birthday, which is meaningless; clinically "> 18" almost always means "18 years and older". Translate as `"min": 18`; write 19 only when the original text clearly says "aged 19 or older".
+**Not supported: strict age inequalities** ("> 18 years"). Age is counted in completed years, so "completed years > 18" and "≥ 18 years" differ only by the one second of the birthday, which is meaningless; clinically "> 18" almost always means "18 years and older". Translate as `"min": 18`; write 19 only when the original text clearly says "aged 19 or older".
 
-**Also not done: "currently hospitalized"**. In our events an encounter is a point in time with no end time (the `encounter` atom counts "when they came"),
-so "currently hospitalized" and "hospitalized at screening" cannot be written. Doing it would require adding end times to encounters and regenerating 26.6 million events and all replays, which is not done this time.
+**Not supported: "currently hospitalized"**. In our events an encounter is a point in time with no end time (the `encounter` atom counts "when they came"),
+so "currently hospitalized" and "hospitalized at screening" cannot be written. Doing it would require adding end times to encounters and regenerating 26.6 million events and all replays, which is outside the scope of this project.
 When translating: if the whole criterion means this → `unobservable` (the missing concept written as "current inpatient status"); if it is one item in a list → write it as
 `opaque` (`why: "data"`). "Hospitalized in the past 30 days" can be written (`encounter` with `lookback_days`).
 
@@ -529,7 +529,7 @@ Two other known simplifications:
 - The same drug stopped and restarted a few seconds later (not in the same second) counts as two periods. With `min_duration_days`, timing restarts from the second period (`first_before_days` is not affected).
 - Diagnoses within one set of codes have their time periods merged and evaluated as one concept; it does not distinguish which code. `min_count` counts the merged periods.
 
-## 12. Measurements (local machine, single thread, 2026-11-24)
+## 12. Measurements (one laptop, single thread)
 
 All 728,000 events of 300 patients (half with type 2 diabetes) from the 5000-patient synthetic data:
 

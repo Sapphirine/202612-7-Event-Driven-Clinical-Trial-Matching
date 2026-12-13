@@ -25,7 +25,7 @@ The four interruptions were: the stream killed after a database commit but befor
 
 In the real-answer runs the answers the stream used were exported with their positions and fed to the offline replay at the same positions. The 2 differing status changes (2 rows on each side, out of 15.4M) agree in status and items left and differ only in the "criteria that changed" and causing-event columns, where a timer and an event fell in the same second.
 
-What was found and fixed along the way:
+Defects these comparisons found, and how they were fixed:
 
 - **One defect in the stream's output.** Between the 1- and 4-partition runs, one `pair_status` row differed in its count of blocking criteria (24 in one, empty in the other). The cause was in the sink: a pair dropped at the patient's death, in a later batch than its last status change, was written without a count, and the merge overwrote the stored one. The merge now keeps the stored count, and a unit test reproduces the case. The row itself could not be inspected (the schemas were deleted) and no run was repeated with the fix. Status changes and final states were identical in both runs.
 - **Two faults in the comparison, not in the stream.** The first compare script followed each pair's changes in row order and gave 3 pairs a wrong final status when a pair's changes looped within one second; it now counts entries and exits per second. In the full-population run the monthly status counts first differed in 8 of 360 cells because pairs removed at death were placed by the time their row was written; placed in the month of the death event, all 360 are equal.
