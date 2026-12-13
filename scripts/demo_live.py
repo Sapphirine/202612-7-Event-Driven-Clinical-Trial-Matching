@@ -354,7 +354,7 @@ class Profile(NamedTuple):
 PROFILES = {
     # the demo rate (100 records/s) needs far less than the rate tests did: a batch holds 300 to 500 records
     "light": Profile("light", 4, 16, "2g", 512, LIGHT_MIN_AVAILABLE_GIB),
-    # the settings of the rate tests (50 to 200 records/s) and of every run before 2026-12-06
+    # the settings of the rate tests (50 to 200 records/s) and of the measurements in docs/validation.md
     "full": Profile("full", 8, 48, "4g", 1024, FULL_MIN_AVAILABLE_GIB),
 }
 DEFAULT_PROFILE = "light"

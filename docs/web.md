@@ -18,7 +18,7 @@ python jobs/12_serve.py --schema stream_live --events-schema web_dev --rules ful
 ```
 
 `scripts/demo_live.py start` starts this service together with the stream (default port 8893, `--port` to
-change it); see [setup/06_live_demo.md](setup/06_live_demo.md).
+change it); see [demo.md](demo.md).
 
 The top bar says which one is shown: `Live` (a batch committed in the last 15 s, or `/api/pipeline` reports
 `mode: "live"`), `Stored run · <date>`, or `Offline` when the service stops answering. The service binds to

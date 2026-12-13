@@ -8,7 +8,7 @@
 | ``CTM_WEB_PORT``         | 8893        |                                                                |
 | ``CTM_WEB_RULES``        | ``pilot_v2``| rule set the stream ran with (``full_a_conv3`` for ``stream_judge_1000``) or a JSONL path |
 | ``CTM_WEB_TOPIC``        | none        | event topic of the stream (Kafka offsets in ``GET /api/pipeline``) |
-| ``CTM_WEB_DEMO_CONTROLS``| ``0``       | ``1``: live demo controls (``/api/demo/*``, ``/api/trace/*``); see docs/setup/06 |
+| ``CTM_WEB_DEMO_CONTROLS``| ``0``       | ``1``: live demo controls (``/api/demo/*``, ``/api/trace/*``); see docs/demo.md  |
 | ``PG_HOST``/``PG_PORT``/``POSTGRES_*`` | see :func:`ctm.stream.config.pg_dsn` | read from ``.env``   |
 
 The database password is only ever read from the environment / ``.env`` and never printed.
