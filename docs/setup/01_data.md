@@ -1,5 +1,7 @@
 # Data
 
+The processed data behind the demo and the reported numbers is published as the data package ctm-data-v1 (download, contents and checksums in the [Data section of the README](../../README.md#data)). This guide is for rebuilding from the original sources, which the package does not include: the registry archive, the daily updates and the evaluation data.
+
 How to download the trial registry and the evaluation data. Everything goes to `data/raw/`, which is not in git. Run the commands from the repository root with the project's Python environment (`httpx`, `pandas` and `pyarrow` are needed).
 
 ## Commands

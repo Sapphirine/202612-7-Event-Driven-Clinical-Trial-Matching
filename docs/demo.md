@@ -18,8 +18,9 @@ the stream's time order, how the judge worker orders its questions) is in
 - Docker running, with `ctm-kafka` and `ctm-postgres` healthy (`docker compose up -d kafka postgres`) and the
   Spark image built (`docker compose --profile spark build spark`); see [setup/02_runtime.md](setup/02_runtime.md).
 - The processed data under `data/processed/` (rule set `full_a_conv3`, patients, events) and the table
-  `web_dev.events`, either built with the pipeline ([README](../README.md#reproducing-the-results)) or restored from a demo bundle
-  ([setup/05_restore_demo.md](setup/05_restore_demo.md)).
+  `web_dev.events`, restored from the data package ([README](../README.md#data),
+  [setup/05_restore_demo.md](setup/05_restore_demo.md)) or built with the pipeline
+  ([README](../README.md#reproducing-the-results)).
 - About 11 GiB of memory available in the Docker VM and on the host, and 90 GiB free on the data drive. The
   need is the same for both stream profiles below: the Docker VM takes the stream's memory from the host as
   it grows and keeps it.

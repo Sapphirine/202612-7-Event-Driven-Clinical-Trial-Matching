@@ -18,6 +18,6 @@ Setup guides, in the order a new machine needs them:
 | [setup/02_runtime.md](setup/02_runtime.md) | Kafka, PostgreSQL and Spark in Docker |
 | [setup/03_synthea.md](setup/03_synthea.md) | generating the synthetic patients and the event table |
 | [setup/04_models.md](setup/04_models.md) | model keys, the optional local model, Batch API notes |
-| [setup/05_restore_demo.md](setup/05_restore_demo.md) | restoring the demo data from a bundle, on any machine with Docker |
+| [setup/05_restore_demo.md](setup/05_restore_demo.md) | restoring the demo from the data package, on any machine with Docker |
 
 Figures used by the experiment notes are in [figures/](figures/).
