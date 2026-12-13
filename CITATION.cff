@@ -1,0 +1,112 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "Event-Driven Clinical Trial Matching"
+abstract: >-
+  Course project for EECS E6893 Big Data Analytics, Columbia University, Fall 2026 (project 202612-7).
+  Keeps patients' clinical-trial matches up to date from a stream of medical records, using eligibility
+  rules compiled from the ClinicalTrials.gov registry, with Kafka, Spark Structured Streaming and PostgreSQL.
+authors:
+  - family-names: Deng
+    given-names: Zihan
+    affiliation: Columbia University
+  - family-names: Luo
+    given-names: Yuxi
+    affiliation: Columbia University
+  - family-names: Li
+    given-names: Wentao
+    affiliation: Columbia University
+version: 0.1.0
+license: MIT
+keywords:
+  - clinical trial matching
+  - stream processing
+  - Spark Structured Streaming
+  - Kafka
+  - large language models
+  - ClinicalTrials.gov
+  - Synthea
+references:
+  - type: database
+    title: ClinicalTrials.gov
+    authors:
+      - name: U.S. National Library of Medicine
+    url: "https://clinicaltrials.gov"
+    notes: "Bulk download and API v2, data as of 2026-11-24."
+  - type: article
+    title: >-
+      Synthea: An approach, method, and software mechanism for generating synthetic patients and the
+      synthetic electronic health care record
+    authors:
+      - family-names: Walonoski
+        given-names: Jason
+      - family-names: Kramer
+        given-names: Mark
+      - family-names: Nichols
+        given-names: Joseph
+      - family-names: Quina
+        given-names: Andre
+      - family-names: Moesel
+        given-names: Chris
+      - family-names: Hall
+        given-names: Dylan
+      - family-names: Duffett
+        given-names: Carlton
+      - family-names: Dube
+        given-names: Kudakwashe
+      - family-names: Gallagher
+        given-names: Thomas
+      - family-names: McLachlan
+        given-names: Scott
+    journal: Journal of the American Medical Informatics Association
+    volume: 25
+    issue: 3
+    start: 230
+    end: 238
+    year: 2018
+    doi: 10.1093/jamia/ocx079
+  - type: article
+    title: Matching patients to clinical trials with large language models
+    authors:
+      - family-names: Jin
+        given-names: Qiao
+      - family-names: Wang
+        given-names: Zifeng
+      - family-names: Floudas
+        given-names: Charalampos S.
+      - family-names: Chen
+        given-names: Fangyuan
+      - family-names: Gong
+        given-names: Changlin
+      - family-names: Bracken-Clarke
+        given-names: Dara
+      - family-names: Xue
+        given-names: Elisabetta
+      - family-names: Yang
+        given-names: Yifan
+      - family-names: Sun
+        given-names: Jimeng
+      - family-names: Lu
+        given-names: Zhiyong
+    journal: Nature Communications
+    volume: 15
+    start: 9074
+    year: 2024
+    doi: 10.1038/s41467-024-53081-z
+  - type: conference-paper
+    title: Overview of the TREC 2021 Clinical Trials Track
+    authors:
+      - family-names: Roberts
+        given-names: Kirk
+      - family-names: Demner-Fushman
+        given-names: Dina
+      - family-names: Voorhees
+        given-names: Ellen M.
+      - family-names: Bedrick
+        given-names: Steven
+      - family-names: Hersh
+        given-names: William R.
+    collection-title: Proceedings of the Thirtieth Text REtrieval Conference (TREC 2021)
+    publisher:
+      name: National Institute of Standards and Technology
+    year: 2021

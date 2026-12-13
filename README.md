@@ -1,9 +1,29 @@
 # Event-Driven Clinical Trial Matching
 
-Course project for EECS E6893 Big Data Analytics (Columbia University, Fall 2026).
-Team: Zihan Deng, Yuxi Luo, Wentao Li.
+Zihan Deng, Yuxi Luo, Wentao Li. Course project for EECS E6893 Big Data Analytics, Columbia University, Fall 2026 (project 202612-7).
 
-The system keeps every patient's clinical-trial matches up to date from a stream of medical records, using eligibility rules compiled from the ClinicalTrials.gov registry. A patient's match status changes when a new record arrives, when a time window closes, or when a trial is amended, so we treat each of these as an event and recompute only the criteria that event can affect.
+The system keeps every patient's clinical-trial matches up to date from a stream of medical records, using eligibility rules compiled from the ClinicalTrials.gov registry. A patient's match status changes when a new record arrives, when a time window closes, or when a trial is amended. Each of these is treated as an event, and only the criteria that event can affect are recomputed.
+
+- [Overview](#overview) · [Architecture](#architecture) · [Requirements](#requirements) · [Quick start](#quick-start) · [Repository layout](#repository-layout)
+- [Results](#results) · [Reproducing the results](#reproducing-the-results) · [Demo](#demo) · [Limitations](#limitations)
+- [Data sources and licences](#data-sources-and-licences) · [Citation](#citation) · [Acknowledgements](#acknowledgements)
+
+## Overview
+
+| Data | Size |
+|---|---|
+| ClinicalTrials.gov registry, snapshot of 2026-11-24 | 613,368 trials, 7.46M criteria |
+| Converted to rules (type 2 diabetes, hypertension, chronic kidney disease, asthma, COPD) | 1,795 trials, 27,331 criteria |
+| Synthetic patients (Synthea 4.0.0) | 22,901 patients, 26.6M records, 19.19M of them replayed over ten simulated years |
+| Evaluation sets | TrialGPT criterion annotations (1,015), TREC 2021 Clinical Trials (75 topics) |
+
+Main components:
+
+- **Offline rule conversion.** Spark splits the registry's eligibility text into single criteria; a language model (Claude Sonnet 5.5) converts each criterion of the five chronic diseases into an executable rule in a three-valued [rule format](docs/design/rule_format.md), or marks it as free text, not observable in the data, or for a person to confirm.
+- **Incremental matching engine.** Per patient, a dependency index maps each kind of record to the criteria that read it, and event-time timers fire when a result changes with time alone (a birthday, a closing look-back window).
+- **Streaming pipeline.** Kafka, Spark Structured Streaming (`transformWithState` with RocksDB state) and PostgreSQL, with one merge transaction per micro-batch so that a batch re-run after a crash is not written twice.
+- **Language-model judge.** Free-text criteria are answered asynchronously by Claude Haiku 5.5; answers return through Kafka as one more kind of event on the patient key and are applied only if the patient's facts have not changed since.
+- **Web console.** Four read-only pages show the pipeline, each patient's timeline and matches, and each trial's candidates ([docs/web.md](docs/web.md)).
 
 ## Architecture
 
@@ -22,39 +42,22 @@ flowchart LR
   JUDGE -. "answers" .-> KAFKA
 ```
 
-Criteria that the converter cannot express as rules are sent to the LLM judge; its answers come back through Kafka as one more kind of event on the patient key. The stream's output equals an offline replay of the same events row by row: for all 22,901 patients on the full rule set that is 16.3M status changes with no difference ([validation](docs/validation.md#stream-against-offline-replay)). The design is described in [docs/architecture.md](docs/architecture.md).
-
-## Web console
-
-Four read-only pages show the stream while it runs: the pipeline with the trace of a sent record, and each patient's timeline and matches ([docs/web.md](docs/web.md)).
+The stream's output equals an offline replay of the same events row by row: for all 22,901 patients on the full rule set that is 16.3M status changes with no difference ([validation](docs/validation.md#stream-against-offline-replay)). The design is described in [docs/architecture.md](docs/architecture.md).
 
 ![Live page: pipeline diagram with the trace of one sent record, key figures and throughput, latency and match charts](docs/figures/web_live.png)
 
 ![Patient page: timeline of records and match changes, the selected month's changes and the patient's matches](docs/figures/web_patient.png)
 
-## What is in the data
+## Requirements
 
-| Data | Size |
+| To | Needs |
 |---|---|
-| ClinicalTrials.gov registry, snapshot of 2026-11-24 | 613,368 trials, 7.46M criteria |
-| Converted to rules (type 2 diabetes, hypertension, chronic kidney disease, asthma, COPD) | 1,795 trials, 27,331 criteria |
-| Synthetic patients (Synthea 4.0.0) | 22,901 patients, 26.6M records, 19.19M of them replayed over ten simulated years |
-| Evaluation sets | TrialGPT criterion annotations (1,015), TREC 2021 Clinical Trials (75 topics) |
+| Run the quickstart | Python 3.12 or newer; nothing else (standard library only) |
+| Run the test suite | Python 3.12 or newer (3.13 is used for development and CI), internet access for pip, about 1.5 GB of disk |
+| Run the pipeline or the live demo | Docker with Kafka 4.3.2, PostgreSQL 18.7 and the Spark image (PySpark 4.2.1, OpenJDK 21) from `docker-compose.yml`; the processed data under `data/`; for the live demo about 11 GiB of free memory and 90 GiB of free disk |
+| Rebuild everything from the sources | additionally Java 17 or newer for Synthea and an Anthropic API key for rule conversion and judging (paid); data sizes are listed in the setup guides |
 
-## Results
-
-Six experiments, each with its setup, limits and commands in [docs/experiments/](docs/experiments/README.md). Checks that are not experiments (stream against offline replay, rule conversion, cost) are in [docs/validation.md](docs/validation.md).
-
-| # | Question | Answer | Note |
-|---|---|---|---|
-| 1 | Does re-checking only what an event affects save work? | Criterion evaluations drop to 1.7% of a re-check-everything baseline, but LLM requests do not: given the same dependency cache and cascade, the baseline needs the same number within 0.4%. | [1](docs/experiments/1_savings.md) |
-| 2 | Does the incremental engine miss changes? | 0 differences from full recomputation on a 5% patient sample (35.7M criterion results). With timers off, 304,299 results are wrong, all on time-dependent rules. | [2](docs/experiments/2_consistency.md) |
-| 3 | How accurate is the LLM judge? | Haiku 5.5 scores 81.8% on 545 expert-labelled criteria, meeting the 81% bar set in advance only narrowly (Sonnet 5.5: 84.2%). On 20 TREC 2021 topics our ranking (NDCG@10 0.67) is no better than TrialGPT-style linear scoring of the same answers (0.68). | [3](docs/experiments/3_judge_accuracy.md) |
-| 4 | What share of registry criteria can become rules? | About 26% (plausible range 25-32%), relative to our converter's labels. The first labelling check failed its gate; a revised one passed narrowly and agreed (25.8%) without narrowing the range. The slow decline by year could not be confirmed. | [4](docs/experiments/4_convertible_share.md) |
-| 5 | How many events per second does the stream sustain? | Full rule set, all patients, one laptop: 1,000 events/s sustained (median latency 83 s); 1,400 is the first failing rate. A cloned 2x population sustained 500 but not 800. | [5](docs/experiments/5_throughput.md) |
-| 6 | Which patients do trials exclude, and has that changed? | Adult trials with an upper age limit: 39% in 1999-2005, about 54-55% since 2011. 45% of trials exclude pregnant or breastfeeding women. Descriptive only. | [6](docs/experiments/6_exclusions.md) |
-
-Cloud model spending for the whole project is capped at US$60; about US$51 has been spent, split almost evenly between rule conversion and judging ([cost table](docs/validation.md#cost)).
+All results were produced on one Windows 11 laptop (24 cores, 31.4 GB of memory) with Docker Desktop on the WSL 2 backend, which ran Kafka, Spark and PostgreSQL side by side. Exact package versions are pinned in `requirements.txt` (host) and `docker/spark/requirements.txt` (Spark image).
 
 ## Quick start
 
@@ -73,26 +76,22 @@ Patients  20 synthetic (5 die), 140 patient-trial pairs tracked
 Events    608 in 193 visits, 2024-01-01 to 2026-01-01 (simulated time)
 ```
 
-**2. Set up and run the tests.** Needs internet access for pip and about 1.5 GB of disk.
+**2. Set up and run the tests.**
 
 ```
 python scripts/bootstrap.py
 ```
 
-It creates `.venv`, installs the pinned packages and the project, runs the test suite and the quickstart, and ends with `Set up in ... Next:` and the next commands spelled for your shell. The first run takes about four minutes (install 1-2 minutes, tests about 2 minutes, with about 1,140 passed and some skipped because Kafka and PostgreSQL are not needed); running it again is safe and skips the install when nothing changed. `python scripts/bootstrap.py --no-tests` leaves out the tests. If a step fails it prints the command, its last lines of output and the likely fix.
+It creates `.venv`, installs the pinned packages and the project, runs the test suite and the quickstart, and ends with `Set up in ... Next:` and the next commands spelled for your shell. The first run takes about four minutes (install 1-2 minutes, tests about 2 minutes, with about 1,140 passed and some skipped because Kafka and PostgreSQL are not needed); running it again is safe and skips the install when nothing changed. `python scripts/bootstrap.py --no-tests` leaves out the tests. If a step fails it prints the command, its last lines of output and the likely fix. `make setup`, `make test`, `make lint` and `make quickstart` do the same through the `Makefile`.
 
-**3. Live demo.** The 1,000-patient sample replayed through Kafka and Spark while the web pages watch, at http://127.0.0.1:8893/. This step needs much more than steps 1 and 2:
-
-- Docker running, with the `ctm-kafka` and `ctm-postgres` containers healthy and the `ctm-spark` image built ([docs/setup/02_runtime.md](docs/setup/02_runtime.md));
-- the processed data under `data/`: the converted rule set, patient events and patients ([docs/setup/06_live_demo.md](docs/setup/06_live_demo.md));
-- about 11 GiB of free memory and 90 GiB of free disk on the data drive.
+**3. Live demo.** The 1,000-patient sample replayed through Kafka and Spark while the web pages watch, at http://127.0.0.1:8893/. This step needs Docker and the processed data (see [Demo](#demo)).
 
 ```
 python scripts/demo_live.py preflight
 python scripts/demo_live.py start
 ```
 
-The script runs itself with `.venv` (step 2 creates it), whichever `python` starts it. `preflight` checks everything above, starts nothing, and prints `OK` or `FAIL` with a fix for each item; `start` runs the same checks first and prints the address when the pages are ready.
+The script runs itself with `.venv` (step 2 creates it), whichever `python` starts it. `preflight` checks every requirement, starts nothing, and prints `OK` or `FAIL` with a fix for each item; `start` runs the same checks first and prints the address when the pages are ready.
 
 The full pipeline (downloads, Synthea, Spark jobs, model keys in `.env`) is described in the setup guides listed in [docs/README.md](docs/README.md).
 
@@ -101,14 +100,64 @@ The full pipeline (downloads, Synthea, Spark jobs, model keys in `.env`) is desc
 ```
 src/ctm/    the package: trials (ingest, splitting), patients, rules, state, match (engine),
             convert (LLM rule conversion), judge (LLM judge), replay, stream, trialupd, store, api, analysis
-jobs/       numbered Spark and batch jobs, 01 ingest to 13 trial updates
-scripts/    downloads, Synthea, smoke tests, experiment runners, demo tools
+jobs/       numbered Spark and batch jobs, 01 ingest to 13 trial updates (jobs/README.md)
+scripts/    downloads, Synthea, experiment runners, validation checks, demo tools (scripts/README.md)
 web/        dashboard, patient and query pages (plain HTML/CSS/JS)
 tests/      unit tests, one folder per package
 docker/     Spark image
-docs/       architecture, rule format, experiments, validation, setup guides
+docs/       architecture, rule format, experiments, validation, setup guides (docs/README.md)
 data/       local data, not tracked
 ```
+
+## Results
+
+Six experiments, each with its setup, limits and commands in [docs/experiments/](docs/experiments/README.md). Checks that are not experiments (stream against offline replay, rule conversion, cost) are in [docs/validation.md](docs/validation.md).
+
+| # | Question | Answer | Note |
+|---|---|---|---|
+| 1 | Does re-checking only what an event affects save work? | Criterion evaluations drop to 1.7% of a re-check-everything baseline, but LLM requests do not: given the same dependency cache and cascade, the baseline needs the same number within 0.4%. | [1](docs/experiments/1_savings.md) |
+| 2 | Does the incremental engine miss changes? | 0 differences from full recomputation on a 5% patient sample (35.7M criterion results). With timers off, 304,299 results are wrong, all on time-dependent rules. | [2](docs/experiments/2_consistency.md) |
+| 3 | How accurate is the LLM judge? | Haiku 5.5 scores 81.8% on 545 expert-labelled criteria, meeting the 81% bar set in advance only narrowly (Sonnet 5.5: 84.2%). On 20 TREC 2021 topics our ranking (NDCG@10 0.67) is no better than TrialGPT-style linear scoring of the same answers (0.68). | [3](docs/experiments/3_judge_accuracy.md) |
+| 4 | What share of registry criteria can become rules? | About 26% (plausible range 25-32%), relative to our converter's labels. The first labelling check failed its gate; a revised one passed narrowly and agreed (25.8%) without narrowing the range. The slow decline by year could not be confirmed. | [4](docs/experiments/4_convertible_share.md) |
+| 5 | How many events per second does the stream sustain? | Full rule set, all patients, one laptop: 1,000 events/s sustained (median latency 83 s); 1,400 is the first failing rate. A cloned 2x population sustained 500 but not 800. | [5](docs/experiments/5_throughput.md) |
+| 6 | Which patients do trials exclude, and has that changed? | Adult trials with an upper age limit: 39% in 1999-2005, about 54-55% since 2011. 45% of trials exclude pregnant or breastfeeding women. Descriptive only. | [6](docs/experiments/6_exclusions.md) |
+
+Model calls for the whole project, rule conversion and judging together, cost US$50.73 under a fixed cap of US$60 ([cost table](docs/validation.md#cost)).
+
+## Reproducing the results
+
+Every reported number comes from one of the commands below. Each experiment note has the full command lines and options; the internal run names that appear in them (`full_a_conv3`, `R5_full_a_conv3_all`, `exp5_l1`, ...) are explained in [docs/runs.md](docs/runs.md).
+
+Shared inputs, built once in this order ([docs/setup/](docs/README.md)):
+
+1. Registry: `scripts/download_data.py ctgov`, `scripts/ctgov_zip_to_ndjson.py`, then `jobs/01_ingest_trials.py` and `jobs/02_split_criteria.py` in the Spark container ([setup/01_data.md](docs/setup/01_data.md)).
+2. Evaluation data: `scripts/download_data.py eval` ([setup/01_data.md](docs/setup/01_data.md)).
+3. Patients: `scripts/gen_synthea.py generate` (two batches), then `jobs/04_build_patient_events.py` ([setup/03_synthea.md](docs/setup/03_synthea.md)).
+4. Rules: `jobs/05_convert_criteria.py` (paid model calls) writes the rule set `full_a_conv3` ([jobs/README.md](jobs/README.md)).
+
+| Result | Command(s) | Inputs | Paid | Reported in |
+|---|---|---|---|---|
+| Experiment 1: savings | `jobs/06_local_replay.py --rules full_a_conv3 --sample 0 ...` (offline replay, all patients) | events, patients, rule set `full_a_conv3` | no | [experiments/1_savings.md](docs/experiments/1_savings.md) |
+| Experiment 2: consistency | `scripts/run_capped.py -- jobs/06_local_replay.py --sample 1145 --consistency-fraction 1.0 ...`, with and without `--no-timers` | same | no | [experiments/2_consistency.md](docs/experiments/2_consistency.md) |
+| Experiment 3: judge accuracy | `scripts/judge_trialgpt.py`, `scripts/judge_haiku.py`; `scripts/trec_rank.py check/run/score`, `scripts/trec_scoring_analysis.py` | TrialGPT annotations, TREC 2021 curated set | yes | [experiments/3_judge_accuracy.md](docs/experiments/3_judge_accuracy.md) |
+| Experiment 4: convertible share | `scripts/exp4_translatable.py train/apply/charts`; `scripts/exp4_label_sample.py` (labelling checks, registry subsample) | criteria Parquet, converter labels (`full_a`) | classifier no, labelling yes | [experiments/4_convertible_share.md](docs/experiments/4_convertible_share.md) |
+| Experiment 5: throughput | `scripts/exp5_ladder.py init/run`, `scripts/exp5_clone_population.py`, `scripts/exp5_report.py` | events, patients, `full_a_conv3`; Kafka, PostgreSQL, Spark image | no | [experiments/5_throughput.md](docs/experiments/5_throughput.md) |
+| Experiment 6: exclusions | `scripts/exp6_registry_stats.py`, `scripts/exp6_registry_charts.py` | trials and criteria Parquet, `full_a` rules, hand-check verdicts in `docs/figures/` | no | [experiments/6_exclusions.md](docs/experiments/6_exclusions.md) |
+| Stream against offline replay | `scripts/stream_acceptance.py`, `scripts/stream_async.py acceptance`, `scripts/stream_full_rules.py run`, `scripts/stream_drain_check.py`, `scripts/stream_compare.py`, `scripts/stream_compare_aggregate.py` | offline replay runs of the same patients; Kafka, PostgreSQL, Spark image | no (stub judge) | [validation.md](docs/validation.md#stream-against-offline-replay) |
+| Trial-update consumer | `jobs/13_trial_updates.py`, `scripts/trial_updates_check.py` | fetched update days (`scripts/fetch_trial_updates.py`) | no | [validation.md](docs/validation.md#stream-against-offline-replay) |
+| Rule conversion checks | `jobs/05_convert_criteria.py stats`, `sanity`, `second-look` | rule sets `pilot_v2`, `full_a` | `second-look` yes | [validation.md](docs/validation.md#rule-conversion) |
+| Judging the 1,000-patient sample and all patients | `jobs/11_judge_bridge.py` (Batch API drain), `scripts/stream_sample_report.py` | a finished stream schema | yes | [validation.md](docs/validation.md#cost) |
+| Live demo measurements | `scripts/demo_live.py check`, `scripts/demo_live.py memory` | the live demo running | no (stub judge) | [validation.md](docs/validation.md#live-demo) |
+
+Paid commands read `ANTHROPIC_API_KEY` from `.env` and stop at the spending cap given with `--max-usd`. Results that depend on model answers, a fresh registry download or a fresh Synthea run on another platform can differ slightly from the reported numbers.
+
+## Demo
+
+- **Quickstart** (no data, no Docker): `python scripts/quickstart.py`, as above.
+- **Stored run**: the finished ten-year stream of the 1,000-patient sample with real model answers, served read-only by `jobs/12_serve.py` ([docs/web.md](docs/web.md)).
+- **Live demo**: the same sample replayed through Kafka and Spark while the pages watch, with records sent from the page and an optional live model judge under a spending cap ([docs/demo.md](docs/demo.md)).
+
+The demo needs the processed data of the 1,000-patient sample in `data/` and PostgreSQL. It can be built with the pipeline above or restored from a demo bundle made by `scripts/demo_bundle.py` ([docs/setup/05_restore_demo.md](docs/setup/05_restore_demo.md)).
 
 ## Limitations
 
@@ -117,20 +166,90 @@ data/       local data, not tracked
 - Checks of rule conversion, keyword rules and model disagreements were done internally by the team, not by clinicians.
 - Most equivalence checks with model answers used a stub judge. Real answers cover the 1,000-patient sample and, across all patients, the pairs with at most two items left; a row-level comparison with real answers exists for 7,078 patients, not all 22,901.
 - Only a small part of the population is judged by a model (the US$60 cap). Without answers, 91% of candidate pairs have three or more items left to confirm, mostly items the records cannot decide.
-- Everything ran on one Windows 11 laptop, with Kafka, Spark and PostgreSQL sharing it. The full-population stream ran in several segments with settings changed between them.
-- Experiment 2 on the full rule set covers a 5% patient sample. Experiment 4 is measured against our converter's labels, not ground truth. Registry trends do not control for country, phase or sponsor.
+- Everything ran on one Windows 11 laptop, with Kafka, Spark and PostgreSQL sharing it. The full-population stream ran in several segments with settings changed between them. Nothing was run on macOS, and the Spark image was built and checked on amd64 only.
+- Experiment 1 uses no model answers; a short segment with real model calls was designed and priced but not run. Experiment 2 on the full rule set covers a 5% patient sample. Experiment 4 is measured against our converter's labels, not ground truth. Registry trends do not control for country, phase or sponsor.
+- The Sonnet re-check of answers that would rule a patient out is implemented but was not used in the paid runs, which used Haiku alone.
 - Updated trials are matched at one simulated time and are not followed by timers afterwards.
 - During a live replay the judge worker has answered with the real model only in two short runs (78 calls); the equivalence checks do not cover those answers.
-- Not yet done: a run on macOS, the Experiment 1 segment with real model calls, and the Sonnet audit of rule-out answers.
 
 ## Data sources and licences
 
-- ClinicalTrials.gov (U.S. National Library of Medicine): public data; we cite the source and the snapshot date and imply no endorsement.
-- Synthea 4.0.0: open-source synthetic patient generator. No real patient data is used.
-- TrialGPT criterion annotations (Jin et al., Nature Communications 2024): U.S. government work, public domain.
-- TREC Clinical Trials Track 2021 (NIST): evaluation data for research use (Roberts et al.).
+| Source | Use | Terms |
+|---|---|---|
+| ClinicalTrials.gov (U.S. National Library of Medicine), snapshot of 2026-11-24 and daily updates | trials and eligibility criteria | public data; cite the source and data date, imply no endorsement |
+| Synthea 4.0.0 (The MITRE Corporation) | synthetic patients; no real patient data is used | generator under the Apache License 2.0; its output is synthetic |
+| TrialGPT criterion annotations and curated TREC data (Jin et al., 2024) | judge evaluation | U.S. government work, public domain |
+| TREC Clinical Trials Track 2021 (NIST) | ranking evaluation | published for research use; cite the track overview |
+| Geist and Geist Mono fonts, shipped in `web/static/fonts/` | web pages | SIL Open Font License 1.1 (`web/static/fonts/OFL.txt`) |
 
-Terms are summarised in [docs/setup/01_data.md](docs/setup/01_data.md#licences-and-terms-of-use).
+Details are in [docs/setup/01_data.md](docs/setup/01_data.md#licences-and-terms-of-use). The code is released under the [MIT License](LICENSE).
+
+## Citation
+
+If you use this code, please cite it as below (also in [CITATION.cff](CITATION.cff)):
+
+```bibtex
+@software{deng_luo_li_2026_ctm,
+  author       = {Deng, Zihan and Luo, Yuxi and Li, Wentao},
+  title        = {Event-Driven Clinical Trial Matching},
+  year         = {2026},
+  note         = {Course project 202612-7, EECS E6893 Big Data Analytics, Columbia University},
+  version      = {0.1.0},
+  license      = {MIT}
+}
+```
+
+Data and methods this work builds on:
+
+```bibtex
+@misc{clinicaltrialsgov,
+  author       = {{U.S. National Library of Medicine}},
+  title        = {ClinicalTrials.gov},
+  howpublished = {\url{https://clinicaltrials.gov}},
+  note         = {Bulk download and API v2, data as of 2026-11-24}
+}
+
+@article{walonoski2018synthea,
+  author  = {Walonoski, Jason and Kramer, Mark and Nichols, Joseph and Quina, Andre and Moesel, Chris and
+             Hall, Dylan and Duffett, Carlton and Dube, Kudakwashe and Gallagher, Thomas and McLachlan, Scott},
+  title   = {Synthea: An approach, method, and software mechanism for generating synthetic patients and the
+             synthetic electronic health care record},
+  journal = {Journal of the American Medical Informatics Association},
+  volume  = {25},
+  number  = {3},
+  pages   = {230--238},
+  year    = {2018},
+  doi     = {10.1093/jamia/ocx079}
+}
+
+@article{jin2024trialgpt,
+  author  = {Jin, Qiao and Wang, Zifeng and Floudas, Charalampos S. and Chen, Fangyuan and Gong, Changlin and
+             Bracken-Clarke, Dara and Xue, Elisabetta and Yang, Yifan and Sun, Jimeng and Lu, Zhiyong},
+  title   = {Matching patients to clinical trials with large language models},
+  journal = {Nature Communications},
+  volume  = {15},
+  pages   = {9074},
+  year    = {2024},
+  doi     = {10.1038/s41467-024-53081-z}
+}
+
+@inproceedings{roberts2021trecct,
+  author    = {Roberts, Kirk and Demner-Fushman, Dina and Voorhees, Ellen M. and Bedrick, Steven and
+               Hersh, William R.},
+  title     = {Overview of the {TREC} 2021 Clinical Trials Track},
+  booktitle = {Proceedings of the Thirtieth Text REtrieval Conference (TREC 2021)},
+  publisher = {National Institute of Standards and Technology},
+  year      = {2021}
+}
+```
+
+## Acknowledgements
+
+This project was carried out for EECS E6893 Big Data Analytics at Columbia University, Fall 2026, taught by Prof. Ching-Yung Lin. We thank the maintainers of ClinicalTrials.gov, Synthea, TrialGPT and the TREC Clinical Trials Track for making their data and tools openly available.
+
+## Authors
+
+Zihan Deng, Yuxi Luo, Wentao Li (Columbia University).
 
 ## Disclaimer
 
