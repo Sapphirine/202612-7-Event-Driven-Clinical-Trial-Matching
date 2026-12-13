@@ -8,6 +8,7 @@
 | [validation.md](validation.md) | stream against offline replay, rule conversion checks, judge checks, live demo measurements, cost |
 | [web.md](web.md) | the read-only API and the pages |
 | [demo.md](demo.md) | running the live demo |
+| [runs.md](runs.md) | the internal names of rule sets, replay runs, stream schemas and topics used in commands |
 
 Setup guides, in the order a new machine needs them:
 
