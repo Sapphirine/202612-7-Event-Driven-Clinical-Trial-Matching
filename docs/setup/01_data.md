@@ -45,8 +45,12 @@ The updates of 2026-11-23 and 2026-11-24 are already contained in this snapshot,
 
 ## Licences and terms of use
 
-| Data | Terms |
+| Source | Terms |
 |---|---|
 | ClinicalTrials.gov | Public data of the US National Library of Medicine. Cite the source and the data date, and do not imply endorsement |
 | TrialGPT annotations and code | US government work, public domain (see each `LICENSE`). Cite Jin et al., *Matching Patients to Clinical Trials with Large Language Models*, Nature Communications 2024 |
 | TREC Clinical Trials 2021/2022 | Published by NIST for research use. Cite the track overview papers by Roberts et al. |
+| Synthea 4.0.0 | The generator is open source under the Apache License 2.0 (The MITRE Corporation); the jar is downloaded, not redistributed. Its output is synthetic and contains no real patient data. Cite Walonoski et al., *Synthea*, JAMIA 2018 |
+| Geist and Geist Mono fonts | SIL Open Font License 1.1; the font files are shipped in `web/static/fonts/` with the licence text in `web/static/fonts/OFL.txt` |
+
+The project's own code is under the MIT License (`LICENSE`). Full references are in the Citation section of the top-level `README.md` and in `CITATION.cff`.
