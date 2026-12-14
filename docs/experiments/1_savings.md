@@ -24,7 +24,7 @@ Three baselines are counted from the same event log:
 | Per batch | on every batch (same patient, same second) | every tracked criterion of the patient |
 | Nightly | once a day | every tracked criterion of every patient with a record that day |
 
-For the fair comparison each baseline also gets the cascade and a cache keyed by the data each criterion depends on, so it asks the model again only when that data changed. The counts were checked by actually running all baselines on 30 patients: all 67 counted numbers match.
+For the fair comparison each baseline also gets the cascade and a cache keyed by the data each criterion depends on, so it asks the model again only when that data changed. The counts were checked by actually running all baselines on 300 patients of the 1,000-patient sample with the 100-trial pilot rule set (third command below): all 67 counted numbers match.
 
 ## Result
 
@@ -50,7 +50,7 @@ At the end of the replay 3.13M pairs are tracked: 54.5% ruled out, and of the 1.
 
 - No model answers were used. Real answers would rule some pairs out and shrink every arm through the cascade; whether they shrink the arms differently is not measured. A short segment with real model calls was designed and priced (US$0.37 to US$1.84 expected for 30 to 100 patients) but not run: the counts per arm are already exact for a judge that never rules a pair out, and a segment with 5 to 14 requesting patients could not settle the difference.
 - Synthea produces a limited set of codes, so many criteria are never triggered and the share saved looks larger than it would on real records; 1,629 rules never changed during the replay.
-- The baselines are counted, not run at scale; only the 30-patient run executes them.
+- The baselines are counted, not run at scale; only the 300-patient run executes them.
 
 ## Reproduce
 
